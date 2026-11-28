@@ -158,7 +158,7 @@ describe('BUG-1639 npm publication plan', () => {
     ['dependencies', 'workspace:>=1.1.0 <2', '>=1.1.0 <2'],
     ['dependencies', '^1.2.0', '^1.2.0'],
   ])('orders an internal dependency in %s with %s', (field, spec, range) => {
-    const consumer = { [field]: { [wallet.name]: spec, 'external-library': '^2' } };
+    const consumer = { [field]: { [wallet.name]: spec, 'external-library': '^2', '@noble/hashes': '^1' } };
     const manifests = new Map<string, object>([[wallet.name, wallet], [client.name, consumer]]);
     expect(releaseOrder([client, wallet], manifests)).toEqual([wallet, client]);
     const registry = jest.fn(() => wallet.version);
@@ -316,24 +316,46 @@ describe('BUG-1639 npm publication plan', () => {
     });
   });
   // The CLI entry is what publish.yml runs: a failed package must turn the job red, not only the return value.
+  const npmFails = (code: string) => 'echo "npm error code ' + code + '" >&2\nexit 1\n';
+  const runPublishJob = (env: Record<string, string>, temp: string, stubs: Record<string, string>) => {
+    fs.mkdirSync(path.join(temp, 'packages', wallet.dir), { recursive: true });
+    fs.writeFileSync(path.join(temp, 'packages', wallet.dir, 'package.json'), JSON.stringify(wallet));
+    // The real packages/ also holds files (*.test.ts, ts-source-hooks.mjs) that readManifests must skip.
+    fs.writeFileSync(path.join(temp, 'packages', 'stray.test.ts'), '');
+    const bin = path.join(temp, 'bin');
+    fs.mkdirSync(bin);
+    for (const [tool, body] of Object.entries(stubs)) {
+      fs.writeFileSync(path.join(bin, tool), '#!/bin/sh\necho "' + tool + ' $*" >> "$CALLS_LOG"\n' + body, { mode: 0o755 });
+    }
+    return spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'publish-plan.cjs')], {
+      cwd: temp,
+      encoding: 'utf8',
+      env: { ...process.env, ...env, CALLS_LOG: path.join(temp, 'calls'), PATH: bin + path.delimiter + process.env.PATH, PUBLISH_PLAN: JSON.stringify([wallet]) },
+    });
+  };
+
   test('the publish job exits 1 when npm fails for a package', () => {
     withSummary((env, summary) => {
-      const temp = path.dirname(summary);
-      fs.mkdirSync(path.join(temp, 'packages', wallet.dir), { recursive: true });
-      fs.writeFileSync(path.join(temp, 'packages', wallet.dir, 'package.json'), JSON.stringify(wallet));
-      const bin = path.join(temp, 'bin');
-      fs.mkdirSync(bin);
-      for (const tool of ['npm', 'pnpm']) {
-        fs.writeFileSync(path.join(bin, tool), '#!/bin/sh\necho "npm error code ETIMEDOUT" >&2\nexit 1\n', { mode: 0o755 });
-      }
-      const job = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'publish-plan.cjs')], {
-        cwd: temp,
-        encoding: 'utf8',
-        env: { ...process.env, ...env, PATH: bin + path.delimiter + process.env.PATH, PUBLISH_PLAN: JSON.stringify([wallet]) },
-      });
+      const job = runPublishJob(env, path.dirname(summary), { npm: npmFails('ETIMEDOUT'), pnpm: npmFails('ETIMEDOUT') });
       expect(job.stderr).toContain('@cancore/wallet: Command failed: npm view @cancore/wallet@1.2.0 version --json');
       expect(job.status).toBe(1);
       expect(fs.existsSync(summary)).toBe(false);
+    });
+  });
+
+  test('the publish job publishes, tags the run sha and writes the summary', () => {
+    withSummary((env, summary) => {
+      const temp = path.dirname(summary);
+      const job = runPublishJob(env, temp, { npm: npmFails('E404'), pnpm: '', git: '' });
+      expect(job.status).toBe(0);
+      expect(fs.readFileSync(path.join(temp, 'calls'), 'utf8').trim().split('\n')).toEqual([
+        'npm view @cancore/wallet@1.2.0 version --json',
+        'pnpm publish --access public --tag latest --no-git-checks',
+        'git ls-remote --tags origin refs/tags/wallet-v1.2.0',
+        'git tag wallet-v1.2.0 head',
+        'git push origin refs/tags/wallet-v1.2.0',
+      ]);
+      expect(fs.readFileSync(summary, 'utf8')).toBe('- Published @cancore/wallet@1.2.0\n');
     });
   });
 });
