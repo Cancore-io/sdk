@@ -821,6 +821,15 @@ describe('the paths where a mistake costs money', () => {
     expect(api.order.swapId).toBeNull();
   });
 
+  test('BUG-1636 submits a DvP proposal even when the informational DTO rounds the stored order amount', async () => {
+    const api = venue({ feeHoldingRequired: true });
+    const { maker, taker } = await tradingPair(api, [52, 53]);
+    await taker.swap.accept('o1');
+    api.order.sourceAmount = '12345678.0000000001';
+    await expect(maker.make('o1')).rejects.toThrow(/holding of its own/);
+    expect(api.proposals).toEqual([expect.objectContaining({ orderId: 'o1', dvp: true })]);
+  });
+
   test.each([
     ['by the text of the message', false, [52, 53]],
     ['by errorCode alone', true, [54, 55]],
@@ -1529,18 +1538,94 @@ test('the session renews an expiring token and signs in again after a 401', asyn
       revoked = false;
       return refuse(401, 'Unauthorized');
     }
-    return json({ ok: auth.startsWith('Bearer h.') });
+    return json({ ok: auth.startsWith('Bearer h.'), marker: new Headers(init.headers).get('x-marker') });
   };
   const session = createSession({ baseUrl, signer, fetchImpl });
   await session.login();
   // The token dies in 30 s — inside the renewal margin, so it is refreshed first.
-  expect(await (await session.request(`${baseUrl}/x`, { method: 'GET', headers: {} })).json()).toEqual({ ok: true });
+  expect(await (await session.request(`${baseUrl}/x`, { method: 'GET', headers: new Headers({ 'X-Marker': 'present' }) })).json()).toEqual({ ok: true, marker: 'present' });
   expect(seen).toEqual(['/auth/challenge', '/auth/login-signature', '/auth/refresh', '/x']);
 
   revoked = true;
   seen.length = 0;
   await session.request(`${baseUrl}/y`, { method: 'GET', headers: {} });
   expect(seen).toEqual(['/y', '/auth/challenge', '/auth/login-signature', '/y']);
+});
+
+test.each([
+  ['far from expiry', 5000, 0, ['refreshed']],
+  ['itself inside the renewal margin', 1150, 40_000, ['refreshed', 'renewed']],
+])('BUG-1638 retries a delayed 401 with a token another request already refreshed, %s', async (_case, refreshedExp, waitBeforeRelease, issued) => {
+  const signer = await providerFromMnemonic(PHRASE);
+  let clock = 1_000_000;
+  const old = jwt('old', 1120);
+  const tokens = issued.map((sub) => jwt(sub, sub === 'refreshed' ? refreshedExp : 5000));
+  let refreshes = 0;
+  const headers: Array<string | null> = [];
+  let logins = 0;
+  let release!: () => void;
+  let reached!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const atOldRequest = new Promise<void>((resolve) => { reached = resolve; });
+  const fetchImpl: FetchLike = async (url, init) => {
+    switch (new URL(url).pathname) {
+      case '/auth/challenge': return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+      case '/auth/login-signature':
+        logins++;
+        return json({ token: old, refreshToken: 'r1', user: {} });
+      case '/auth/refresh': return json({ token: tokens[refreshes++], refreshToken: 'r2' });
+      case '/held': {
+        const bearer = new Headers(init.headers).get('authorization');
+        headers.push(bearer);
+        if (headers.length === 1) {
+          reached();
+          await hold;
+          return refuse(401, 'Unauthorized');
+        }
+        return json({ ok: bearer === `Bearer ${tokens.at(-1)}` });
+      }
+      default: return json({ ok: true });
+    }
+  };
+  const session = createSession({ baseUrl, signer, fetchImpl, now: () => clock });
+  await session.login();
+
+  const first = session.request(`${baseUrl}/held`, { method: 'GET' });
+  await atOldRequest;
+  clock += 90_000;
+  await session.request(`${baseUrl}/refresh-first`, { method: 'GET' });
+  clock += waitBeforeRelease;
+  release();
+
+  expect(await (await first).json()).toEqual({ ok: true });
+  expect(logins).toBe(1);
+  expect(refreshes).toBe(tokens.length);
+  expect(headers).toEqual([`Bearer ${old}`, `Bearer ${tokens.at(-1)}`]);
+});
+
+test.each(['Headers', 'pairs', 'plain object'])('BUG-1638 an authed request keeps %s caller headers and sends only the session bearer', async (form) => {
+  const signer = await providerFromMnemonic(PHRASE);
+  const token = jwt('session');
+  // Node's Headers drops an own `__proto__` key of a record, so only the other forms can carry one.
+  const proto: [string, string][] = form === 'plain object' ? [] : [['__proto__', 'kept']];
+  const pairs: [string, string][] = [['X-Marker', 'kept'], ['Authorization', 'Bearer stale'], ...proto];
+  const headers = form === 'Headers' ? new Headers(pairs) : form === 'pairs' ? pairs : Object.fromEntries(pairs);
+  let sent: Record<string, string> | undefined;
+  const fetchImpl: FetchLike = async (url, init) => {
+    switch (new URL(url).pathname) {
+      case '/auth/challenge': return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+      case '/auth/login-signature': return json({ token, refreshToken: 'r1', user: {} });
+      default:
+        sent = init.headers as Record<string, string>;
+        return json({ ok: true });
+    }
+  };
+  const session = createSession({ baseUrl, signer, fetchImpl });
+  await session.login();
+  await session.request(`${baseUrl}/x`, { method: 'GET', headers });
+
+  expect(Object.getPrototypeOf(sent)).toBeNull();
+  expect(Object.entries(sent ?? {}).sort()).toEqual([...proto, ['authorization', `Bearer ${token}`], ['x-marker', 'kept']]);
 });
 
 test('a submit that timed out is resubmitted with the same signatures; a plain execute never re-prepares', async () => {
@@ -1603,8 +1688,9 @@ test('a timed-out submit is resubmitted on the code alone, and a code with anoth
   expect(other.submits).toHaveLength(1);
 });
 
-test('collect accepts exactly the claim’s own payouts, and nothing else in the inbox', async () => {
+test('BUG-1638 collect accepts the claim’s own payouts and reports failed legs', async () => {
   const signer = await providerFromMnemonic(PHRASE);
+  let reads = 0;
   const accepted: string[] = [];
   const me = `party-me::${cantonFingerprint(signer.public_key)}`;
   const ti = (contractId: string) => ({ contractId, templateId: 't', instrumentAdmin: DEV.cbtcRegistrar, instrumentId: 'CBTC', executeBefore: new Date(Date.now() + 60_000).toISOString() });
@@ -1613,9 +1699,12 @@ test('collect accepts exactly the claim’s own payouts, and nothing else in the
     if (path === '/auth/challenge') return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
     if (path === '/auth/login-signature') return json({ token: jwt('a'), user: {} });
     if (path === '/auth/me') return json({ id: 'me', partyId: me });
-    if (path === '/partner/cashback/claim') return json({ id: 'c1', status: 'settling' });
+    // partner-cashback.controller.ts answers the POST with { claimId, status, requestedAt }.
+    if (path === '/partner/cashback/claim') return json({ claimId: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z' });
     if (path === '/partner/cashback/claims') {
-      return json([{ id: 'c1', status: 'settling', payouts: [
+      if (++reads === 1) return json([{ id: 'c0', status: 'executed', payouts: [{ id: 'p0', tokenId: 'CC', settlementStatus: 'accepted', transferInstructionCid: null }] }, { id: 'c1', status: 'settling', payouts: [{ id: 'p2', tokenId: 'USDCx', settlementStatus: 'expired_reclaimed', transferInstructionCid: null }] }]);
+      return json([{ id: 'c0', status: 'executed', payouts: [{ id: 'p0', tokenId: 'CC', settlementStatus: 'accepted', transferInstructionCid: null }] }, { id: 'c1', status: 'settling', payouts: [
+        { id: 'p3', tokenId: 'CC', settlementStatus: 'failed', transferInstructionCid: null },
         { id: 'p1', tokenId: 'CC', settlementStatus: 'accepted', transferInstructionCid: null },
         { id: 'p2', tokenId: 'USDCx', settlementStatus: 'pending', transferInstructionCid: hexCid('ti-cashback') },
       ] }]);
@@ -1629,9 +1718,145 @@ test('collect accepts exactly the claim’s own payouts, and nothing else in the
     return json({ ok: true });
   };
   const acct = createSelfCustody({ baseUrl, signer, fetchImpl, ...fast });
-  const { pending } = await acct.cashback.collect();
+  const result = await acct.cashback.collect();
   expect(accepted).toEqual([hexCid('ti-cashback')]);
-  expect(pending).toBe(0);
+  expect(result.pending).toBe(0);
+  expect(result.claim.payouts?.map((payout) => payout.id)).toEqual(['p3', 'p1', 'p2']);
+  expect(result.failed).toEqual([expect.objectContaining({ id: 'p3', settlementStatus: 'failed' })]);
+});
+
+test('BUG-1638 collect waits for an open leg, accepts each pending instruction once and never a settled leg', async () => {
+  const signer = await providerFromMnemonic(PHRASE);
+  let reads = 0;
+  let inboxReads = 0;
+  const accepted: string[] = [];
+  const me = `party-me::${cantonFingerprint(signer.public_key)}`;
+  const ti = (contractId: string) => ({ contractId, templateId: 't', instrumentAdmin: DEV.cbtcRegistrar, instrumentId: 'CBTC', executeBefore: new Date(Date.now() + 60_000).toISOString() });
+  const leg = (id: string, settlementStatus: string, cid: string | null) => ({ id, tokenId: 'USDCx', settlementStatus, transferInstructionCid: cid && hexCid(cid) });
+  // The venue still reports the locally accepted ti-pending as pending for every read (its view lags).
+  const instructionLegs = [leg('p1', 'accepted', 'ti-accepted'), leg('p3', 'failed', 'ti-failed'), leg('p2', 'pending', 'ti-pending')];
+  const fetchImpl: FetchLike = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/auth/challenge') return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+    if (path === '/auth/login-signature') return json({ token: jwt('a'), user: {} });
+    if (path === '/auth/me') return json({ id: 'me', partyId: me });
+    // partner-cashback.controller.ts answers the POST with { claimId, status, requestedAt }.
+    if (path === '/partner/cashback/claim') return json({ claimId: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z' });
+    if (path === '/partner/cashback/claims') {
+      const cc = leg('p4', ++reads < 3 ? 'pending' : 'accepted', null);
+      return json([{ id: 'c1', status: 'settling', payouts: [...instructionLegs, cc] }]);
+    }
+    if (path === '/tokens/transfer-requests/incoming') {
+      inboxReads++;
+      return json(['ti-accepted', 'ti-failed', 'ti-pending'].map((name) => ti(hexCid(name))));
+    }
+    const body = JSON.parse(String(init.body));
+    if (path === '/wallet/operations/prepare') {
+      accepted.push(body.params.instructionCid);
+      return json({ operationId: 'op', legs: await acceptLegs(me, body.params.instructionCid), meta: null });
+    }
+    return json({ ok: true });
+  };
+  const acct = createSelfCustody({ baseUrl, signer, fetchImpl, ...fast });
+  const result = await acct.cashback.collect({ waitMs: 2_000 });
+  expect(accepted).toEqual([hexCid('ti-pending')]);
+  expect(inboxReads).toBe(1);
+  expect(reads).toBe(3);
+  expect(result.pending).toBe(0);
+  expect(result.failed.map((payout) => payout.id)).toEqual(['p3']);
+});
+
+test('BUG-1638 collect that runs out of time counts a reclaimed leg as pending, not failed', async () => {
+  const signer = await providerFromMnemonic(PHRASE);
+  const me = `party-me::${cantonFingerprint(signer.public_key)}`;
+  const fetchImpl: FetchLike = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/auth/challenge') return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+    if (path === '/auth/login-signature') return json({ token: jwt('a'), user: {} });
+    if (path === '/auth/me') return json({ id: 'me', partyId: me });
+    // partner-cashback.controller.ts answers the POST with { claimId, status, requestedAt }.
+    if (path === '/partner/cashback/claim') return json({ claimId: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z' });
+    if (path === '/partner/cashback/claims') return json([{ id: 'c1', status: 'settling', payouts: [
+      { id: 'p2', tokenId: 'USDCx', settlementStatus: 'expired_reclaimed', transferInstructionCid: null },
+      { id: 'p3', tokenId: 'CC', settlementStatus: 'failed', transferInstructionCid: null },
+    ] }]);
+    throw new Error('unexpected ' + path);
+  };
+  const acct = createSelfCustody({ baseUrl, signer, fetchImpl, ...fast });
+  const result = await acct.cashback.collect({ waitMs: 0 });
+  expect(result.pending).toBe(1);
+  expect(result.accepted).toEqual([]);
+  expect(result.failed.map((payout) => payout.id)).toEqual(['p3']);
+});
+
+test('BUG-1638 collect follows the claim the venue POST names by claimId (phd-auditor r3 RX-6 witness)', async () => {
+  const signer = await providerFromMnemonic(PHRASE);
+  const accepted: string[] = [];
+  let reads = 0;
+  const me = `party-me::${cantonFingerprint(signer.public_key)}`;
+  const ti = (contractId: string) => ({ contractId, templateId: 't', instrumentAdmin: DEV.cbtcRegistrar, instrumentId: 'CBTC', executeBefore: new Date(Date.now() + 60_000).toISOString() });
+  const fetchImpl: FetchLike = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/auth/challenge') return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+    if (path === '/auth/login-signature') return json({ token: jwt('a'), user: {} });
+    if (path === '/auth/me') return json({ id: 'me', partyId: me });
+    if (path === '/partner/cashback/claim') return json({ claimId: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z' });
+    if (path === '/partner/cashback/claims') {
+      reads++;
+      return json([{ id: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z', executedAt: null, failureReason: null,
+        payouts: [{ id: 'p2', tokenId: 'USDCx', settlementStatus: 'pending', transferInstructionCid: hexCid('ti-pending') }] }]);
+    }
+    if (path === '/tokens/transfer-requests/incoming') return json([ti(hexCid('ti-pending'))]);
+    const body = JSON.parse(String(init.body));
+    if (path === '/wallet/operations/prepare') {
+      accepted.push(body.params.instructionCid);
+      return json({ operationId: 'op', legs: await acceptLegs(me, body.params.instructionCid), meta: null });
+    }
+    return json({ ok: true });
+  };
+  const acct = createSelfCustody({ baseUrl, signer, fetchImpl, ...fast });
+  const result = await acct.cashback.collect({ waitMs: 2_000 });
+  expect(accepted).toEqual([hexCid('ti-pending')]);
+  expect(reads).toBe(1);
+  expect(result.claim.id).toBe('c1');
+  expect(result.pending).toBe(0);
+});
+
+test('BUG-1638 cashback.claim returns the created claim under its venue id', async () => {
+  const signer = await providerFromMnemonic(PHRASE);
+  const fetchImpl: FetchLike = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/auth/challenge') return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+    if (path === '/auth/login-signature') return json({ token: jwt('a'), user: {} });
+    if (path === '/partner/cashback/claim') return json({ claimId: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z' });
+    throw new Error('unexpected ' + path);
+  };
+  const acct = createSelfCustody({ baseUrl, signer, fetchImpl, ...fast });
+  expect(await acct.cashback.claim()).toEqual({ id: 'c1', status: 'settling', requestedAt: '2026-11-27T00:00:00Z', executedAt: null, failureReason: null });
+});
+
+test.each([
+  ['the claim under id', { id: 'c1', status: 'settling' }],
+  ['an empty claimId', { claimId: '', status: 'settling' }],
+  ['a numeric claimId', { claimId: 7, status: 'settling' }],
+])('BUG-1638 a claim reply with %s is refused, never collected as an empty claim', async (_, reply) => {
+  const signer = await providerFromMnemonic(PHRASE);
+  let listReads = 0;
+  const fetchImpl: FetchLike = async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/auth/challenge') return json({ challenge: 'Welcome to Cancore 2026-09-28 sig:1' });
+    if (path === '/auth/login-signature') return json({ token: jwt('a'), user: {} });
+    if (path === '/partner/cashback/claim') return json(reply);
+    if (path === '/partner/cashback/claims') {
+      listReads++;
+      return json([{ id: 7, status: 'settling', payouts: [] }, { id: '', status: 'settling', payouts: [] }]);
+    }
+    throw new Error('unexpected ' + path);
+  };
+  const acct = createSelfCustody({ baseUrl, signer, fetchImpl, ...fast });
+  await expect(acct.cashback.claim()).rejects.toThrow(/claimId/);
+  await expect(acct.cashback.collect({ waitMs: 0 })).rejects.toThrow(/claimId/);
+  expect(listReads).toBe(0);
 });
 
 test('acceptTerms signs the exact text the API verifies', async () => {
@@ -1660,6 +1885,8 @@ test('grossAmount refuses an amount it cannot hold exactly, instead of truncatin
 });
 
 test('grossAmount covers the net after the fee, in exact 1e-10 units rounded up', () => {
+  expect(() => grossAmount('12345678.0000000001', '0')).toThrow(RangeError);
+  expect(grossAmount('0.0000000001', '0')).toBe(1e-10);
   expect(grossAmount('100', '0.005')).toBe(100.5);
   expect(grossAmount('5000', '0.0050000000')).toBe(5025);
   expect(grossAmount('0.0000000001', '0.01')).toBe(0.0000000002);
@@ -3304,6 +3531,17 @@ describe('self-custody HTLC: Flow B, accept-counter and refund sign only what th
     expect(asked).toEqual([{ type: 'htlc.flow-b-create', params: { tokenId: 'CC', amount: 10, receiver: 'party-taker::1220bb', hashLock: HASH_LOCK, timeoutHours: 2 } }]);
     expect(JSON.stringify(asked)).not.toMatch(/encryptedPreimage/);
     expect(api.hits).toContain('POST /wallet/operations/submit');
+  });
+
+  test.each([
+    ['10000000.0000000001', 'Numeric 10 amount loses precision on the wire'],
+    ['-0.0000000001', 'Invalid Numeric 10 amount'],
+  ])('BUG-1636 openHtlc refuses %p before prepare', async (amount, message) => {
+    const { acct, api, asked } = await account(61, async (party) => [await initRequestLeg(request(party)), await deposit(party)]);
+
+    await expect(acct.openHtlc({ ...open, amount })).rejects.toThrow(message);
+    expect(asked).toEqual([]);
+    expect(api.hits).not.toContain('POST /wallet/operations/submit');
   });
 
   test('openHtlc refuses a request to another receiver, or a deposit to another escrow, before signing', async () => {
