@@ -221,6 +221,30 @@ test('an expired swap is remembered only as long as its order: forgotten from do
   expect(events.filter((e) => e.type === 'expired').map((e) => (e as { swapId: string }).swapId)).toEqual(['s0', 's0']);
 }, 30_000);
 
+test('BUG-1637 an expired trade the loop was settling, forgotten from done, is reported again while still locked', async () => {
+  const others = Array.from({ length: DONE_LIMIT }, (_, i) => order(`x${i}`, { status: 'cancelled', swapId: `t${i}` }));
+  const reads = new Map<string, number>();
+  const events: ServeEvent[] = [];
+  const { acct } = account([], async () => {
+    throw Object.assign(new Error('expired'), { last: { status: 'dvp_expired' }, swapId: 's0', withdrawable: false });
+  });
+  const o0 = () => ((reads.get('o0') ?? 0) <= 1 ? order('o0') : order('o0', { status: 'cancelled', swapId: 's0' }));
+  Object.assign(acct.swap, {
+    get: async (id: string) => (reads.set(id, (reads.get(id) ?? 0) + 1), id === 'o0' ? o0() : others.find((o) => o.id === id)!),
+    listMine: async ({ statusFilter, page = 1, pageSize = 100 }: { statusFilter?: string; page?: number; pageSize?: number }) => {
+      if (statusFilter !== 'accepted') return { items: [], page, pageSize, total: 0 };
+      const first = !events.some((e) => e.type === 'expired');
+      const items = first ? [order('o0')] : [...others, order('o0')];
+      return { items: items.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: items.length };
+    },
+  });
+  const handle = serve(acct, { reconcileMs: 1, autoWithdraw: false, onEvent: (e) => events.push(e) }, async (swapId) => swapId === 's0');
+  await until(() => (reads.get('o0') ?? 0) >= 2);
+  await new Promise((r) => setTimeout(r, 100));
+  await handle.stop();
+  expect(events.filter((e) => e.type === 'expired').map((e) => (e as { swapId: string }).swapId)).toEqual(['s0', 's0']);
+}, 30_000);
+
 /** Orders o0..o{n-1}, each expired (order cancelled, swap dvp_expired); listSwaps pages them newest first. */
 function expiredAccount(n: number, lockedIds: Set<string>) {
   const orders = Array.from({ length: n }, (_, i) => order(`o${i}`, { status: 'cancelled', swapId: `s${i}` }));
