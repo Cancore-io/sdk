@@ -205,24 +205,31 @@ describe('topology multihash and base64', () => {
   // topology check decodes what the server sends.
   // A regex replace is where the backtracking lives; the decoder trims padding by index (RX-4, sdk#276 audit r3).
   // test, match, replace and search all run through RegExp.prototype.exec, so the spy sits there (RX-4, audit r4).
-  // The toThrow(regex) matcher calls exec itself: the error is caught inside the spy window and asserted after it.
-  // Length 100001 is 1 mod 4, so the decoder refuses before its alphabet regex runs.
-  test('a long run of padding is refused without running any regex', () => {
-    const exec = jest.spyOn(RegExp.prototype, 'exec');
-    let message = '';
-    let calls = -1;
-    try {
-      try {
-        fromBase64(`${'='.repeat(100_000)}A`);
-      } catch (e) {
-        message = String(e);
+  // A regex gated on a length class, a padding suffix or the input size escapes one input (RX-4, audit r5): every class
+  // is walked, and the only regex allowed is the linear alphabet check. The toThrow(regex) matcher calls exec itself,
+  // so the error is caught inside the spy window and asserted after it.
+  test('a run of padding is refused with no regex but the alphabet check, on every length class and suffix', () => {
+    const alphabet = /[^A-Za-z0-9+/]/.source;
+    for (const run of [8, 100_000]) {
+      for (const middle of ['', 'A', 'AA', 'AAA']) {
+        for (const suffix of ['', '=', '==', '===']) {
+          const exec = jest.spyOn(RegExp.prototype, 'exec');
+          let message = '';
+          let sources: string[] = [];
+          try {
+            try {
+              fromBase64(`${'='.repeat(run)}${middle}${suffix}`);
+            } catch (e) {
+              message = String(e);
+            }
+            sources = exec.mock.contexts.map((r) => (r as RegExp).source);
+          } finally {
+            exec.mockRestore();
+          }
+          expect({ run, middle, suffix, message, foreign: sources.filter((s) => s !== alphabet) }).toEqual({ run, middle, suffix, message: 'TypeError: not base64', foreign: [] });
+        }
       }
-      calls = exec.mock.calls.length;
-    } finally {
-      exec.mockRestore();
     }
-    expect(message).toContain('not base64');
-    expect(calls).toBe(0);
   });
 });
 
