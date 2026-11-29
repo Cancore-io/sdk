@@ -202,6 +202,25 @@ test.each<[string, Partial<Order>, (id: string) => Promise<Settled>]>([
   expect(reads.get(`o${DONE_LIMIT}`)).toBe(1);
 }, 30_000);
 
+test('an expired swap is remembered only as long as its order: forgotten from done, a swap still locked is reported again', async () => {
+  const orders = Array.from({ length: DONE_LIMIT + 1 }, (_, i) => order(`o${i}`, { status: 'cancelled', swapId: `s${i}` }));
+  const byId = new Map(orders.map((o) => [o.id, o]));
+  const reads = new Map<string, number>();
+  const { acct } = account([], async (id) => settledOf(id));
+  Object.assign(acct.swap, {
+    get: async (id: string) => (reads.set(id, (reads.get(id) ?? 0) + 1), byId.get(id)!),
+    listMine: async ({ statusFilter, page = 1, pageSize = 100 }: { statusFilter?: string; page?: number; pageSize?: number }) => {
+      if (statusFilter !== 'accepted') return { items: [], page, pageSize, total: 0 };
+      return { items: orders.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: orders.length };
+    },
+  });
+  const events: ServeEvent[] = [];
+  const handle = serve(acct, { reconcileMs: 1, autoWithdraw: false, onEvent: (e) => events.push(e) }, async (swapId) => swapId === 's0');
+  await until(() => (reads.get('o0') ?? 0) >= 2);
+  await handle.stop();
+  expect(events.filter((e) => e.type === 'expired').map((e) => (e as { swapId: string }).swapId)).toEqual(['s0', 's0']);
+}, 30_000);
+
 /** Orders o0..o{n-1}, each expired (order cancelled, swap dvp_expired); listSwaps pages them newest first. */
 function expiredAccount(n: number, lockedIds: Set<string>) {
   const orders = Array.from({ length: n }, (_, i) => order(`o${i}`, { status: 'cancelled', swapId: `s${i}` }));
@@ -382,6 +401,58 @@ test('BUG-1637 a definitively refused take stays idle until an explicit retry', 
   await new Promise((r) => setTimeout(r, 30));
   expect(calls.length).toBe(before);
   await handle.stop();
+});
+
+test('BUG-1637 a refused take costs no reads on later polls until an explicit retry', async () => {
+  const theirs = order('refused', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
+  let attempts = 0;
+  const { acct } = account([theirs], async (_id, opts) => {
+    attempts++;
+    (opts as SettleRun).onAcceptRefused?.(false);
+    throw new Error('400');
+  });
+  const get = acct.swap.get;
+  let reads = 0;
+  (acct.swap as { get: (id: string) => Promise<Order> }).get = async (id) => (reads++, get(id));
+  const handle = serve(acct, { concurrency: 1, reconcileMs: 5 }, noneLocked);
+  try {
+    handle.take('refused');
+    await until(() => attempts === 1);
+    await new Promise((r) => setTimeout(r, 10));
+    const readsAfterRefusal = reads;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(reads).toBe(readsAfterRefusal);
+  } finally {
+    await handle.stop();
+  }
+});
+
+test('BUG-1637 a refused accept of a take this account accepted on an earlier run does not park it: the next poll drives it on', async () => {
+  const theirs = order('resumed', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
+  let runs = 0;
+  const { acct } = account([theirs], async () => {
+    throw new Error('unused');
+  });
+  (acct as unknown as { take: (id: string, o: SettleRun) => Promise<Settled> }).take = async (_id, o) => {
+    runs++;
+    // First run: the account finds its accept from an earlier run (none sent now), and a later step fails.
+    if (runs === 1) {
+      o.onAccepted?.();
+      throw new Error('allocate failed');
+    }
+    // A lagging read shows the order open, so the accept goes out again and the venue refuses it for good.
+    if (o.beforeAccept && !o.beforeAccept()) throw Object.assign(new Error('called off'), { name: 'TakeCancelledError' });
+    o.onAcceptRefused?.(false);
+    throw new Error('400 order is not open');
+  };
+  const handle = serve(acct, { concurrency: 1, reconcileMs: 5 }, noneLocked);
+  try {
+    handle.take('resumed');
+    await until(() => runs >= 3);
+    expect(handle.mayBeTrade('resumed')).toBe(true);
+  } finally {
+    await handle.stop();
+  }
 });
 
 test('BUG-1637 a take accepted here that another account ends up with is forgotten: not queued, never a trade', async () => {

@@ -469,6 +469,22 @@ describe('a strategy order cancelled by hand', () => {
     expect([...(strategyOf(w).cancelled ?? [])].sort()).toEqual(['0:buy', '1:buy', '2:buy']);
   });
 
+  it('nor after an orders.cancelAll sent with the status unreadable: reconcile then sees each cancel as the user\'s (BUG-1637)', async () => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', grid, false);
+    for (let i = 0; i < 3; i++) await w.tick();
+    w.crash.orderDown = true;
+    await w.call('orders.cancelAll', {}, false);
+    w.crash.orderDown = false;
+    expect(w.state().openOrders).toHaveLength(3);
+    w.advance(31_000);
+    for (let i = 0; i < 3; i++) await w.tick();
+    expect(w.state().openOrders).toEqual([]);
+    expect(w.made).toHaveLength(3);
+    expect([...(strategyOf(w).cancelled ?? [])].sort()).toEqual(['0:buy', '1:buy', '2:buy']);
+  });
+
   it('nor when it was cancelled outside the daemon', async () => {
     const w = world();
     await w.unlock();
@@ -1491,6 +1507,21 @@ describe('owner release of a booked take (CAN-2836)', () => {
       expect(w.untaken.slice(before)).toContain('A');
       expect(w.state().openOrders.map((o) => o.orderId)).toEqual(out ? ['A'] : []);
     }
+  });
+
+  it('BUG-1637 cancelAll answers only the orders it took off the book: a take queued again with its accept out stays booked and unlisted', async () => {
+    const w = await tookA();
+    await w.call('order.make', { base: 'CC', quote: 'USDCx', side: 'buy', amount: '1', price: '0.15' }, false);
+    let cancel!: () => void;
+    w.crash.cancelHold = new Promise<void>((r) => (cancel = r));
+    const atCancel = new Promise<void>((r) => (w.crash.atCancel = r));
+    const cancelling = w.call('orders.cancelAll', {}, false);
+    await atCancel;
+    await w.call('order.take', { orderId: 'A', amount: '1' }, false);
+    w.crash.sent = ['A'];
+    cancel();
+    expect(await cancelling).toMatchObject({ result: { cancelled: ['o1'] } });
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 
   it('a lock with no unlock while pause cancels: its final write still drops the takes it called off', async () => {
