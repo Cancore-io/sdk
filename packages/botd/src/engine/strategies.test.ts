@@ -147,7 +147,7 @@ function world(limits: Limits = LIMITS, ordersPerHour = 60) {
           return { orderId: id, status: statuses[id] ?? 'open', dvp: true, source: 'CC', sourceAmount: '1', target: 'USDCx', targetAmount: '1', ...infos[id], ...(id in takers && { takenBySelf: takers[id] }) };
         },
         balances: jest.fn(),
-        referencePrices: async () => ({ 'CC/USDCx': '0.15' }),
+        referencePrices: async () => ({ 'CC/USDCx': '0.15', 'CC/USDT': '0.15' }),
         usdPrices: async () => {
           if (crash.pricesDown) throw new Error('ECONNRESET');
           await crash.pricesHold;
@@ -456,6 +456,33 @@ describe('a strategy order cancelled by hand', () => {
     expect(w.made).toHaveLength(3);
     expect(strategyOf(w)).toMatchObject({ status: 'running', cancelled: ['1:buy'] });
     expect(await w.call('status')).toMatchObject({ result: { strategies: [{ cancelledByUser: ['1:buy'] }] } });
+  });
+
+  it('nor after orders.cancelAll: every slot it cancelled is the user\'s (BUG-1637)', async () => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', grid, false);
+    for (let i = 0; i < 3; i++) await w.tick();
+    await w.call('orders.cancelAll', {}, false);
+    for (let i = 0; i < 3; i++) await w.tick();
+    expect(w.made).toHaveLength(3);
+    expect([...(strategyOf(w).cancelled ?? [])].sort()).toEqual(['0:buy', '1:buy', '2:buy']);
+  });
+
+  it('nor after an orders.cancelAll sent with the status unreadable: reconcile then sees each cancel as the user\'s (BUG-1637)', async () => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', grid, false);
+    for (let i = 0; i < 3; i++) await w.tick();
+    w.crash.orderDown = true;
+    await w.call('orders.cancelAll', {}, false);
+    w.crash.orderDown = false;
+    expect(w.state().openOrders).toHaveLength(3);
+    w.advance(31_000);
+    for (let i = 0; i < 3; i++) await w.tick();
+    expect(w.state().openOrders).toEqual([]);
+    expect(w.made).toHaveLength(3);
+    expect([...(strategyOf(w).cancelled ?? [])].sort()).toEqual(['0:buy', '1:buy', '2:buy']);
   });
 
   it('nor when it was cancelled outside the daemon', async () => {
@@ -1153,8 +1180,8 @@ describe('a settle that lands in the lock window (CAN-2834)', () => {
 
 describe('owner release of a booked take (CAN-2836)', () => {
   const someoneElses = { source: 'CC', sourceAmount: '1', target: 'USDCx', targetAmount: '0.15' };
-  const tookA = async () => {
-    const w = world();
+  const tookA = async (limits?: Limits) => {
+    const w = world(limits);
     await w.unlock();
     w.infos.A = someoneElses;
     await w.call('order.take', { orderId: 'A', amount: '1' }, false);
@@ -1280,21 +1307,104 @@ describe('owner release of a booked take (CAN-2836)', () => {
     expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 
+  it('BUG-1637 cancelAll dequeues a local take without cancelling the maker order', async () => {
+    const w = await tookA();
+    await w.call('orders.cancelAll', {}, false);
+    expect(w.untaken).toContain('A');
+    expect(w.cancelled).toEqual([]);
+    expect(w.state().openOrders).toEqual([]);
+  });
+
+  it('BUG-1637 a repeat take on the same terms written another way keeps its one reservation', async () => {
+    const w = await tookA();
+    w.infos.A = { ...someoneElses, sourceAmount: '1.0000000000', targetAmount: '0.1500' };
+    await expect(w.call('order.take', { orderId: 'A', amount: '1' }, false)).resolves.toMatchObject({ result: { orderId: 'A' } });
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
+  });
+
+  it.each([
+    ['another amount', { sourceAmount: '2', targetAmount: '0.3' }, '2'],
+    ['another price', { targetAmount: '0.16' }, '1'],
+    ['the other side', { source: 'USDCx', sourceAmount: '0.15', target: 'CC', targetAmount: '1' }, '1'],
+  ])('BUG-1637 a repeat take on %s than its booking is refused, the booking left as it was', async (_name, terms, amount) => {
+    const w = await tookA();
+    w.infos.A = { ...someoneElses, ...terms };
+    await expect(w.call('order.take', { orderId: 'A', amount }, false)).rejects.toMatchObject({ data: { reason: 'no_rule' } });
+    expect(w.state().openOrders).toEqual([expect.objectContaining({ orderId: 'A', amount: '1', taken: true })]);
+  });
+
+  it('BUG-1637 a repeat take whose venue view is another allowed pair on the same side, amount and price is refused', async () => {
+    const w = await tookA({ ...LIMITS, allowedPairs: ['CC/USDCx', 'CC/USDT'], maxOrderNotional: { USDCx: '100', USDT: '100' } });
+    const onTheOtherPair = { source: 'CC', sourceAmount: '1', target: 'USDT', targetAmount: '0.15' };
+    // The other pair passes the limits on its own: only the earlier booking on CC/USDCx refuses the repeat take.
+    w.infos.B = onTheOtherPair;
+    await expect(w.call('order.take', { orderId: 'B', amount: '1' }, false)).resolves.toMatchObject({ result: { orderId: 'B' } });
+    w.infos.A = onTheOtherPair;
+    await expect(w.call('order.take', { orderId: 'A', amount: '1' }, false)).rejects.toMatchObject({ data: { reason: 'no_rule' } });
+    expect(w.state().openOrders).toEqual([
+      expect.objectContaining({ orderId: 'A', pair: 'CC/USDCx', taken: true }),
+      expect.objectContaining({ orderId: 'B', pair: 'CC/USDT', taken: true }),
+    ]);
+  });
+
+  it('BUG-1637 a take of our own resting order is judged by the limits, not as a take booked on other terms', async () => {
+    const w = world();
+    await w.unlock();
+    await w.call('order.make', { base: 'CC', quote: 'USDCx', side: 'buy', amount: '1', price: '0.15' }, false);
+    // The venue shows o1 as a sell of 102 CC: other terms than its resting booking, over maxOrderAmount.
+    w.infos.o1 = { source: 'USDCx', sourceAmount: '15.3', target: 'CC', targetAmount: '102' };
+    await expect(w.call('order.take', { orderId: 'o1', amount: '102' }, false)).rejects.toMatchObject({ data: { reason: 'order_size_exceeded' } });
+  });
+
+  it('BUG-1637 a repeat take that reaches the loop after the owner released its booking is called off and dequeued', async () => {
+    const w = await tookA();
+    let book!: () => void;
+    w.crash.takeHold = new Promise<void>((r) => (book = r));
+    const atTake = new Promise<void>((r) => (w.crash.atTake = r));
+    const outcome = w.call('order.take', { orderId: 'A', amount: '1' }, false).then(() => 'booked', (err: unknown) => err);
+    await atTake;
+    await expect(release(w)).resolves.toMatchObject({ result: { released: true } });
+    // Its state read came before the release: the take lands in the loop's queue only after the release dequeued it.
+    w.crash.queued!.add('A');
+    book();
+    expect(await outcome).toMatchObject({ code: ERROR.INVALID_PARAMS, data: { reason: 'cancelled' } });
+    expect(w.state().openOrders).toEqual([]);
+    expect(w.crash.queued?.has('A')).toBe(false);
+  });
+
+  it.each([
+    ['pause', { code: ERROR.PAUSED }],
+    ['orders.cancelAll', { code: ERROR.INVALID_PARAMS, data: { reason: 'cancelled' } }],
+  ] as const)('BUG-1637 a repeat take whose booking %s drops before the take is booked is called off, not booked again', async (method, fault) => {
+    const w = await tookA();
+    let book!: () => void;
+    w.crash.takeHold = new Promise<void>((r) => (book = r));
+    const atTake = new Promise<void>((r) => (w.crash.atTake = r));
+    const outcome = w.call('order.take', { orderId: 'A', amount: '1' }, false).then(() => 'booked', (err: unknown) => err);
+    await atTake;
+    await w.call(method, method === 'pause' ? { reason: 'owner stop' } : {}, false);
+    expect(w.state().openOrders).toEqual([]);
+    book();
+    expect(await outcome).toMatchObject(fault);
+    expect(w.state().openOrders).toEqual([]);
+    expect(w.crash.queued?.has('A')).toBe(false);
+  });
+
   it('taking the order again after an unlock does not vouch for the earlier booking: pause and release keep both', async () => {
     const w = await tookA();
     await w.call('lock', {}, true);
     await w.unlock();
     await w.call('order.take', { orderId: 'A', amount: '1' }, false);
-    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'A']);
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
     const before = w.untaken.length;
     // The take queued again calls off cleanly, yet the earlier booking's accept went out through a loop that is gone.
     await w.call('pause', { reason: 'owner stop' }, false);
-    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'A']);
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
     // Kept on the book, yet called off: no accept retries while paused.
-    expect(w.untaken.slice(before)).toEqual(['A', 'A']);
+    expect(w.untaken.slice(before)).toEqual(['A']);
     expect(w.crash.queued?.has('A')).toBe(false);
     await expect(release(w)).rejects.toMatchObject({ data: { reason: 'may_be_trade' } });
-    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'A']);
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 
   it('calls a take of the same order queued during its venue read off too, before it decides', async () => {
@@ -1344,7 +1454,7 @@ describe('owner release of a booked take (CAN-2836)', () => {
     read();
     await expect(releasing).rejects.toMatchObject({ data: { reason: 'may_be_trade' } });
     expect(w.untaken.length).toBe(before);
-    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'A']);
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 
   it('a release whose engine a lock replaced during its read is refused, though that engine booked the take', async () => {
@@ -1375,7 +1485,7 @@ describe('owner release of a booked take (CAN-2836)', () => {
     await w.call('order.take', { orderId: 'A', amount: '1' }, false);
     read();
     await expect(first).rejects.toMatchObject({ data: { reason: 'may_be_trade' } });
-    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'A']);
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 
   it('a take queued again after a resume while pause cancels is called off with the rest, and kept booked once its accept is out', async () => {
@@ -1389,14 +1499,29 @@ describe('owner release of a booked take (CAN-2836)', () => {
       await atCancel;
       await w.call('resume', {}, true);
       await w.call('order.take', { orderId: 'A', amount: '1' }, false);
-      expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'o1', 'A']);
+      expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'o1']);
       if (out) w.crash.sent = ['A'];
       const before = w.untaken.length;
       cancel();
       await pausing;
       expect(w.untaken.slice(before)).toContain('A');
-      expect(w.state().openOrders.map((o) => o.orderId)).toEqual(out ? ['A', 'A'] : []);
+      expect(w.state().openOrders.map((o) => o.orderId)).toEqual(out ? ['A'] : []);
     }
+  });
+
+  it('BUG-1637 cancelAll answers only the orders it took off the book: a take queued again with its accept out stays booked and unlisted', async () => {
+    const w = await tookA();
+    await w.call('order.make', { base: 'CC', quote: 'USDCx', side: 'buy', amount: '1', price: '0.15' }, false);
+    let cancel!: () => void;
+    w.crash.cancelHold = new Promise<void>((r) => (cancel = r));
+    const atCancel = new Promise<void>((r) => (w.crash.atCancel = r));
+    const cancelling = w.call('orders.cancelAll', {}, false);
+    await atCancel;
+    await w.call('order.take', { orderId: 'A', amount: '1' }, false);
+    w.crash.sent = ['A'];
+    cancel();
+    expect(await cancelling).toMatchObject({ result: { cancelled: ['o1'] } });
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 
   it('a lock with no unlock while pause cancels: its final write still drops the takes it called off', async () => {
@@ -1427,7 +1552,7 @@ describe('owner release of a booked take (CAN-2836)', () => {
     await w.call('order.take', { orderId: 'A', amount: '1' }, false);
     cancel();
     await pausing;
-    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A', 'A']);
+    expect(w.state().openOrders.map((o) => o.orderId)).toEqual(['A']);
   });
 });
 

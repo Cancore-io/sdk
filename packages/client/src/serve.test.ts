@@ -202,6 +202,49 @@ test.each<[string, Partial<Order>, (id: string) => Promise<Settled>]>([
   expect(reads.get(`o${DONE_LIMIT}`)).toBe(1);
 }, 30_000);
 
+test('an expired swap is remembered only as long as its order: forgotten from done, a swap still locked is reported again', async () => {
+  const orders = Array.from({ length: DONE_LIMIT + 1 }, (_, i) => order(`o${i}`, { status: 'cancelled', swapId: `s${i}` }));
+  const byId = new Map(orders.map((o) => [o.id, o]));
+  const reads = new Map<string, number>();
+  const { acct } = account([], async (id) => settledOf(id));
+  Object.assign(acct.swap, {
+    get: async (id: string) => (reads.set(id, (reads.get(id) ?? 0) + 1), byId.get(id)!),
+    listMine: async ({ statusFilter, page = 1, pageSize = 100 }: { statusFilter?: string; page?: number; pageSize?: number }) => {
+      if (statusFilter !== 'accepted') return { items: [], page, pageSize, total: 0 };
+      return { items: orders.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: orders.length };
+    },
+  });
+  const events: ServeEvent[] = [];
+  const handle = serve(acct, { reconcileMs: 1, autoWithdraw: false, onEvent: (e) => events.push(e) }, async (swapId) => swapId === 's0');
+  await until(() => (reads.get('o0') ?? 0) >= 2);
+  await handle.stop();
+  expect(events.filter((e) => e.type === 'expired').map((e) => (e as { swapId: string }).swapId)).toEqual(['s0', 's0']);
+}, 30_000);
+
+test('BUG-1637 an expired trade the loop was settling, forgotten from done, is reported again while still locked', async () => {
+  const others = Array.from({ length: DONE_LIMIT }, (_, i) => order(`x${i}`, { status: 'cancelled', swapId: `t${i}` }));
+  const reads = new Map<string, number>();
+  const events: ServeEvent[] = [];
+  const { acct } = account([], async () => {
+    throw Object.assign(new Error('expired'), { last: { status: 'dvp_expired' }, swapId: 's0', withdrawable: false });
+  });
+  const o0 = () => ((reads.get('o0') ?? 0) <= 1 ? order('o0') : order('o0', { status: 'cancelled', swapId: 's0' }));
+  Object.assign(acct.swap, {
+    get: async (id: string) => (reads.set(id, (reads.get(id) ?? 0) + 1), id === 'o0' ? o0() : others.find((o) => o.id === id)!),
+    listMine: async ({ statusFilter, page = 1, pageSize = 100 }: { statusFilter?: string; page?: number; pageSize?: number }) => {
+      if (statusFilter !== 'accepted') return { items: [], page, pageSize, total: 0 };
+      const first = !events.some((e) => e.type === 'expired');
+      const items = first ? [order('o0')] : [...others, order('o0')];
+      return { items: items.slice((page - 1) * pageSize, page * pageSize), page, pageSize, total: items.length };
+    },
+  });
+  const handle = serve(acct, { reconcileMs: 1, autoWithdraw: false, onEvent: (e) => events.push(e) }, async (swapId) => swapId === 's0');
+  await until(() => (reads.get('o0') ?? 0) >= 2);
+  await new Promise((r) => setTimeout(r, 100));
+  await handle.stop();
+  expect(events.filter((e) => e.type === 'expired').map((e) => (e as { swapId: string }).swapId)).toEqual(['s0', 's0']);
+}, 30_000);
+
 /** Orders o0..o{n-1}, each expired (order cancelled, swap dvp_expired); listSwaps pages them newest first. */
 function expiredAccount(n: number, lockedIds: Set<string>) {
   const orders = Array.from({ length: n }, (_, i) => order(`o${i}`, { status: 'cancelled', swapId: `s${i}` }));
@@ -358,27 +401,125 @@ test('untake before the accept is sent drops the take; after it has started it c
   void handle.stop();
 });
 
-test('a take whose accept the venue refused is not retried after untake', async () => {
+test('BUG-1637 a definitively refused take stays idle until an explicit retry', async () => {
   const theirs = order('flaky', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
   let attempts = 0;
   const events: ServeEvent[] = [];
   const { acct, calls } = account([theirs], async (_id, opts) => {
     attempts++;
     // A 4xx: the venue's word that the accept did not happen.
-    (opts as SettleRun).onAcceptRefused?.();
-    throw new Error('409');
+    (opts as SettleRun).onAcceptRefused?.(false);
+    throw new Error('400');
   });
   const handle = serve(acct, { concurrency: 1, reconcileMs: 5, onEvent: (e) => events.push(e) }, noneLocked);
   handle.take('flaky');
   await until(() => attempts >= 1);
   await new Promise((r) => setImmediate(r));
-  // Not in flight any more: untake stops the retry the next poll would start.
+  await new Promise((r) => setTimeout(r, 30));
+  expect(attempts).toBe(1);
+  handle.take('flaky');
+  await until(() => attempts === 2);
   expect(handle.untake('flaky')).toBe(true);
   expect(handle.mayBeTrade('flaky')).toBe(false);
   const before = calls.length;
   await new Promise((r) => setTimeout(r, 30));
   expect(calls.length).toBe(before);
   await handle.stop();
+});
+
+test('BUG-1637 a refused take costs no reads on later polls until an explicit retry', async () => {
+  const theirs = order('refused', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
+  let attempts = 0;
+  const { acct } = account([theirs], async (_id, opts) => {
+    attempts++;
+    (opts as SettleRun).onAcceptRefused?.(false);
+    throw new Error('400');
+  });
+  const get = acct.swap.get;
+  let reads = 0;
+  (acct.swap as { get: (id: string) => Promise<Order> }).get = async (id) => (reads++, get(id));
+  const handle = serve(acct, { concurrency: 1, reconcileMs: 5 }, noneLocked);
+  try {
+    handle.take('refused');
+    await until(() => attempts === 1);
+    await new Promise((r) => setTimeout(r, 10));
+    const readsAfterRefusal = reads;
+    await new Promise((r) => setTimeout(r, 50));
+    expect(reads).toBe(readsAfterRefusal);
+  } finally {
+    await handle.stop();
+  }
+});
+
+test('BUG-1637 a refused accept of a take this account accepted on an earlier run does not park it: the next poll drives it on', async () => {
+  const theirs = order('resumed', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
+  let runs = 0;
+  const { acct } = account([theirs], async () => {
+    throw new Error('unused');
+  });
+  (acct as unknown as { take: (id: string, o: SettleRun) => Promise<Settled> }).take = async (_id, o) => {
+    runs++;
+    // First run: the account finds its accept from an earlier run (none sent now), and a later step fails.
+    if (runs === 1) {
+      o.onAccepted?.();
+      throw new Error('allocate failed');
+    }
+    // A lagging read shows the order open, so the accept goes out again and the venue refuses it for good.
+    if (o.beforeAccept && !o.beforeAccept()) throw Object.assign(new Error('called off'), { name: 'TakeCancelledError' });
+    o.onAcceptRefused?.(false);
+    throw new Error('400 order is not open');
+  };
+  const handle = serve(acct, { concurrency: 1, reconcileMs: 5 }, noneLocked);
+  try {
+    handle.take('resumed');
+    await until(() => runs >= 3);
+    expect(handle.mayBeTrade('resumed')).toBe(true);
+  } finally {
+    await handle.stop();
+  }
+});
+
+test('BUG-1637 a take accepted here that another account ends up with is forgotten: not queued, never a trade', async () => {
+  const theirs = order('lost', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
+  const { acct } = account([theirs], async () => {
+    throw new Error('unused');
+  });
+  (acct as unknown as { take: (id: string, o: SettleRun) => Promise<Settled> }).take = async (_id, o) => {
+    if (o.beforeAccept && !o.beforeAccept()) throw Object.assign(new Error('called off'), { name: 'TakeCancelledError' });
+    o.onAccepted?.();
+    throw new Error('allocate failed');
+  };
+  const handle = serve(acct, { concurrency: 1, reconcileMs: 5 }, noneLocked);
+  try {
+    handle.take('lost');
+    await until(() => handle.mayBeTrade('lost'));
+    Object.assign(theirs, { status: 'accepted', opponentUserId: 'other' });
+    await until(() => !handle.mayBeTrade('lost'));
+    expect(handle.untake('lost')).toBe(false);
+  } finally {
+    await handle.stop();
+  }
+});
+
+test('BUG-1637 retries a retryable take on the next reconcile without an explicit take', async () => {
+  const theirs = order('temporary', { status: 'open', initiatorUserId: 'them', opponentUserId: null as never });
+  let attempts = 0;
+  const { acct } = account([theirs], async (id, opts) => {
+    if (++attempts === 1) {
+      (opts as SettleRun).onAcceptRefused?.(true);
+      throw new Error('429');
+    }
+    return settledOf(id);
+  });
+  const events: ServeEvent[] = [];
+  const handle = serve(acct, { reconcileMs: 5, onEvent: (event) => events.push(event) }, noneLocked);
+  try {
+    handle.take(theirs.id);
+    await until(() => events.some((event) => event.type === 'settled'));
+    expect(attempts).toBe(2);
+  } finally {
+    await handle.stop();
+  }
 });
 
 test('a take accepted on an earlier run stays a trade: a failed later step does not make it untakeable', async () => {
@@ -465,12 +606,13 @@ test('a refusal after an earlier accept with an unknown outcome keeps the take i
     runs++;
     if (o.beforeAccept && !o.beforeAccept()) throw Object.assign(new Error('called off'), { name: 'TakeCancelledError' });
     // First attempt: the answer is lost. Second: the venue says 400, because the first one already took the order.
-    if (runs > 1) o.onAcceptRefused?.();
+    if (runs > 1) o.onAcceptRefused?.(false);
     throw runs === 1 ? new TypeError('fetch failed') : new Error('400 order is not open');
   };
   const handle = serve(acct, { concurrency: 1, reconcileMs: 5 }, noneLocked);
   handle.take('twice');
-  await until(() => runs >= 2);
+  // BUG-1637: not marked refused either, so the next reconcile sends the accept again.
+  await until(() => runs >= 3);
   await new Promise((r) => setImmediate(r));
   expect(handle.untake('twice')).toBe(false);
   expect(handle.mayBeTrade('twice')).toBe(true);
