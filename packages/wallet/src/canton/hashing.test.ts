@@ -204,14 +204,25 @@ describe('topology multihash and base64', () => {
   // CodeQL on sdk#276: `/=+$/` backtracks quadratically on a run of `=` that does not end the string, and the
   // topology check decodes what the server sends.
   // A regex replace is where the backtracking lives; the decoder trims padding by index (RX-4, sdk#276 audit r3).
-  test('a long run of padding is refused without a regex replace', () => {
-    const replace = jest.spyOn(String.prototype, 'replace');
+  // test, match, replace and search all run through RegExp.prototype.exec, so the spy sits there (RX-4, audit r4).
+  // The toThrow(regex) matcher calls exec itself: the error is caught inside the spy window and asserted after it.
+  // Length 100001 is 1 mod 4, so the decoder refuses before its alphabet regex runs.
+  test('a long run of padding is refused without running any regex', () => {
+    const exec = jest.spyOn(RegExp.prototype, 'exec');
+    let message = '';
+    let calls = -1;
     try {
-      expect(() => fromBase64(`${'='.repeat(100_000)}A`)).toThrow(/not base64/);
-      expect(replace).not.toHaveBeenCalled();
+      try {
+        fromBase64(`${'='.repeat(100_000)}A`);
+      } catch (e) {
+        message = String(e);
+      }
+      calls = exec.mock.calls.length;
     } finally {
-      replace.mockRestore();
+      exec.mockRestore();
     }
+    expect(message).toContain('not base64');
+    expect(calls).toBe(0);
   });
 });
 
