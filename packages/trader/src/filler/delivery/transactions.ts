@@ -167,6 +167,7 @@ export class TransactionDriver {
   readonly chain: EvmChainId;
   readonly address: Hex;
   private readonly chainId: bigint;
+  private readonly nonceWork = new Map<bigint, Promise<void>>();
   private lastTurn: Promise<void> = Promise.resolve();
   private turn: NonceTurn | undefined;
 
@@ -272,6 +273,18 @@ export class TransactionDriver {
     return bound;
   }
 
+  /** Serializes reads and writes of an open nonce with its tracker. The lease still fences other replicas. */
+  async withNonceWork<T>({ nonce }: NonceLease, work: () => Promise<T>): Promise<T> {
+    const result = (this.nonceWork.get(nonce) ?? Promise.resolve()).then(work);
+    const barrier = result.then(() => undefined, () => undefined);
+    this.nonceWork.set(nonce, barrier);
+    try {
+      return await result;
+    } finally {
+      if (this.nonceWork.get(nonce) === barrier) this.nonceWork.delete(nonce);
+    }
+  }
+
   /** Extends a held lease; null when it is no longer held. */
   renew(lease: NonceLease): Promise<NonceLease | null> {
     return this.options.store.nonces.renew(lease, this.options.leaseTtlMs);
@@ -327,9 +340,10 @@ export class TransactionDriver {
       if (!(error instanceof FeeCeilingError)) throw error;
       market = { maxFeePerGas: 0n, maxPriorityFeePerGas: 0n };
     }
+    const raised = (previous: bigint) => previous === 0n ? 1n : ceilPercent(previous, bump);
     const fees = {
-      maxFeePerGas: max(market.maxFeePerGas, ceilPercent(last.maxFeePerGas, bump)),
-      maxPriorityFeePerGas: max(market.maxPriorityFeePerGas, ceilPercent(last.maxPriorityFeePerGas, bump)),
+      maxFeePerGas: max(market.maxFeePerGas, raised(last.maxFeePerGas)),
+      maxPriorityFeePerGas: max(market.maxPriorityFeePerGas, raised(last.maxPriorityFeePerGas)),
     };
     if (fees.maxPriorityFeePerGas > fees.maxFeePerGas) fees.maxFeePerGas = fees.maxPriorityFeePerGas;
     const ceiling = this.options.fees.maxFeePerGasWei;
@@ -337,7 +351,7 @@ export class TransactionDriver {
     // settle is not in RELATIVE_CAP_KINDS. A kind both urgent and capped would be refused here.
     if (options.urgent && ceiling !== undefined && fees.maxFeePerGas < ceiling) fees.maxFeePerGas = ceiling;
     if (options.first && options.kind && RELATIVE_CAP_KINDS.has(options.kind)) {
-      const cap = options.first.maxFeePerGas * REPLACEMENT_FEE_CAP_MULTIPLE;
+      const cap = max(1n, options.first.maxFeePerGas) * REPLACEMENT_FEE_CAP_MULTIPLE;
       if (fees.maxFeePerGas > cap) {
         throw new ReplacementCapError(`${this.chain}: a replacement needs maxFeePerGas ${fees.maxFeePerGas}, above ${REPLACEMENT_FEE_CAP_MULTIPLE}× the first fee ${options.first.maxFeePerGas}`);
       }

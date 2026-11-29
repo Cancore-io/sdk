@@ -4,7 +4,7 @@ import { ERROR } from './protocol/index';
 import type { BotState } from './types';
 
 /** Someone else's order as a trade of ours on an allowed pair (`takeView`): what a take books. */
-export type Taken = { base: string; quote: string; side: 'buy' | 'sell'; amount: string; price: string };
+export type Taken = { quoteAmount: string; base: string; quote: string; side: 'buy' | 'sell'; amount: string; price: string };
 
 /** A take booked earlier on other terms than `taken` (BUG-1637): replacing it for the limit check would leave its smaller or other-pair reservation on the book. Throws on an amount that does not parse. */
 export function bookedOnOtherTerms(book: BotState['openOrders'], orderId: string, taken: Taken): boolean {

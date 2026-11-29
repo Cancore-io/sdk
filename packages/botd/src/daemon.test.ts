@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { createDispatcher, defaultDeps, start, type Deps } from './daemon';
+import { createDispatcher, defaultDeps, start, takeView, type Deps } from './daemon';
 import { connect } from './ipc/client';
+import { main as runCli } from './cli';
+import { openLockedAudit } from './state-lock';
 import { DEFAULTS, loadConfig } from './config';
 import { ERROR, JSONRPC_VERSION, type Method, type RpcRequest } from './protocol/index';
 import type { BotState, Limits } from './types';
@@ -69,6 +71,34 @@ function fakeDeps(log: string[]) {
 
 const req = <M extends Method>(method: M, params: unknown = {}): RpcRequest => ({ jsonrpc: JSONRPC_VERSION, id: 1, method, params: params as never });
 const order = (amount: string) => req('order.make', { base: 'CC', quote: 'USDCx', side: 'buy', amount, price: '0.15' });
+
+it('BUG-1620 a sell take receives the source quote amount and gives the target base amount', () => {
+  expect(takeView({
+    orderId: 'sell',
+    status: 'open',
+    dvp: true,
+    source: 'USDCx',
+    sourceAmount: '15',
+    target: 'CC',
+    targetAmount: '100',
+  }, ['CC/USDCx'])).toEqual({
+    base: 'CC', quote: 'USDCx', side: 'sell', amount: '100', quoteAmount: '15', price: '0.15',
+  });
+});
+
+it('BUG-1620 a buy take gives the exact target quote amount, not one rebuilt from the floored price', () => {
+  expect(takeView({
+    orderId: 'buy',
+    status: 'open',
+    dvp: true,
+    source: 'CC',
+    sourceAmount: '100',
+    target: 'USDCx',
+    targetAmount: '15.0000000001',
+  }, ['CC/USDCx'])).toEqual({
+    base: 'CC', quote: 'USDCx', side: 'buy', amount: '100', quoteAmount: '15.0000000001', price: '0.15',
+  });
+});
 
 describe('dispatcher', () => {
   it('audits, then gates, then calls the engine', async () => {
@@ -205,6 +235,51 @@ describe('start', () => {
   let dir: string;
   beforeEach(() => (dir = mkdtempSync(join(tmpdir(), 'botd-d-'))));
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('BUG-1623 closes the owner socket and audit if the agent socket cannot start', async () => {
+    const { deps } = fakeDeps([]);
+    const config = {
+      ...DEFAULTS, clientsGroup: undefined as never, agentSocket: join(dir, 'occupied'), ownerSocket: join(dir, 'owner.sock'),
+    };
+    writeFileSync(config.agentSocket, 'fixture');
+    await expect(start(config, deps)).rejects.toThrow(/not a socket/);
+    expect(() => statSync(config.ownerSocket)).toThrow(/ENOENT/);
+    expect(deps.audit.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('BUG-1623 locks before touching audit and releases after an audit open fails', async () => {
+    const path = join(dir, 'audit.jsonl');
+    const otherAudit = join(dir, 'other-audit.jsonl');
+    const audit = await openLockedAudit(dir, path);
+    try {
+      expect(statSync(join(dir, 'daemon.lock.sqlite')).mode & 0o777).toBe(0o600);
+      await expect(openLockedAudit(dir, otherAudit)).rejects.toThrow(/Cannot lock/);
+      expect(() => statSync(otherAudit)).toThrow(/ENOENT/);
+    } finally {
+      await audit.close();
+    }
+
+    mkdirSync(otherAudit);
+    await expect(openLockedAudit(dir, otherAudit)).rejects.toThrow();
+    const reopened = await openLockedAudit(dir, path);
+    await reopened.close();
+  });
+
+  it('BUG-1623 audit verify reports a torn file without recovery through the CLI', async () => {
+    const config = join(dir, 'config.json');
+    const journal = join(dir, 'audit.jsonl');
+    const torn = Buffer.from('{"seq":');
+    writeFileSync(config, JSON.stringify({ stateDir: dir }), { mode: 0o600 });
+    writeFileSync(journal, torn, { mode: 0o600 });
+    const output = jest.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await expect(runCli(['--config', config, 'audit', 'verify'])).resolves.toBe(3);
+    } finally {
+      output.mockRestore();
+    }
+    expect(readFileSync(journal)).toEqual(torn);
+    expect(readdirSync(dir).sort()).toEqual(['audit.jsonl', 'config.json']);
+  });
 
   it('serves owner methods only on the owner socket', async () => {
     const { deps } = fakeDeps([]);
@@ -443,6 +518,7 @@ describe('the network comes from the API host (CAN-2979)', () => {
     try {
       const fetchImpl = jest.fn();
       const deps = await defaultDeps({ ...DEFAULTS, stateDir, baseUrl, ...(network && { network }) }, { fetchImpl });
+      await expect(defaultDeps({ ...DEFAULTS, stateDir, baseUrl, ...(network && { network }) }, { fetchImpl })).rejects.toThrow(/Cannot lock/);
       await deps.audit.close();
       expect(deps.createEngine).toEqual(expect.any(Function));
       expect(fetchImpl).not.toHaveBeenCalled();
