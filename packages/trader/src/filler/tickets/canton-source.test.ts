@@ -281,6 +281,8 @@ describe('V-C1…V-C7 on the golden Canton-source order (CAN-1863, CAN-3408)', (
     const ok = intentOf(input, orderHash, GOLDEN_LEGS, '1');
     expect(isCantonIntent(ok)).toBe(true);
     expect(isCantonIntent({ ...ok, allocation: { ...ok.allocation!, lockedHoldingGuardian: 1 } })).toBe(false);
+    expect(isCantonIntent({ ...ok, allocation: { ...ok.allocation!, lockedHoldingGuardian: '' } })).toBe(false);
+    expect(isCantonIntent({ ...ok, allocation: { ...ok.allocation!, lockedHoldingGuardian: null } })).toBe(false);
     expect(isCantonIntent({ ...ok, allocation: null })).toBe(true);
     expect(isCantonIntent({ ...ok, amount: 1250.5 })).toBe(false);
     expect(isCantonIntent({ ...ok, allocation: { ...ok.allocation!, legs: [{ ...ok.allocation!.legs[0]!, amount: 1 }] } })).toBe(false);
@@ -291,6 +293,46 @@ describe('V-C1…V-C7 on the golden Canton-source order (CAN-1863, CAN-3408)', (
     expect(isCantonIntent({ ...ok, settlementFactory: null })).toBe(true);
     expect(isCantonIntent({ ...ok, settlementFactory: { contractId: '00sf', live: 'true' } })).toBe(false);
     expect(isCantonIntent({ ...ok, settlementFactory: { live: true } })).toBe(false);
+  });
+
+  /** V-C4 of the golden order against `registry`, the intent mutated first; the checks passed and the refusal, if any. */
+  async function againstRegistry(registry: CantonTransferFactory, mutate: (i: CantonIntent) => void = () => undefined) {
+    const { input, order, orderHash } = golden.vector;
+    const intent = intentOf(input, orderHash, GOLDEN_LEGS, String(input.fillDeadline + 3_600));
+    mutate(intent);
+    const passed: string[] = [];
+    const run = checkCantonSource(
+      {
+        order, ticket: { orderHash, repayTo: repayToFromParty(PARTY) } as TicketJson, party: PARTY, fillerId: 'acme', requiredProofWindowSec: 2_700,
+        reader: reader(intent), registries: { [input.instrumentAdmin]: [registry] },
+      },
+      (check) => void passed.push(check),
+    );
+    return { passed, error: await run.then(() => undefined, (e: unknown) => e) };
+  }
+
+  test('BUG-1613 V-C4: a CNRX pin that names no guardian refuses an intent without evidence, never matching undefined to undefined', async () => {
+    const { guardian: _g, ...unguarded } = registryOf(true);
+    const { passed, error } = await againstRegistry(unguarded, (i) => void delete i.allocation!.lockedHoldingGuardian);
+    expect(error).toBeInstanceOf(TicketRefusal);
+    expect(error).toMatchObject({ check: 'V-C4', reason: 'ESCROW_MISMATCH' });
+    expect(passed).toEqual(['V-C1', 'V-C2', 'V-C3']);
+  });
+
+  test('CAN-3866: the allocation exactly as backend allocationWire serves it, with and without the producer evidence', async () => {
+    // backend apps/trading/src/filler-canton/filler-intent.ts allocationWire, plus lockedHoldingGuardian only on a proven set.
+    const WIRE_KEYS = ['admin', 'authorizer', 'committed', 'contractId', 'executors', 'legs', 'settlementDeadline', 'settlementId', 'templateId'];
+    const { input, orderHash } = golden.vector;
+    const { lockedHoldingGuardian: _l, ...served } = intentOf(input, orderHash, GOLDEN_LEGS, '1').allocation!;
+    expect(Object.keys(served).sort()).toEqual(WIRE_KEYS);
+
+    const full = await againstRegistry(registryOf(true));
+    expect(full).toEqual({ passed: ['V-C1', 'V-C2', 'V-C3', 'V-C4', 'V-C5', 'V-C6', 'V-C7'], error: undefined });
+    // A missing holding or a mixed set makes the producer omit the field: the same body as an older backend.
+    const omitted = await againstRegistry(registryOf(true), (i) => void delete i.allocation!.lockedHoldingGuardian);
+    expect(omitted.error).toMatchObject({ check: 'V-C4', reason: 'ESCROW_MISMATCH' });
+    const foreign = await againstRegistry(registryOf(true), (i) => void (i.allocation!.lockedHoldingGuardian = 'guardian-prime::1220'));
+    expect(foreign.error).toMatchObject({ check: 'V-C4', reason: 'ESCROW_MISMATCH' });
   });
 
   test('the registries come from the reader (CantonOperations.registries) when the input names none: a stand registrar', async () => {

@@ -7,7 +7,7 @@ import type { Hex } from '@cancore/contracts';
 import { checkHoldingsTransfer } from './checks';
 import { CANTON_ALLOCATION_TEMPLATES, CANTON_TRANSFER_FACTORIES, registriesProblem, type CantonTransferFactory } from './factories';
 import { NODE_KEY, party } from './fixtures';
-import { CantonRefusal } from './legs';
+import { CantonRefusal, StatedInputRefusal } from './legs';
 import type { PreparedOf } from './operations';
 import { checkPreapprovalCreate } from './preapproval-check';
 import type { CantonTransaction, DamlValue, TransactionNode } from './transaction';
@@ -127,6 +127,17 @@ describe('holdings.transfer of CNRX under cnrx-registry 0.2.6: the first input s
     ['no guardian signature', { ...input('h2', '10'), signatories: [ADMIN, ME] }],
   ])('BUG-1613 refuses a later stated input with %s while the first is honest', (_name, h2) => {
     refused(() => check()(prepared, [transfer({ inputs: [input('h1', '20'), h2] })]), /pinned guardian mark or signature/);
+  });
+
+  test('BUG-1613: a CNRX pin past 0.2.3 that names no guardian refuses the honest transfer, never dropping the guardian checks', () => {
+    const unguarded = { [ADMIN]: pinned.map(({ guardian: _g, ...f }) => f) };
+    refused(() => check(unguarded)(prepared, [transfer()]), /factory lacks its pinned admin or guardian signature/);
+  });
+
+  test('BUG-1613: a later stated input without the guardian signature is a stated-input refusal, one order, not the route', () => {
+    const run = () => check()(prepared, [transfer({ inputs: [input('h1', '20'), { ...input('h2', '10'), signatories: [ADMIN, ME] }] })]);
+    expect(run).toThrow(StatedInputRefusal);
+    expect(run).toThrow(/pinned guardian mark or signature/);
   });
 
   test.each([
