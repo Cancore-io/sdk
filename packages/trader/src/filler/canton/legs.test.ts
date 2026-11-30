@@ -104,7 +104,7 @@ describe('the fingerprint and the multihash are Canton’s', () => {
     const head = cat(new Uint8Array([0x0a, ...varint]), raw!);
     // The version is pinned (CAN-2414): absent or another one is refused.
     expect(() => decodeTopology(head)).toThrow(/unexpected field/);
-    expect(() => decodeTopology(cat(head, new Uint8Array([0x10, 0x1f])))).toThrow(/version 31, not 30/);
+    expect(() => decodeTopology(cat(head, new Uint8Array([0x10, 0x20])))).toThrow(/version 32, not 30 or 31/);
     expect(() => decodeTopology(cat(head, new Uint8Array([0x18, 0x01])))).toThrow(/unexpected field/);
     expect(() => decodeTopology(cat(head, new Uint8Array([0x10, 0x1e, 0x00])))).toThrow(/unexpected bytes/);
     expect(() => decodeTopology(cat(new Uint8Array([0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), raw!))).toThrow(/varint/);
