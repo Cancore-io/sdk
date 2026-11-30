@@ -105,12 +105,28 @@ describe('the topology of a new party is signed only when it is the expected one
       ['a hosting participant only nominated', '10021804', '10021801', /hosting state is 1, not Active/],
       ['a hosting participant freezing', '10021804', '10021802', /hosting state is 2, not Active/],
       ['a hosting participant still onboarding', '10021804', '10021803', /hosting state is 3, not Active/],
+      ['a hosting participant in a state past Active', '10021804', '10021805', /hosting state is 5, not Active/],
       ['a hosting state written as unspecified', '10021804', '10021800', /does not decode/],
       ['the signing keys under the v30 field number', '223b0a37', '323b0a37', /does not decode/],
       ['the hosting moved to another mapping field', '1af6014af301', '1af60142f301', /does not decode/],
     ] as const)('a v31 transaction carrying %s', (_name, from, to, detail) => {
       const [tx, multihash] = v31With([from, to]);
       refusedWith(() => verifyPartyTopology([tx], multihash, expectV31), detail);
+    });
+
+    // Each of these decodes under a schema that declares more than v31 does: only the strict v31 schema refuses it.
+    test.each([
+      ['an unknown field on the v31 hosting participant', [['0afd01', '0aff01'], ['1af6014af301', '1af8014af501'], ['1a5d0a57', '1a5f0a57'], ['10021804223b', '100218042801223b']]],
+      ['an unknown field on the v31 hosting', [['0afd01', '0aff01'], ['1af6014af301', '1af8014af501'], ['30011001101f', '300110012801101f']]],
+    ] as const)('a v31 transaction carrying %s', (_name, swaps) => {
+      const [tx, multihash] = v31With(...swaps);
+      refusedWith(() => verifyPartyTopology([tx], multihash, expectV31), /does not decode/);
+    });
+
+    test('a well-formed v31 PartyToKeyMapping is not a v31 allocation', () => {
+      const keyMapping = Uint8Array.from([0x0a, 0x09, 0x08, 0x01, 0x10, 0x01, 0x1a, 0x03, 0x82, 0x01, 0x00, 0x10, 0x1f]);
+      const multihash = bytesToHex(cantonHash(55, multiHashInput([cantonHash(11, keyMapping)])));
+      refusedWith(() => verifyPartyTopology([Buffer.from(keyMapping).toString('base64')], multihash, expectV31), /does not decode/);
     });
 
     test('a v31 hosting participant with no state is not Active', () => {
