@@ -1,4 +1,4 @@
-import { CAPTURE } from './topology.capture';
+import { CAPTURE, CAPTURE_V31 } from './topology.capture';
 import { cantonHash, fromBase64, multiHashInput } from './hashing';
 import { bytesToHex } from '../bytes';
 import { decodeTopology, TopologyRefusal, verifyPartyTopology, type PartyExpectation } from './topology';
@@ -79,10 +79,40 @@ describe('the topology of a new party is signed only when it is the expected one
   test('a versioned wrapper of another version', () => {
     const bytes = fromBase64(own.topologyTransactions[0]);
     const bumped = Uint8Array.from(bytes);
-    bumped[bumped.length - 1] = 31;
+    bumped[bumped.length - 1] = 32;
     const tx = Buffer.from(bumped).toString('base64');
     const multihash = bytesToHex(cantonHash(55, multiHashInput([cantonHash(11, bumped)])));
     refusedWith(() => verifyPartyTopology([tx], multihash, expectA), /does not decode/);
+  });
+
+  describe('Canton 3.7 writes topology version 31, with its own hosting fields (CAN-3570)', () => {
+    const expectV31: PartyExpectation = { partyId: CAPTURE_V31.partyId, publicKey: CAPTURE_V31.key, participantUid: CAPTURE_V31.participant };
+    const v31With = (from: string, to: string): [string, string] => {
+      const hex = bytesToHex(fromBase64(CAPTURE_V31.topologyTransactions[0]));
+      expect(hex.split(from)).toHaveLength(2);
+      const bytes = Buffer.from(hex.replace(from, to), 'hex');
+      return [bytes.toString('base64'), bytesToHex(cantonHash(55, multiHashInput([cantonHash(11, bytes)])))];
+    };
+
+    test('a real testnet (Canton 3.7.3, topology v31) allocation for the key, on the expected participant alone, passes', () => {
+      expect(() => verifyPartyTopology(CAPTURE_V31.topologyTransactions, CAPTURE_V31.multiHash, expectV31)).not.toThrow();
+    });
+
+    test.each([
+      ['a hosting participant still onboarding', '10021804', '10021803', /hosting state is 3, not Active/],
+      ['a hosting state written as unspecified', '10021804', '10021800', /does not decode/],
+      ['the signing keys under the v30 field number', '223b0a37', '323b0a37', /does not decode/],
+      ['another mapping than PartyToParticipant', '1af6014af301', '1af60142f301', /does not decode/],
+    ] as const)('a v31 transaction carrying %s', (_name, from, to, detail) => {
+      const [tx, multihash] = v31With(from, to);
+      refusedWith(() => verifyPartyTopology([tx], multihash, expectV31), detail);
+    });
+
+    test('the v31 hosting holds to the same party, threshold and participant as v30', () => {
+      refusedWith(() => verifyPartyTopology(CAPTURE_V31.topologyTransactions, CAPTURE_V31.multiHash, { ...expectV31, participantUid: CAPTURE.localParticipant }), /hosted elsewhere/);
+      const [twoOfThem, multihash] = v31With('3810011a5d', '3810021a5d');
+      refusedWith(() => verifyPartyTopology([twoOfThem], multihash, expectV31), /hosting threshold is 2/);
+    });
   });
 
   test('a key that is not 32 bytes, and bytes that are not base64', () => {
