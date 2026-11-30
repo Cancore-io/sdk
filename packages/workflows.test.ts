@@ -119,6 +119,13 @@ describe('group 3: guarded invariants', () => {
     expect(read('publish.yml')).not.toMatch(/cancel-in-progress/);
   });
 
+  // A publish step that drops the script call or the plan hand-off still exits 0 and publishes nothing (sdk#324 audit r4, RX-5).
+  test('publish.yml hands the plan to the publish script', () => {
+    const publish = read('publish.yml');
+    expect(publish).toContain('PUBLISH_PLAN: ${{ needs.plan.outputs.packages }}');
+    expect(publish).toMatch(/^\s+node scripts\/publish-plan\.cjs$/m);
+  });
+
   // CAN-1120 made cancore-runners the organization standard. sdk is the only
   // PUBLIC repository in the organization, and a self-hosted runner on a public
   // repository serves fork PRs. The exception is legitimate; an exception
