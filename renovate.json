@@ -7,13 +7,13 @@
     ":dependencyDashboard"
   ],
   "timezone": "Etc/UTC",
-  "schedule": ["before 6am on monday"],
+  "schedule": ["on monday"],
   "prConcurrentLimit": 5,
   "labels": ["dependencies"],
   "prBodyNotes": ["Refs CAN-1422 — dependency update policy."],
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 6am on the first day of the month"]
+    "schedule": ["on the first day of the month"]
   },
   "packageRules": [
     {
