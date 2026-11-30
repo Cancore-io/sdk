@@ -87,10 +87,13 @@ describe('the topology of a new party is signed only when it is the expected one
 
   describe('Canton 3.7 writes topology version 31, with its own hosting fields (CAN-3570)', () => {
     const expectV31: PartyExpectation = { partyId: CAPTURE_V31.partyId, publicKey: CAPTURE_V31.key, participantUid: CAPTURE_V31.participant };
-    const v31With = (from: string, to: string): [string, string] => {
-      const hex = bytesToHex(fromBase64(CAPTURE_V31.topologyTransactions[0]));
-      expect(hex.split(from)).toHaveLength(2);
-      const bytes = Buffer.from(hex.replace(from, to), 'hex');
+    const v31With = (...swaps: Array<readonly [string, string]>): [string, string] => {
+      let hex = bytesToHex(fromBase64(CAPTURE_V31.topologyTransactions[0]));
+      for (const [from, to] of swaps) {
+        expect(hex.split(from)).toHaveLength(2);
+        hex = hex.replace(from, to);
+      }
+      const bytes = Buffer.from(hex, 'hex');
       return [bytes.toString('base64'), bytesToHex(cantonHash(55, multiHashInput([cantonHash(11, bytes)])))];
     };
 
@@ -99,18 +102,25 @@ describe('the topology of a new party is signed only when it is the expected one
     });
 
     test.each([
+      ['a hosting participant only nominated', '10021804', '10021801', /hosting state is 1, not Active/],
+      ['a hosting participant freezing', '10021804', '10021802', /hosting state is 2, not Active/],
       ['a hosting participant still onboarding', '10021804', '10021803', /hosting state is 3, not Active/],
       ['a hosting state written as unspecified', '10021804', '10021800', /does not decode/],
       ['the signing keys under the v30 field number', '223b0a37', '323b0a37', /does not decode/],
-      ['another mapping than PartyToParticipant', '1af6014af301', '1af60142f301', /does not decode/],
+      ['the hosting moved to another mapping field', '1af6014af301', '1af60142f301', /does not decode/],
     ] as const)('a v31 transaction carrying %s', (_name, from, to, detail) => {
-      const [tx, multihash] = v31With(from, to);
+      const [tx, multihash] = v31With([from, to]);
       refusedWith(() => verifyPartyTopology([tx], multihash, expectV31), detail);
+    });
+
+    test('a v31 hosting participant with no state is not Active', () => {
+      const [tx, multihash] = v31With(['0afd01', '0afb01'], ['1af6014af301', '1af4014af101'], ['1a5d0a57', '1a5b0a57'], ['10021804223b', '1002223b']);
+      refusedWith(() => verifyPartyTopology([tx], multihash, expectV31), /hosting state is 0, not Active/);
     });
 
     test('the v31 hosting holds to the same party, threshold and participant as v30', () => {
       refusedWith(() => verifyPartyTopology(CAPTURE_V31.topologyTransactions, CAPTURE_V31.multiHash, { ...expectV31, participantUid: CAPTURE.localParticipant }), /hosted elsewhere/);
-      const [twoOfThem, multihash] = v31With('3810011a5d', '3810021a5d');
+      const [twoOfThem, multihash] = v31With(['3810011a5d', '3810021a5d']);
       refusedWith(() => verifyPartyTopology([twoOfThem], multihash, expectV31), /hosting threshold is 2/);
     });
   });
