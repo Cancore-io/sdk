@@ -198,7 +198,38 @@ describe('topology multihash and base64', () => {
       expect(fromBase64(b64)).toEqual(bytes);
       expect(fromBase64(b64.replace(/=+$/, ''))).toEqual(bytes);
     }
-    for (const bad of ['a', 'ab$c', 'a-b_']) expect(() => fromBase64(bad)).toThrow(/not base64/);
+    for (const bad of ['a', 'ab$c', 'a-b_', 'AAAA===', 'AA=A', 'AA=', 'AAA==', 'AAAA=', 'AAAA==', 'AAAA====', 'AAA=====', '========']) expect(() => fromBase64(bad)).toThrow(/not base64/);
+  });
+
+  // CodeQL on sdk#276: `/=+$/` backtracks quadratically on a run of `=` that does not end the string, and the
+  // topology check decodes what the server sends.
+  // A regex replace is where the backtracking lives; the decoder trims padding by index (RX-4, sdk#276 audit r3).
+  // test, match, replace and search all run through RegExp.prototype.exec, so the spy sits there (RX-4, audit r4).
+  // A regex gated on a length class, a padding suffix or the input size escapes one input (RX-4, audit r5): every class
+  // is walked, and the only regex allowed is the linear alphabet check. The toThrow(regex) matcher calls exec itself,
+  // so the error is caught inside the spy window and asserted after it.
+  test('a run of padding is refused with no regex but the alphabet check, on every length class and suffix', () => {
+    const alphabet = /[^A-Za-z0-9+/]/.source;
+    for (const run of [8, 100_000]) {
+      for (const middle of ['', 'A', 'AA', 'AAA']) {
+        for (const suffix of ['', '=', '==', '===']) {
+          const exec = jest.spyOn(RegExp.prototype, 'exec');
+          let message = '';
+          let sources: string[] = [];
+          try {
+            try {
+              fromBase64(`${'='.repeat(run)}${middle}${suffix}`);
+            } catch (e) {
+              message = String(e);
+            }
+            sources = exec.mock.contexts.map((r) => (r as RegExp).source);
+          } finally {
+            exec.mockRestore();
+          }
+          expect({ run, middle, suffix, message, foreign: sources.filter((s) => s !== alphabet) }).toEqual({ run, middle, suffix, message: 'TypeError: not base64', foreign: [] });
+        }
+      }
+    }
   });
 });
 

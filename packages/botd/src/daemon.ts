@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import './install-http1-dispatcher';
-import { statSync, writeFileSync, renameSync } from 'fs';
+import { statSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { userInfo } from 'os';
 import { createKeystore } from './keystore';
-import { openAuditLog } from './audit';
+import { openLockedAudit } from './state-lock';
 import { applyFill, auditIntact, createStateStore, rollDaily, type StateStore } from './state';
-import { emptyLimits, loadLimits, parseLimits } from './limits';
+import { fileLimits, parseLimits } from './limits';
 import { check, checkTake, dcaConfig, DEFAULT_ORDERS_PER_HOUR, gridConfig, ordersLastHour } from './riskgate';
 import { dcaNext } from './engine/dca';
 import { gridNext, gridRefill, gridSlots } from './engine/grid';
@@ -15,6 +15,7 @@ import { assertNever, makeFailure, tradingNetwork } from './network';
 import { dec, fmt, SCALE } from './decimal';
 import { listen, RpcFault, type IpcServer } from './ipc/server';
 import { flag, loadConfig, paths, type BotConfig } from './config';
+import { booked, bookedOnOtherTerms, takeCalledOff, type Taken } from './booking';
 import { ERROR, INTENT_ORDER_PREFIX, JSONRPC_VERSION, RISK_CLASS, type Method, type RiskClass, type Params, type Result, type RpcRequest, type RpcResponse } from './protocol/index';
 import type { AuditEntry, AuditLog, BotSigner, BotState, Decision, Engine, EngineHooks, Keystore, Limits, OrderInfo, OrderIntent, RiskGate, StrategyOrder, StrategyRecord } from './types';
 
@@ -137,8 +138,6 @@ type Entry = { method: Method; riskClass: RiskClass; params: unknown };
 type Tag = { id: string; slot: string };
 const strategyStopped = (s: BotState, tag?: Tag) => tag !== undefined && s.strategies?.find((r) => r.strategyId === tag.id)?.status === 'stopped';
 
-type Taken = { base: string; quote: string; side: 'buy' | 'sell'; amount: string; price: string };
-
 /**
  * Someone else's order as a trade of ours on an allowed pair: the taker receives the order's source
  * and gives its target. Undefined when neither orientation is an allowed pair, or the order is not
@@ -146,8 +145,8 @@ type Taken = { base: string; quote: string; side: 'buy' | 'sell'; amount: string
  */
 export function takeView(order: OrderInfo, allowedPairs: string[]): Taken | undefined {
   if (!order.dvp) return undefined;
-  if (allowedPairs.includes(`${order.source}/${order.target}`)) return { base: order.source, quote: order.target, side: 'buy', amount: order.sourceAmount, price: ratio(order.targetAmount, order.sourceAmount) };
-  if (allowedPairs.includes(`${order.target}/${order.source}`)) return { base: order.target, quote: order.source, side: 'sell', amount: order.targetAmount, price: ratio(order.sourceAmount, order.targetAmount) };
+  if (allowedPairs.includes(`${order.source}/${order.target}`)) return { base: order.source, quote: order.target, side: 'buy', quoteAmount: order.targetAmount, amount: order.sourceAmount, price: ratio(order.targetAmount, order.sourceAmount) };
+  if (allowedPairs.includes(`${order.target}/${order.source}`)) return { base: order.target, quote: order.source, side: 'sell', quoteAmount: order.sourceAmount, amount: order.targetAmount, price: ratio(order.sourceAmount, order.targetAmount) };
   return undefined;
 }
 
@@ -549,6 +548,35 @@ export function createDispatcher(deps: Deps): Dispatcher {
     await mutate((s) => ({ ...s, locked: true }));
   }
 
+  async function cancelBook(book: BotState['openOrders'], e: Engine | undefined, byDaemon: boolean): Promise<string[]> {
+    const cancelled: string[] = [];
+    // Captured once: a lock mid-pause must not turn the rest into a TypeError and skip the book cleanup.
+    const unlocksBefore = unlocks;
+    if (e) {
+      // Only a take this engine booked first: an earlier booking's accept went out through a loop that is gone.
+      for (const o of book.filter((x) => x.taken)) if (e.untake(o.orderId) && takenWith.get(o.orderId) === e) cancelled.push(o.orderId);
+      for (const o of book.filter((x) => !x.taken)) {
+        if ((await cancelResting(e, o.orderId, byDaemon).catch(() => 'failed' as const)) === 'cancelled') cancelled.push(o.orderId);
+      }
+    }
+    let removed: string[] = [];
+    await mutate((s) => {
+      const openOrders = s.openOrders.filter((o) => {
+        if (!cancelled.includes(o.orderId)) return true;
+        if (!o.taken || !e) return false;
+        // An unlock since (while this pause cancelled): the new engine's loop may have taken the order again.
+        if (unlocks !== unlocksBefore) return true;
+        // A take of it queued again since (a resume while this pause cancelled) is called off in the same step;
+        // the order stays booked only if that take's accept is already out.
+        e.untake(o.orderId);
+        return e.mayBeTrade(o.orderId);
+      });
+      removed = cancelled.filter((id) => !openOrders.some((o) => o.orderId === id));
+      return { ...(byDaemon ? s : userCancelled(s, removed)), openOrders };
+    });
+    return removed;
+  }
+
   async function execute(method: Method, p: unknown, taken?: Taken, tag?: { id: string; slot: string }): Promise<Result<Method>> {
     const state = await deps.state.load();
     switch (method) {
@@ -602,16 +630,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
       }
       case 'orders.cancelAll': {
         const e = needEngine();
-        const cancelled: string[] = [];
-        // One that will not cancel stays on the book; the rest still come off it.
-        for (const o of state.openOrders) {
-          // A command from the owner or the agent, like order.cancel: by hand, or a running grid would re-place every slot at once.
-          if ((await cancelResting(e, o.orderId, false)) === 'cancelled') cancelled.push(o.orderId);
-        }
-        await mutate((s) => {
-          const next = userCancelled(s, cancelled);
-          return { ...next, openOrders: next.openOrders.filter((o) => !cancelled.includes(o.orderId)) };
-        });
+        const cancelled = await cancelBook(state.openOrders, e, false);
         return { cancelled };
       }
       case 'pause': {
@@ -628,32 +647,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
             strategies: s.strategies?.map((x) => (active(x) ? { ...x, status: 'stopped' as const, reason: 'paused' } : x)),
           };
         });
-        // Our own resting orders are cancelled. A take whose accept has not been sent is dropped;
-        // one already accepted is a trade and settles.
-        const cancelled: string[] = [];
-        // Captured once: a lock mid-pause must not turn the rest into a TypeError and skip the book cleanup.
-        const e = engine;
-        const unlocksBefore = unlocks;
-        if (e) {
-          // Only a take this engine booked first: an earlier booking's accept went out through a loop that is gone.
-          for (const o of book.filter((x) => x.taken)) if (e.untake(o.orderId) && takenWith.get(o.orderId) === e) cancelled.push(o.orderId);
-          for (const o of book.filter((x) => !x.taken)) {
-            if ((await cancelResting(e, o.orderId, true).catch(() => 'failed' as const)) === 'cancelled') cancelled.push(o.orderId);
-          }
-        }
-        await mutate((s) => ({
-          ...s,
-          openOrders: s.openOrders.filter((o) => {
-            if (!cancelled.includes(o.orderId)) return true;
-            if (!o.taken || !e) return false;
-            // An unlock since (while this pause cancelled): the new engine's loop may have taken the order again.
-            if (unlocks !== unlocksBefore) return true;
-            // A take of it queued again since (a resume while this pause cancelled) is called off in the same step;
-            // the order stays booked only if that take's accept is already out.
-            e.untake(o.orderId);
-            return e.mayBeTrade(o.orderId);
-          }),
-        }));
+        await cancelBook(book, engine, true);
         return { paused: true };
       }
       case 'strategy.stop': {
@@ -694,18 +688,23 @@ export function createDispatcher(deps: Deps): Dispatcher {
       case 'order.take': {
         const params = p as Params<'order.take'>;
         const e = needEngine();
+        const wasBooked = booked(state, params.orderId);
         const result = await e.take(params);
         // On the book until it settles: it counts against open orders and the worst-case position.
         // Booked in the same write that re-checks pause: a pause that landed since the gate drops the
         // queued take (as make's adoptOrCancel does); one already in flight is a trade and is booked.
         const view = taken!;
-        let dropped = false;
+        let dropped: { paused: boolean } | undefined;
         await mutate((s) => {
-          if ((s.paused || engine !== e) && e.untake(params.orderId)) return (dropped = true), s;
-          if (!s.openOrders.some((o) => o.orderId === params.orderId)) takenWith.set(params.orderId, e);
+          if ((s.paused || engine !== e) && e.untake(params.orderId)) return (dropped = { paused: s.paused }), s;
+          if (booked(s, params.orderId)) return s;
+          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): booking it again would hold
+          // a slot no queued take fills, unless its accept is already out.
+          if (wasBooked && (e.untake(params.orderId) || !e.mayBeTrade(params.orderId))) return (dropped = { paused: s.paused }), s;
+          takenWith.set(params.orderId, e);
           return { ...s, openOrders: [...s.openOrders, { orderId: params.orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
         });
-        if (dropped) throw engine === e ? new RpcFault(ERROR.PAUSED, 'paused: the take was called off') : new RpcFault(ERROR.LOCKED, 'locked: the take was called off');
+        if (dropped) throw takeCalledOff(engine !== e, dropped.paused);
         return result;
       }
       case 'strategy.start': {
@@ -877,11 +876,13 @@ export function createDispatcher(deps: Deps): Dispatcher {
       try {
         taken = info?.status === 'open' ? takeView(info, limits.allowedPairs) : undefined;
         // Partial takes do not exist: the amount asked must be the whole order, or the agent would get more than it asked for.
-        whole = !!taken && dec(taken.amount) === dec(params.amount);
+        whole = !!taken && dec(taken.amount) === dec(params.amount) && !bookedOnOtherTerms(state.openOrders, params.orderId, taken);
       } catch {
         taken = undefined;
       }
-      decision = whole ? checkTake(params, taken!, state, limits, now) : { allow: false, reason: 'no_rule' };
+      // The candidate replaces its own reservation for the limit check (only one booked on the same terms: whole above).
+      const openOrders = state.openOrders.filter((order) => !order.taken || order.orderId !== params.orderId);
+      decision = whole ? checkTake(params, taken!, { ...state, openOrders }, limits, now) : { allow: false, reason: 'no_rule' };
     } else {
       decision = deps.riskgate({ method: request.method, params: request.params as never }, state, limits, now);
     }
@@ -908,24 +909,6 @@ export function createDispatcher(deps: Deps): Dispatcher {
   return { handle: (request, from) => run(request, from), lock };
 }
 
-function fileLimits(path: string): Deps['limits'] {
-  return {
-    async load() {
-      try {
-        // Ownership and mode checked on every read: a limits file someone else can write is refused.
-        return await loadLimits(path);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyLimits();
-        throw err;
-      }
-    },
-    async save(limits) {
-      writeFileSync(`${path}.tmp`, JSON.stringify(limits, null, 2), { mode: 0o600 });
-      renameSync(`${path}.tmp`, path);
-    },
-  };
-}
-
 /** The real modules. `engine` carries test-only overrides (a fake API's fetch, short poll intervals). */
 export async function defaultDeps(config: BotConfig, engine: Partial<Pick<EngineOptions, 'fetchImpl' | 'pollMs' | 'reconcileMs'>> = {}): Promise<Deps> {
   tradingNetwork(config);
@@ -939,7 +922,7 @@ export async function defaultDeps(config: BotConfig, engine: Partial<Pick<Engine
   if (!pinnedVenue(config)) throw new Error(`no venue is pinned for ${config.baseUrl}: set venuePartyId, with network, in the config`);
   return {
     keystore: createKeystore(p.keystore),
-    audit: await openAuditLog(p.audit),
+    audit: await openLockedAudit(config.stateDir, p.audit),
     state: createStateStore(p.state),
     limits: fileLimits(p.limits),
     riskgate: check,
@@ -965,17 +948,22 @@ export async function defaultDeps(config: BotConfig, engine: Partial<Pick<Engine
 /** Opens both sockets; resolves with a stop function that locks and closes them. */
 export async function start(config: BotConfig, deps: Deps): Promise<() => Promise<void>> {
   const dispatcher = createDispatcher(deps);
-  await deps.limits.load();
-  // The key is never in memory at start. A log that lost entries the state saw: paused until the owner resumes.
-  const state = await deps.state.load();
-  const intact = await auditIntact(state, deps.audit);
-  if (!intact) process.stderr.write('cancore-botd: the audit log is truncated or its chain is broken; starting locked and paused\n');
-  const { lastAuditSeq: _seq, lastAuditHash: _hash, ...rest } = state;
-  await deps.state.save(intact ? { ...state, locked: true } : { ...rest, locked: true, paused: true, pauseReason: 'audit log truncated or broken' });
-  const servers: IpcServer[] = [
-    await listen(config.ownerSocket, (r) => dispatcher.handle(r, { owner: true }), { mode: 0o600 }),
-    await listen(config.agentSocket, (r) => dispatcher.handle(r, { owner: false }), { mode: 0o660, group: config.clientsGroup, maxConnections: 32 }),
-  ];
+  const servers: IpcServer[] = [];
+  try {
+    await deps.limits.load();
+    // The key is never in memory at start. A log that lost entries the state saw: paused until the owner resumes.
+    const state = await deps.state.load();
+    const intact = await auditIntact(state, deps.audit);
+    if (!intact) process.stderr.write('cancore-botd: the audit log is truncated or its chain is broken; starting locked and paused\n');
+    const { lastAuditSeq: _seq, lastAuditHash: _hash, ...rest } = state;
+    await deps.state.save(intact ? { ...state, locked: true } : { ...rest, locked: true, paused: true, pauseReason: 'audit log truncated or broken' });
+    servers.push(await listen(config.ownerSocket, (r) => dispatcher.handle(r, { owner: true }), { mode: 0o600 }));
+    servers.push(await listen(config.agentSocket, (r) => dispatcher.handle(r, { owner: false }), { mode: 0o660, group: config.clientsGroup, maxConnections: 32 }));
+  } catch (error) {
+    try { await Promise.all(servers.map((server) => server.close())); }
+    finally { await deps.audit.close(); }
+    throw error;
+  }
   return async () => {
     await dispatcher.lock().catch(() => undefined);
     await Promise.all(servers.map((s) => s.close()));

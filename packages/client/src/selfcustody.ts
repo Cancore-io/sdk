@@ -26,6 +26,7 @@ import { isPartyOfKey } from '@cancore/wallet';
 export { UnexpectedLegError } from '@cancore/wallet/operations';
 import { CancoreApiError, createHttp, type Http } from './http';
 import { refusalOf } from './refusal';
+import { exactNumericAmount } from './numeric-amount';
 import { DEFAULT_FEE_RECIPIENTS, DEFAULT_INSTRUMENT_ADMINS, DEFAULT_NETWORK_FEE_RECIPIENTS, DEFAULT_VENUES, instrumentKey, mergeLists, networkOf, type DvpNetwork } from './dvp-admins';
 import { createHtlcActions, postClaimCounter, randomHex, sha256Hex, type CounterExpectation, type OpenedHtlc, type OpenHtlcInput } from './selfcustody-htlc';
 export { newPreimage, postClaimCounter, sha256Hex, type CounterExpectation, type OpenedHtlc, type OpenHtlcInput } from './selfcustody-htlc';
@@ -629,9 +630,10 @@ export interface SelfCustodyAccount {
     /**
      * Claim, then accept the claim's payouts as they arrive. A CC payout lands
      * directly; a registry-token payout is a transfer only this key can accept.
-     * Resolves when every payout is in, or with `pending` > 0 when `waitMs` ran out.
+     * Returns the latest claim, incoming transfers accepted locally, and terminal
+     * failed payouts. `pending` counts payouts still waiting if `waitMs` ran out.
      */
-    collect(options?: { waitMs?: number }): Promise<{ claim: CashbackClaim; accepted: IncomingTransfer[]; pending: number }>;
+    collect(options?: { waitMs?: number }): Promise<{ claim: CashbackClaim; accepted: IncomingTransfer[]; failed: CashbackPayout[]; pending: number }>;
   };
 }
 
@@ -1247,8 +1249,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
         orderId: order.id,
         dvp: true,
         tokenId: order.sourceTokenAddress,
-        // A number because the request DTO takes one. Not a precision risk: the backend builds
-        // every leg of the trade from the order's own decimal strings, never from this field.
+        // The DvP backend builds the legs from the stored order; this DTO field is informational.
         amount: Number(order.sourceAmount),
         receiver,
         // Required by the request's validation and unused by DvP: no hash lock exists in a DvP trade.
@@ -1346,7 +1347,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
         const definite = err instanceof CancoreApiError && err.status >= 400 && err.status < 500 && err.status !== 408
           && (err.status !== 409 || refusalOf(err) === 'feeHoldingRequired');
         const fail = (e: unknown): never => {
-          if (definite) opts.onAcceptRefused?.();
+          if (definite) opts.onAcceptRefused?.(err.status === 429 || err.status === 401);
           throw e;
         };
         const refused = dvpRefusal(err, what, order, self);
@@ -1582,18 +1583,25 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
   }
 
   const cashbackClaims = () => http.get<CashbackClaim[]>('/partner/cashback/claims');
+  async function postClaim(): Promise<CashbackClaim> {
+    const { claimId, status, requestedAt } = await http.post<{ claimId?: unknown } & Pick<CashbackClaim, 'status' | 'requestedAt'>>('/partner/cashback/claim');
+    if (typeof claimId !== 'string' || !claimId) throw new Error("the venue's cashback claim reply names no claimId (it answers { claimId, status, requestedAt })");
+    return { id: claimId, status, requestedAt, executedAt: null, failureReason: null };
+  }
 
   async function collect({ waitMs = DEFAULT_DELIVERY_WAIT_MS }: { waitMs?: number } = {}) {
-    const claim = await http.post<CashbackClaim>('/partner/cashback/claim');
+    let claim = await postClaim();
     const until = now() + waitMs;
     const accepted: IncomingTransfer[] = [];
     const acceptedCids = new Set<string>();
+    const isOpen = (p: CashbackPayout) => p.settlementStatus === 'pending' && !acceptedCids.has(p.transferInstructionCid ?? '');
     for (;;) {
-      const payouts = (await cashbackClaims()).find((c) => c.id === claim.id)?.payouts ?? [];
+      claim = (await cashbackClaims()).find((c) => c.id === claim.id) ?? claim;
+      const payouts = claim.payouts ?? [];
       // A payout is in when the venue says so (a CC payout lands directly) or
       // when this account has accepted its transfer — the venue's own view of a
       // self-custody accept can lag, so ours counts.
-      const open = payouts.filter((p) => p.settlementStatus !== 'accepted' && !acceptedCids.has(p.transferInstructionCid ?? ''));
+      const open = payouts.filter(isOpen);
       const waiting = new Set(open.map((p) => p.transferInstructionCid).filter((cid): cid is string => Boolean(cid)));
       if (waiting.size > 0) {
         for (const transfer of await incoming()) {
@@ -1603,9 +1611,9 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
           acceptedCids.add(transfer.contractId);
         }
       }
-      const pending = payouts.filter((p) => p.settlementStatus !== 'accepted' && !acceptedCids.has(p.transferInstructionCid ?? '')).length;
+      const pending = payouts.filter((p) => p.settlementStatus === 'expired_reclaimed' || isOpen(p)).length;
       // Payout legs are written with the claim itself, so an empty list is a claim with nothing in it.
-      if (pending === 0 || now() >= until) return { claim, accepted, pending };
+      if (pending === 0 || now() >= until) return { claim, accepted, failed: payouts.filter((p) => p.settlementStatus === 'failed'), pending };
       await sleep(pollMs);
     }
   }
@@ -1620,7 +1628,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     cashback: {
       summary: () => http.get<CashbackSummary>('/partner/cashback/me'),
       claims: cashbackClaims,
-      claim: () => http.post<CashbackClaim>('/partner/cashback/claim'),
+      claim: postClaim,
       collect,
     },
     serve: (serveOptions) =>
@@ -1657,8 +1665,7 @@ export function grossAmount(net: string, feeRate: string): number {
   const ONE = 10n ** 10n;
   const product = n * (ONE + r);
   const gross = product / ONE + (product % ONE === 0n ? 0n : 1n);
-  const fraction = (gross % ONE).toString().padStart(10, '0').replace(/0+$/, '');
-  return Number(`${gross / ONE}${fraction ? `.${fraction}` : ''}`);
+  return exactNumericAmount(decimalOf(gross));
 }
 
 /** The exact text the API verifies a signed acceptance against (`buildLegalConsentMessage`). */
