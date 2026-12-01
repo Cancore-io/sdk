@@ -68,7 +68,7 @@ export function checkPreapprovalCreate(expect: {
     if (tx.inputContracts.length !== 0) refuse('the transaction reads contracts a create does not need');
     const root = tx.nodes[tx.roots[0] as string];
     if (root?.kind !== 'create') return refuse('the root is not a create');
-    const registry = registries.find((f) => root.templateId === `${f.preapprovalPackageId ?? f.packageId}:${f.preapproval}`);
+    const registry = registries.find((f) => [f.preapprovalPackageId ?? f.packageId, ...(f.acceptedPreapprovalPackageIds ?? [])].some((p) => root.templateId === `${p}:${f.preapproval}`));
     if (!registry) return refuse(`${root.templateId} is not the preapproval of a pinned registry of ${admin}`);
     if (!sameSet(tx.actAs, [s.party])) refuse('the transaction acts as another party');
     if (!sameSet(root.signatories, [s.party])) refuse('the preapproval is not signed by the party alone');

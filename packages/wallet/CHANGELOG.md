@@ -1,5 +1,15 @@
 # Changelog — `@cancore/wallet`
 
+## Unreleased
+
+### Added — a registry accepts several splice-wallet preapproval packages (CAN-3869)
+
+- `CantonTransferFactory.acceptedPreapprovalPackageIds`: further packages whose `preapproval` template the node accepts
+  next to `preapprovalPackageId`, validated by `registriesProblem` as 64 lowercase hex. A Splice upgrade moves the
+  participant's preferred `splice-wallet`, so the proposal is prepared under a newer id than the pin.
+- The devnet Splice entries accept splice-wallet 0.1.26 (`5838793a…6857`), testnet's preferred package on 2026-12-01,
+  next to 0.1.25.
+
 ## 0.4.13
 
 ### Added — the party-topology check, for the account's own onboarding (CAN-2414)
