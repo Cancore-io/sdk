@@ -35,10 +35,11 @@ function trailingOverride(paragraphs: string[]): BumpLevel | null {
 export function parseBumpLevel(text: string): BumpLevel | null {
   const paragraphs = normalize(text).trimEnd().split(/\n(?:[ \t]*\n)+/);
   const footer = paragraphs.at(-1);
-  // GitHub may add a co-author footer after the final trailer block. The squash
-  // body itself has no reliable boundaries between a commit and a Markdown list.
-  const generatedFooter = paragraphs.at(-2) === '---------' &&
-    footer?.split('\n').every((line) => AUTHOR_TRAILER_RE.test(line));
+  // Only the GitHub squash layout permits skipping the generated separator.
+  // An ordinary commit can end with a Markdown rule and a DCO sign-off.
+  const githubSquash = / \(#\d+\)$/.test(paragraphs[0] ?? '') && paragraphs[1]?.startsWith('* ');
+  const generatedFooter = githubSquash && paragraphs.at(-2) === '---------' &&
+    footer?.split('\n').every((line) => /^co-authored-by:[ \t]+\S/i.test(line));
   return trailingOverride(generatedFooter ? paragraphs.slice(0, -2) : paragraphs);
 }
 

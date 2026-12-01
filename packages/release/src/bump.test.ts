@@ -36,6 +36,12 @@ describe('parseBumpLevel: the trailer', () => {
   it.each([
     ['BUG-1641 ignores an example in the commit body', 'fix: cleanup\n\nRelease-Bump: major\n\nExample above.\n'],
     ['BUG-1641 ignores an indented example block', 'fix: example\n\n  example block:\nRelease-Bump: major'],
+    ['BUG-1641 does not read a body example above an ordinary DCO sign-off',
+      'fix: parser\n\nTrailer example:\n\nRelease-Bump: major\n\n---------\n\nSigned-off-by: Dev <dev@example.test>'],
+    ['BUG-1641 does not treat a DCO sign-off as the GitHub co-author footer',
+      'fix: parser (#12)\n\n* fix: parser\n\nRelease-Bump: major\n\n---------\n\nSigned-off-by: Dev <dev@example.test>'],
+    ['BUG-1641 keeps the separator in a non-squash commit with co-authors',
+      'fix: parser\n\nTrailer example:\n\nRelease-Bump: major\n\n---------\n\nCo-authored-by: Dev <dev@example.test>'],
     ['BUG-1641 ignores a body example before prose and a separate co-author',
       'fix: example\n\nRelease-Bump: major\n\nExample above.\n\nCo-authored-by: Dev <dev@example.test>'],
     ['BUG-1641 reads a bullet body without a PR suffix as one message',
