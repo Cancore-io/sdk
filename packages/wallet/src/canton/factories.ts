@@ -95,6 +95,11 @@ export interface CantonTransferFactory {
   /** The package of `preapproval` when it is not `packageId` (Splice: `splice-wallet`, not `splice-amulet`). */
   preapprovalPackageId?: string;
   /**
+   * Further `splice-wallet` packages whose `preapproval` the node accepts as well: every Splice upgrade moves the
+   * participant's preferred package, so a stand on a newer Splice prepares the proposal under a newer id.
+   */
+  acceptedPreapprovalPackageIds?: string[];
+  /**
    * The provider a `splice` proposal must name, pinned per environment: it signs and pays for the preapproval,
    * and only a provider that accepts proposals makes one. Required with `preapprovalForm: 'splice'`.
    */
@@ -265,6 +270,8 @@ const SPLICE_AMULET_0_1_24: CantonTransferFactory = {
   preapproval: 'Splice.Wallet.TransferPreapproval:TransferPreapprovalProposal',
   preapprovalForm: 'splice',
   preapprovalPackageId: '916f16ea9413ba72d9ae660c9d0741f1078fc27b82b61e4b9db6a991dc47a848',
+  // splice-wallet 0.1.26: testnet's Ledger API preferred package on 2026-12-01; same proposal template and fields.
+  acceptedPreapprovalPackageIds: ['5838793a7f11fbc16159065094823fb662120184ede48922dff092958dae6857'],
 };
 
 /** devnet: the provider is the venue, which accepts the proposal and pays for it (backend venue-paid-preapproval.flow.ts). */
@@ -349,8 +356,9 @@ function entryProblem(f: Partial<CantonTransferFactory> | null, at: string): str
   if (f.openReceipt !== undefined && typeof f.openReceipt !== 'boolean') return `${at}.openReceipt: expected a boolean`;
   if (f.holdingForm !== undefined && f.holdingForm !== 'view' && f.holdingForm !== 'amulet' && f.holdingForm !== 'utility') return `${at}.holdingForm: expected view, amulet or utility`;
   for (const k of ['holdingPackageId', 'allocationPackageId', 'preapprovalPackageId'] as const) if (!optionalPackageId(f[k])) return `${at}.${k}: expected 64 lowercase hex`;
-  if (f.upgradedHoldingPackageIds !== undefined && (!Array.isArray(f.upgradedHoldingPackageIds) || !f.upgradedHoldingPackageIds.every((p) => typeof p === 'string' && PACKAGE_ID.test(p)))) {
-    return `${at}.upgradedHoldingPackageIds: expected a list of 64 lowercase hex`;
+  for (const k of ['upgradedHoldingPackageIds', 'acceptedPreapprovalPackageIds'] as const) {
+    const ids = f[k];
+    if (ids !== undefined && (!Array.isArray(ids) || !ids.every((p) => typeof p === 'string' && PACKAGE_ID.test(p)))) return `${at}.${k}: expected a list of 64 lowercase hex`;
   }
   if (f.preapprovalForm !== undefined && f.preapprovalForm !== 'cnrx' && f.preapprovalForm !== 'utility' && f.preapprovalForm !== 'splice') return `${at}.preapprovalForm: expected cnrx, utility or splice`;
   if (f.preapprovalForm === 'utility' && (typeof f.preapprovalOperator !== 'string' || !PARTY_ID.test(f.preapprovalOperator))) return `${at}.preapprovalOperator: expected the DA operator's party id`;
