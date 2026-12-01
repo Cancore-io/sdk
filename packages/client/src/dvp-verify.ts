@@ -92,10 +92,9 @@ export const DEFAULT_TRUSTED_PACKAGES: TrustedPackages = deepFreeze({
     ],
   },
   wallet: {
-    // Every released `splice-wallet`, from Splice's own `daml/dars.lock`
-    // (hyperledger-labs/splice @ 5fb974056a29, 2026-09-29). A network runs whichever of them its
-    // super validators voted in, so one stand's id alone would refuse the others — and that stand
-    // too, the day it upgrades. A release after 0.1.26 is added here, or by `trustedPackages.wallet`.
+    // Every released `splice-wallet`, from Splice's own `daml/dars.lock` (hyperledger-labs/splice @ 5fb974056a29,
+    // 2026-09-29). A network runs whichever of them its super validators voted in, so one stand's id alone would refuse
+    // the others — and that stand too, the day it upgrades. A release after 0.1.26 is added here, or by `trustedPackages.wallet`.
     'splice-wallet': [
       '5f384fba007e8b93c8ff1ac151cdc2d035ae1e0506f5e5770de469048713024c', // 0.1.0
       'e276113de450c2bb4bf8cf2d2991dd0b397fe7fe8103fe1b5377b8ab6622edec', // 0.1.1
