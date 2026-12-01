@@ -10,6 +10,9 @@
   negative, exponent notation, more than ten places); they used to send the rounded number (BUG-1636).
   `proposeDvp` is unchanged: its amount field is informational, the backend builds the legs from the
   stored order.
+- `tokens.preapproval` trusts the proposal of splice-wallet 0.1.26 (`5838793a…6857`, Splice `daml/dars.lock`) by
+  default: testnet prepares it under 0.1.26, and the default pins ended at 0.1.25, so the account refused to sign
+  it unless `trustedPackages.wallet` added the id (CAN-3873).
 
 ## 0.13.3
 

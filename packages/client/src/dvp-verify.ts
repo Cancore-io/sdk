@@ -95,7 +95,7 @@ export const DEFAULT_TRUSTED_PACKAGES: TrustedPackages = deepFreeze({
     // Every released `splice-wallet`, from Splice's own `daml/dars.lock`
     // (hyperledger-labs/splice @ 5fb974056a29, 2026-09-29). A network runs whichever of them its
     // super validators voted in, so one stand's id alone would refuse the others — and that stand
-    // too, the day it upgrades. A release after 0.1.25 is added here, or by `trustedPackages.wallet`.
+    // too, the day it upgrades. A release after 0.1.26 is added here, or by `trustedPackages.wallet`.
     'splice-wallet': [
       '5f384fba007e8b93c8ff1ac151cdc2d035ae1e0506f5e5770de469048713024c', // 0.1.0
       'e276113de450c2bb4bf8cf2d2991dd0b397fe7fe8103fe1b5377b8ab6622edec', // 0.1.1
@@ -123,6 +123,7 @@ export const DEFAULT_TRUSTED_PACKAGES: TrustedPackages = deepFreeze({
       '727c0fb9711d59b506fbb3cff2342e55eb583bb88682a946220525c304feca4a', // 0.1.23
       'd42261314d98cc04bf50bcc58930af98b9f33aeed11339465925de697d3ba66e', // 0.1.24 — the dev stand, 2026-10
       '916f16ea9413ba72d9ae660c9d0741f1078fc27b82b61e4b9db6a991dc47a848', // 0.1.25
+      '5838793a7f11fbc16159065094823fb662120184ede48922dff092958dae6857', // 0.1.26 — testnet's preferred package, 2026-12-01
     ],
   },
   htlc: DEFAULT_HTLC_PACKAGES as Record<string, string[]>,
