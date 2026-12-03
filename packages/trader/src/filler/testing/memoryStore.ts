@@ -39,6 +39,11 @@ interface OrderState {
 
 const TERMINAL_TICKET_STATES = new Set(['declined', 'expired']);
 
+/** An intent or a receipt that never went and never will, or a sent receipt whose fill failed: the SDK no longer moves it. */
+const isDeadAttempt = (t: TicketRecord, fills: Map<number, FillRecord>): boolean =>
+  ((t.state === 'intent-sent' || t.state === 'receipted') && t.unsent === true) ||
+  (t.state === 'receipted' && t.sentAtMs !== undefined && fills.get(t.attempt)?.state === 'failed');
+
 const settlementClosed = (s: SettlementRecord | undefined): boolean =>
   s?.state === 'settled' || (s?.state === 'failed' && s.reason?.startsWith('refunded') === true);
 
@@ -147,7 +152,9 @@ export class InMemoryFillerStore implements FillerStore {
     const open: Hex[] = [];
     for (const [id, order] of this.orders) {
       const liveTicket = [...order.tickets.values()].some(
-        (t) => (!TERMINAL_TICKET_STATES.has(t.state) && t.state !== 'filled') || (t.state === 'declined' && t.sentAtMs === undefined),
+        (t) =>
+          (!TERMINAL_TICKET_STATES.has(t.state) && t.state !== 'filled' && !isDeadAttempt(t, order.fills)) ||
+          (t.state === 'declined' && t.sentAtMs === undefined),
       );
       const unsettledFill = [...order.fills.values()].some((f) => f.state !== 'failed') && !settlementClosed(order.settlement);
       if (liveTicket || unsettledFill) open.push(id as Hex);
