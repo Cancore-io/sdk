@@ -115,14 +115,15 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
     },
   },
   {
-    name: 'a receipt not yet sent, a fill not failed, a failed fill of another attempt and an intent still to send keep the order open (BUG-1878)',
+    name: 'a receipt not yet sent, a sent receipt whose fill did not fail, a failed fill of another attempt and an intent still to send keep the order open (BUG-1878)',
     async run(store, equal) {
       const failed: FillRecord = { ...fill, state: 'failed', reason: 'reverted in block 12' };
       const live: readonly (readonly [TicketRecord, FillRecord?])[] = [
         [ticket('receipted'), failed],
         [{ ...ticket('receipted'), sentAtMs: 2 }, { ...failed, attempt: 1 }],
-        [{ ...ticket('receipted'), sentAtMs: 2 }, { ...fill, state: 'sent' }],
+        [{ ...ticket('receipted'), sentAtMs: 2 }, { ...fill, state: 'confirmed' }],
         [{ ...ticket('receipted'), sentAtMs: 2 }],
+        [{ ...ticket('intent-sent'), sentAtMs: 2 }, failed],
         [ticket('intent-sent')],
         [{ ...ticket('intent-sent'), sentAtMs: 2 }],
         [{ ...ticket('checking'), sentAtMs: 2, unsent: true }],
@@ -133,10 +134,36 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
         await store.withOrder(orderHash, async (tx) => {
           await tx.putTicket({ ...record, orderHash });
           if (liveFill) await tx.putFill({ ...liveFill, orderHash });
+          // A settled order leaves the ticket as the only thing that can keep it open.
+          await tx.putSettlement({ orderHash, attempt: 0, state: 'settled', updatedAtMs: 3 });
         });
         open.push(orderHash);
         equal(await store.listOpenOrders(), open);
       }
+    },
+  },
+  {
+    name: 'a dead attempt does not hide a fill still in play on its order until the order settles (BUG-1878)',
+    async run(store, equal) {
+      const settled = (orderHash: Hex) => ({ orderHash, attempt: 1, state: 'settled' as const, updatedAtMs: 4 });
+      const unsentReceipt = orderAt(0);
+      await store.withOrder(unsentReceipt, async (tx) => {
+        await tx.putTicket({ ...ticket('receipted'), orderHash: unsentReceipt, sentAtMs: 2, unsent: true });
+        await tx.putFill({ ...fill, orderHash: unsentReceipt, chain: 'canton:devnet', sentAtMs: 2 });
+      });
+      equal(await store.listOpenOrders(), [unsentReceipt]);
+      await store.withOrder(unsentReceipt, (tx) => tx.putSettlement(settled(unsentReceipt)));
+      equal(await store.listOpenOrders(), []);
+      const failedThenFilled = orderAt(1);
+      await store.withOrder(failedThenFilled, async (tx) => {
+        await tx.putTicket({ ...ticket('receipted'), orderHash: failedThenFilled, sentAtMs: 2 });
+        await tx.putFill({ ...fill, orderHash: failedThenFilled, state: 'failed', reason: 'reverted in block 12' });
+        await tx.putTicket({ ...ticket('filled'), orderHash: failedThenFilled, attempt: 1 });
+        await tx.putFill({ ...fill, orderHash: failedThenFilled, attempt: 1, state: 'confirmed' });
+      });
+      equal(await store.listOpenOrders(), [failedThenFilled]);
+      await store.withOrder(failedThenFilled, (tx) => tx.putSettlement(settled(failedThenFilled)));
+      equal(await store.listOpenOrders(), []);
     },
   },
   {

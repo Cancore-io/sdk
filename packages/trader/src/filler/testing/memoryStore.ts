@@ -39,7 +39,7 @@ interface OrderState {
 
 const TERMINAL_TICKET_STATES = new Set(['declined', 'expired']);
 
-/** An intent or a receipt that never went and never will, or a sent receipt whose fill failed: the SDK no longer moves it. */
+/** An attempt the SDK no longer moves: it keeps nothing open, even without `ticket.expired`. */
 const isDeadAttempt = (t: TicketRecord, fills: Map<number, FillRecord>): boolean =>
   ((t.state === 'intent-sent' || t.state === 'receipted') && t.unsent === true) ||
   (t.state === 'receipted' && t.sentAtMs !== undefined && fills.get(t.attempt)?.state === 'failed');
