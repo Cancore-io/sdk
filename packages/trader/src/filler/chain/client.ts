@@ -173,10 +173,7 @@ const ANVIL_RESOURCE_NOT_FOUND = -32001;
 const codeOf = (error: unknown): unknown => (typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined);
 
 /** The JSON-RPC code, also where an adapter keeps the raw answer nested (ethers v6 `provider.send`: `.error`). */
-const rpcCodes = (error: unknown): unknown[] => {
-  const nested = typeof error === 'object' && error !== null ? [(error as { error?: unknown }).error, (error as { cause?: unknown }).cause] : [];
-  return [error, ...nested].map(codeOf);
-};
+const rpcCodes = (error: unknown): unknown[] => [codeOf(error), codeOf(typeof error === 'object' && error !== null ? (error as { error?: unknown }).error : undefined)];
 
 function isMissingBlock(error: unknown): boolean {
   const text = describeError(error);
