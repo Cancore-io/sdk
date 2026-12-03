@@ -295,10 +295,20 @@ describe('BUG-1879: geth and anvil answers to an unknown block hash count as a m
     expect(ethCalls(node)).toBe(3);
   });
 
-  test('BUG-1879-04: "Resource not found" under another code is not a missing block: no retry', async () => {
-    const node = nodeFailingCalls({ code: -32000, message: 'Resource not found' }, Infinity);
+  test.each([
+    ['"Resource not found" under another code', { code: -32000, message: 'Resource not found' }],
+    ['-32001 with another message', { code: -32001, message: 'method not supported' }],
+  ])('BUG-1879-04: %s is not a missing block: no retry', async (_name, answer) => {
+    const node = nodeFailingCalls(answer, Infinity);
     const error = await rejection(retryingClient(node).call(ROUTER, '0x'));
     expect(error.blockMissing).toBe(false);
     expect(ethCalls(node)).toBe(1);
+  });
+
+  test('BUG-1879-07: anvil\'s code nested by an adapter (ethers v6 `.error`) still counts', async () => {
+    const wrapped = Object.assign(new Error('could not coalesce error (error={ "code": -32001, "message": "Resource not found" })'), { code: 'UNKNOWN_ERROR', error: { code: -32001, message: 'Resource not found' } });
+    const node = nodeFailingCalls(wrapped, 1);
+    await expect(retryingClient(node).call(ROUTER, '0x')).resolves.toBe('0x');
+    expect(ethCalls(node)).toBe(2);
   });
 });
