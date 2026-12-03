@@ -163,9 +163,19 @@ function isRevert(error: unknown): boolean {
 }
 
 /** An endpoint error that means it does not have the block a call is pinned to (geth, erigon, reth, anvil, provider wordings). */
-const MISSING_BLOCK = /header not found|unknown block|block not found|could not find block|no block|missing trie node|block .* not found/i;
+const MISSING_BLOCK = /header not found|header for hash not found|unknown block|block not found|could not find block|no block|missing trie node|block .* not found/i;
 
 const describeError = (error: unknown): string => (error instanceof Error ? error.message : typeof error === 'object' && error !== null && 'message' in error ? String((error as { message: unknown }).message) : String(error));
+
+/** anvil answers an unknown block hash with -32001 "Resource not found"; the wording alone is too generic to count without the code. */
+const ANVIL_RESOURCE_NOT_FOUND = -32001;
+
+function isMissingBlock(error: unknown): boolean {
+  const text = describeError(error);
+  if (MISSING_BLOCK.test(text)) return true;
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return code === ANVIL_RESOURCE_NOT_FOUND && /resource not found/i.test(text);
+}
 
 export class ChainClient {
   readonly chain: EvmChainId;
@@ -208,7 +218,7 @@ export class ChainClient {
         this.options.logger.warn('chain: endpoint has no such block, trying the next', { chain: this.chain, endpoint: endpoint.rpc.label, method });
       } catch (error) {
         if (isRevert(error)) throw new ChainReadError(this.chain, 'reverted', `${method} reverted: ${describeError(error)}`, { cause: error });
-        if (MISSING_BLOCK.test(describeError(error))) missing += 1;
+        if (isMissingBlock(error)) missing += 1;
         errors.push(`${endpoint.rpc.label}: ${describeError(error)}`);
         this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: endpoint.rpc.label, method, error: describeError(error) });
       }
