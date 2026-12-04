@@ -262,7 +262,7 @@ describe('reads at a depth', () => {
 });
 
 describe('BUG-1879: geth and anvil answers to an unknown block hash count as a missing block', () => {
-  const retryingClient = (endpoint: FakeEvmRpc) =>
+  const retryingClient = (endpoint: ConstructorParameters<typeof ChainClient>[0]['endpoints'][number]) =>
     new ChainClient({ chain: 'eip155:1', endpoints: [endpoint], maxHeadLagBlocks: 5, logger: createRecordingLogger(), missingBlockRetry: { attempts: 3, delayMs: 0 }, sleep: async () => {} });
 
   const nodeFailingCalls = (error: unknown, failures: number) => {
@@ -303,6 +303,16 @@ describe('BUG-1879: geth and anvil answers to an unknown block hash count as a m
     const error = await rejection(retryingClient(node).call(ROUTER, '0x'));
     expect(error.blockMissing).toBe(false);
     expect(ethCalls(node)).toBe(1);
+  });
+
+  test('BUG-1879-09: FakeChain answers a hash it does not hold as a missing block: tried again, then unavailable with blockMissing', async () => {
+    const chain = new FakeChain(1n);
+    chain.head = 200n;
+    chain.router(ROUTER);
+    const forked = chain.endpoint({ label: 'forked', fork: 'other' });
+    const error = await rejection(retryingClient(forked).call(ROUTER, '0x', { blockHash: chain.blockHash(198n) }));
+    expect(error).toMatchObject({ reason: 'unavailable', blockMissing: true });
+    expect(forked.calls.filter((c) => c.method === 'eth_call')).toHaveLength(3);
   });
 
   test('BUG-1879-07: anvil\'s code nested by an adapter (ethers v6 `.error`) still counts', async () => {
