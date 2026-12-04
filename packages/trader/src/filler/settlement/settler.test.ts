@@ -352,6 +352,61 @@ describe('eth_call before sending', () => {
   });
 });
 
+describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set was checked', () => {
+  /** The world's delivery made Canton-form and left `sent` with no update id: the outcome the executor could not learn. */
+  async function cantonUnknown(w: Awaited<ReturnType<typeof world>>) {
+    await w.store.withOrder(w.orderHash, async (tx) => {
+      const ticket = (await tx.getTicket(0))!;
+      const fill = (await tx.getFill(0))!;
+      await tx.putTicket({ ...ticket, issued: { type: 'ticket.issued', form: 'canton', orderHash: w.orderHash, attempt: 0, validUntil: String(BigInt(w.proof.filledAt) + 100n), repayTo: w.repayTo } as never });
+      const { received: _received, inclusion: _inclusion, ...rest } = fill;
+      await tx.putFill({ ...rest, chain: 'canton:devnet', txRef: '', state: 'sent' });
+    });
+    w.router.intents.get(w.orderHash.toLowerCase())!.status = 3;
+  }
+  const attested = (w: Awaited<ReturnType<typeof world>>) => w.events.events.filter((e) => e.type === 'attested');
+
+  test('BUG-1837-SDK-01: a set pushed after the refund closed the settlement is still checked: verified and attested, nothing sent', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    await w.push(w.delivery());
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(attested(w)).toHaveLength(1);
+    await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'refunded' });
+  });
+
+  test('BUG-1837-SDK-02: the sweep that records the refund pulls the set once and checks it', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    w.ready.next = w.delivery({}, 'rest');
+    await w.settler.sweep();
+    await flush();
+    expect(w.pulls).toEqual([w.orderHash]);
+    expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(w.settles()).toHaveLength(0);
+  });
+
+  test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund; a confirmed EVM delivery is not checked again', async () => {
+    const divergent = await world();
+    await cantonUnknown(divergent);
+    await divergent.settler.sweep();
+    await divergent.push(divergent.delivery({ proof: { ...divergent.proof, amountDelivered: '101' } }));
+    expect(await divergent.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('divergent') });
+    expect(attested(divergent)).toHaveLength(0);
+
+    const evm = await world();
+    evm.router.intents.get(evm.orderHash.toLowerCase())!.status = 3;
+    await evm.settler.sweep();
+    expect(evm.pulls).toEqual([]);
+    await evm.push(evm.delivery());
+    expect(await evm.attestation()).toMatchObject({ verified: false });
+  });
+});
+
 describe('alerts (R-4)', () => {
   test('unsettled at half the proof window, and alertBeforeRefundMs before refundAfter: one alert each', async () => {
     // filledAt = now − 200 s; a 300 s window is half gone at now − 50 s.

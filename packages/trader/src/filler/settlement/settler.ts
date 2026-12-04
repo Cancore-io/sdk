@@ -36,9 +36,7 @@
  */
 import {
   CANCORE_ROUTER_ABI,
-  CANCORE_ROUTER_ERRORS,
   PROOF_KIND_ATTESTATION,
-  describeRevert,
   fillerIdHash,
   inclusiveFeeSplit,
   settleAttestationsErrors,
@@ -71,7 +69,7 @@ import { CANTON_ORIGIN_FLOOR, chainsOf, orderOf } from '../tickets/terms';
 import { collectAttestations, fillProofOf } from './attestations';
 import { cantonRefundAfter, closeCantonSettlement } from './canton-refund-after';
 import { sendSettle } from './send-settle';
-import { type CantonClosed, cantonClosure, isTerminal, payloadFrom, payloadOf, refuseClosed, refuseFinal, SettleError, type Settleable, type SettleCheck, type SettleRefusal, type VerifyEffects } from './refusals';
+import { type CantonClosed, cantonClosure, isCantonUnknown, isTerminal, payloadFrom, payloadOf, refuseClosed, refuseFinal, revertName, SettleError, type Settleable, type SettleCheck, type SettleRefusal, type VerifyEffects } from './refusals';
 
 export { SettleError } from './refusals';
 export type { SettleCheck, SettleRefusal } from './refusals';
@@ -110,13 +108,6 @@ const decoder = new TextDecoder();
 
 const lower = (value: unknown): string => String(value).toLowerCase();
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
-function revertName(error: unknown): string {
-  const cause = error instanceof ChainReadError ? error.cause : error;
-  const data = typeof cause === 'object' && cause !== null ? (cause as { data?: unknown }).data : undefined;
-  const hex = typeof data === 'string' ? data : typeof data === 'object' && data !== null && typeof (data as { data?: unknown }).data === 'string' ? (data as { data: string }).data : undefined;
-  return (hex && /^0x[0-9a-fA-F]{8}/.test(hex) ? describeRevert(hex, [CANCORE_ROUTER_ERRORS]) : undefined) ?? reasonOf(error);
-}
 
 /** The payee the ticket names: `ticket.repayTo` (EVM form) or `repayTo` of a Canton-form ticket. */
 const ticketRepayTo = (issued: TicketIssued | undefined): string => String(issued?.form === 'evm' ? issued.ticket.repayTo : issued?.repayTo);
@@ -262,7 +253,8 @@ export class Settler {
     if (!readers) return { status: INTENT_STATUS.None, refundAfter: 0n };
     const intent = await readers.router.intents(s.orderHash);
     if (intent.status === INTENT_STATUS.Refunded || intent.status === INTENT_STATUS.Settled) {
-      await this.closeIfFinal(s.orderHash, s.fill.attempt, readers, 'the intent is settled');
+      const final = await this.closeIfFinal(s.orderHash, s.fill.attempt, readers, 'the intent is settled');
+      if (final === INTENT_STATUS.Refunded && isCantonUnknown(s.ticket, s.fill)) await (s.payload ? this.settle(s.orderHash).catch((e: unknown) => this.quiet(s.orderHash, e)) : this.pull(s.orderHash));
       return intent;
     }
     if (intent.status === INTENT_STATUS.None) {
@@ -401,6 +393,7 @@ export class Settler {
     const attempt = s.fill.attempt;
     const settled = s.settlement;
     if (settled?.txHash && (settled.state === 'sent' || settled.state === 'confirmed')) return settled.txHash;
+    if (isTerminal(settled) && settled?.state === 'failed' && s.payload && isCantonUnknown(s.ticket, s.fill)) await this.proveRefunded(s);
     refuseClosed(settled);
 
     if (!chainsOf(s.order)?.source && this.isCantonOrigin(s.order) && this.options.canton && this.options.cantonParty) return this.runCanton(s);
@@ -459,6 +452,13 @@ export class Settler {
     this.stage('settle.sent', orderHash, attempt, { chain: source, txHash: sent.hash, signers: sigs.map((x) => x.signer).join(','), maxFeePerGas: sent.maxFeePerGas.toString() });
     this.options.logger.info('settle: sent', { orderHash, attempt, chain: source, txHash: sent.hash });
     return sent.hash;
+  }
+
+  /** BUG-1837: refunded before its set was checked, a Canton delivery of unknown outcome is still proved or not (`verified`, `attested`) for risk accounting; nothing is sent. */
+  private async proveRefunded(s: Settleable): Promise<void> {
+    const source = chainsOf(s.order)?.source;
+    const readers = source && this.options.chains.get(source);
+    if (source && readers) await this.verify(s, source, readers).catch((error: unknown) => this.quiet(s.orderHash, error));
   }
 
   private isCantonOrigin(order: OrderJson): boolean {
@@ -699,7 +699,7 @@ export class Settler {
       for (const ticket of [...(await tx.listTickets())].reverse()) {
         const fill = await tx.getFill(ticket.attempt);
         // A Canton delivery whose outcome is unknown (`sent`, no update id) settles once its proof arrives.
-        const cantonUnknown = ticket.issued?.form === 'canton' && fill?.state === 'sent' && !fill.txRef;
+        const cantonUnknown = isCantonUnknown(ticket, fill);
         if ((fill?.state !== 'confirmed' && !cantonUnknown) || !fill || !ticket.offer || (ticket.issued?.form !== 'evm' && ticket.issued?.form !== 'canton')) continue;
         const record = await tx.getAttestations(ticket.attempt);
         const settlement = await tx.getSettlement();
