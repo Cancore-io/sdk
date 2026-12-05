@@ -1,5 +1,5 @@
 import type { Hex } from '@cancore/contracts';
-import type { FillerStore, FillRecord, InFlightTransaction, TicketRecord } from '../store';
+import { type AttestationRecord, type FillerStore, type FillRecord, type InFlightTransaction, PROOF_AFTER_REFUND_MS, type TicketRecord } from '../store';
 
 /** Runner-independent cases. Give each case a fresh store and your runner's deep equality assertion. */
 export interface FillerStoreConformanceCase {
@@ -91,6 +91,37 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
       await store.withOrder(ORDER, (tx) => tx.putSettlement(settlement('confirmed', refunded)));
       equal(await store.listOpenOrders(), [ORDER]);
       await store.withOrder(ORDER, (tx) => tx.putSettlement(settlement('failed', refunded)));
+      equal(await store.listOpenOrders(), []);
+    },
+  },
+  {
+    name: 'BUG-1837: a refunded Canton delivery of unknown outcome stays open until its attestations are verified or fail, for PROOF_AFTER_REFUND_MS',
+    async run(store, equal) {
+      const now = await store.now();
+      const refunded = (updatedAtMs: number) => ({ orderHash: ORDER, attempt: 0, state: 'failed' as const, reason: 'refunded: the maker refunded before settle (R-5)', updatedAtMs });
+      const attestations = (verified: boolean, reason?: string): AttestationRecord => ({ orderHash: ORDER, attempt: 0, channel: 'ws', raw: new TextEncoder().encode('{}'), verified, ...(reason ? { reason } : {}), receivedAtMs: now });
+      const issued = { type: 'ticket.issued', id: 'm-1', form: 'canton', orderHash: ORDER, attempt: 0, deliveryOrderCid: '00ab', validUntil: '2000000000', repayTo: ADDRESS } as const;
+      await store.withOrder(ORDER, async (tx) => {
+        await tx.putTicket({ ...ticket('filled'), issued });
+        await tx.putFill({ ...fill, chain: 'canton:devnet', state: 'sent' });
+        await tx.putSettlement(refunded(now));
+      });
+      equal(await store.listOpenOrders(), [ORDER]);
+      await store.withOrder(ORDER, (tx) => tx.putAttestations(attestations(false)));
+      equal(await store.listOpenOrders(), [ORDER]);
+      await store.withOrder(ORDER, (tx) => tx.putAttestations(attestations(false, 'divergent: amountDelivered')));
+      equal(await store.listOpenOrders(), []);
+      await store.withOrder(ORDER, (tx) => tx.putAttestations(attestations(true)));
+      equal(await store.listOpenOrders(), []);
+      await store.withOrder(ORDER, async (tx) => {
+        await tx.putAttestations(attestations(false));
+        await tx.putSettlement(refunded(now - PROOF_AFTER_REFUND_MS - 1));
+      });
+      equal(await store.listOpenOrders(), []);
+      await store.withOrder(ORDER, async (tx) => {
+        await tx.putSettlement(refunded(now));
+        await tx.putFill({ ...fill, chain: 'canton:devnet', state: 'sent', txRef: 'update-1' });
+      });
       equal(await store.listOpenOrders(), []);
     },
   },

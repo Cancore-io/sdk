@@ -121,7 +121,6 @@ export function payloadOf(s: Settleable): SettleAttestationsPayload {
 }
 
 /** A Canton delivery whose outcome is unknown (`sent`, no update id): settled from its attested proof (`delivery/canton.ts`). */
-export const isCantonUnknown = (ticket: TicketRecord, fill: FillRecord | undefined): boolean => ticket.issued?.form === 'canton' && fill?.state === 'sent' && !fill.txRef;
 
 /** The router error a reverted `settle` names, else the error's message. */
 export function revertName(error: unknown): string {

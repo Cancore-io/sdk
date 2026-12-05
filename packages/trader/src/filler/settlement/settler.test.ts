@@ -5,12 +5,13 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { FillerChains, hashFillProof, hashOrder, type ChainConfig, type OpenDepth } from '../chain';
 import { decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { ChainReadError } from '../chain/client';
+import { RouterReader } from '../chain/router';
 import { Executor } from '../delivery/executor';
 import { LeaseLostError } from '../delivery/transactions';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { EvmRpcRequest } from '../rpc';
-import type { FillRecord, SettlementRecord, TicketRecord } from '../store';
+import { type FillRecord, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
 import { addressOfPublicKey } from '../signer';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, FakeChain, FakeClock, InMemoryFillerStore } from '../testing';
 import { fillProofOf } from './attestations';
@@ -378,16 +379,38 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
     await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'refunded' });
   });
 
-  test('BUG-1837-SDK-02: the sweep that records the refund pulls the set once and checks it', async () => {
+  test('BUG-1837-SDK-02: after the refund every sweep pulls and checks the set until the check ends: a pull with no set and a failed chain read are retried', async () => {
     const w = await world();
     await cantonUnknown(w);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    await w.settler.sweep();
+    expect(w.pulls).toEqual([w.orderHash]);
     w.ready.next = w.delivery({}, 'rest');
+    const read = jest.spyOn(RouterReader.prototype, 'attestationSetFor').mockRejectedValueOnce(new Error('connection lost'));
     await w.settler.sweep();
     await flush();
-    expect(w.pulls).toEqual([w.orderHash]);
-    expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    read.mockRestore();
+    expect(w.pulls).toHaveLength(2);
+    expect(await w.attestation()).toMatchObject({ verified: false });
+    expect((await w.attestation())?.reason).toBeUndefined();
+    await w.settler.sweep();
+    await flush();
+    expect(w.pulls).toHaveLength(2);
     expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(attested(w)).toHaveLength(1);
+    expect(await w.store.listOpenOrders()).toEqual([]);
     expect(w.settles()).toHaveLength(0);
+  });
+
+  test('BUG-1837-SDK-04: past PROOF_AFTER_REFUND_MS a refunded delivery whose set never came is swept no more', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    w.clock.advance(PROOF_AFTER_REFUND_MS + 1);
+    await w.settler.sweep();
+    expect(w.pulls).toEqual([]);
+    expect(await w.store.listOpenOrders()).toEqual([]);
   });
 
   test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund; a confirmed EVM delivery is not checked again', async () => {

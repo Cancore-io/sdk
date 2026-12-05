@@ -29,6 +29,7 @@ import type {
   StoredQuote,
   TicketRecord,
 } from '../store';
+import { isCantonUnknown, PROOF_AFTER_REFUND_MS } from '../store';
 
 interface OrderState {
   tickets: Map<number, TicketRecord>;
@@ -145,12 +146,21 @@ export class InMemoryFillerStore implements FillerStore {
   async listOpenOrders(): Promise<readonly Hex[]> {
     this.check();
     const open: Hex[] = [];
+    const refundedSince = (await this.now()) - PROOF_AFTER_REFUND_MS;
     for (const [id, order] of this.orders) {
       const liveTicket = [...order.tickets.values()].some(
         (t) => (!TERMINAL_TICKET_STATES.has(t.state) && t.state !== 'filled') || (t.state === 'declined' && t.sentAtMs === undefined),
       );
       const unsettledFill = [...order.fills.values()].some((f) => f.state !== 'failed') && !settlementClosed(order.settlement);
-      if (liveTicket || unsettledFill) open.push(id as Hex);
+      const proofPending =
+        order.settlement?.state === 'failed' &&
+        settlementClosed(order.settlement) &&
+        order.settlement.updatedAtMs > refundedSince &&
+        [...order.tickets.values()].some((t) => {
+          const attestations = order.attestations.get(t.attempt);
+          return isCantonUnknown(t, order.fills.get(t.attempt)) && !attestations?.verified && !attestations?.reason;
+        });
+      if (liveTicket || unsettledFill || proofPending) open.push(id as Hex);
     }
     return open.sort();
   }
