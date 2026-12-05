@@ -8,6 +8,7 @@ export interface FillerStoreConformanceCase {
 }
 
 const ORDER: Hex = `0x${'ab'.repeat(32)}`;
+const orderAt = (i: number): Hex => `0x${String(10 + i).repeat(32)}`;
 const ADDRESS: Hex = `0x${'11'.repeat(20)}`;
 const ticket = (state: TicketRecord['state']): TicketRecord => ({ orderHash: ORDER, attempt: 0, state, updatedAtMs: 1 });
 const fill: FillRecord = { orderHash: ORDER, attempt: 0, chain: 'eip155:1', txRef: '', amount: '100', state: 'pending', owner: 'replica-a', leaseUntilMs: 500, updatedAtMs: 1 };
@@ -92,6 +93,87 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
       equal(await store.listOpenOrders(), [ORDER]);
       await store.withOrder(ORDER, (tx) => tx.putSettlement(settlement('failed', refunded)));
       equal(await store.listOpenOrders(), []);
+    },
+  },
+  {
+    name: 'an attempt the SDK no longer moves does not keep its order open, even without ticket.expired (BUG-1878)',
+    async run(store, equal) {
+      const failed: FillRecord = { ...fill, state: 'failed', reason: 'reverted in block 12' };
+      const dead: readonly (readonly [TicketRecord, FillRecord?])[] = [
+        [{ ...ticket('receipted'), sentAtMs: 2 }, failed],
+        [{ ...ticket('receipted'), sentAtMs: 2, unsent: true }],
+        [{ ...ticket('intent-sent'), sentAtMs: 2, unsent: true }],
+      ];
+      for (const [i, [record, deadFill]] of dead.entries()) {
+        const orderHash = orderAt(i);
+        await store.withOrder(orderHash, async (tx) => {
+          await tx.putTicket({ ...record, orderHash });
+          if (deadFill) await tx.putFill({ ...deadFill, orderHash });
+        });
+        equal(await store.listOpenOrders(), []);
+      }
+    },
+  },
+  {
+    name: 'a receipt not yet sent, a sent receipt whose fill did not fail, a failed fill of another attempt and an intent still to send keep the order open (BUG-1878)',
+    async run(store, equal) {
+      const failed: FillRecord = { ...fill, state: 'failed', reason: 'reverted in block 12' };
+      const live: readonly (readonly [TicketRecord, FillRecord?])[] = [
+        [ticket('receipted'), failed],
+        [{ ...ticket('receipted'), sentAtMs: 2 }, { ...failed, attempt: 1 }],
+        [{ ...ticket('receipted'), sentAtMs: 2 }, { ...fill, state: 'confirmed' }],
+        [{ ...ticket('receipted'), sentAtMs: 2 }],
+        [{ ...ticket('intent-sent'), sentAtMs: 2 }, failed],
+        [ticket('intent-sent')],
+        [{ ...ticket('intent-sent'), sentAtMs: 2 }],
+        [{ ...ticket('checking'), sentAtMs: 2, unsent: true }],
+      ];
+      const open: Hex[] = [];
+      for (const [i, [record, liveFill]] of live.entries()) {
+        const orderHash = orderAt(i);
+        await store.withOrder(orderHash, async (tx) => {
+          await tx.putTicket({ ...record, orderHash });
+          if (liveFill) await tx.putFill({ ...liveFill, orderHash });
+          // A settled order leaves the ticket as the only thing that can keep it open.
+          await tx.putSettlement({ orderHash, attempt: 0, state: 'settled', updatedAtMs: 3 });
+        });
+        open.push(orderHash);
+        equal(await store.listOpenOrders(), open);
+      }
+    },
+  },
+  {
+    name: 'a dead attempt does not hide a fill still in play on its order until the order settles (BUG-1878)',
+    async run(store, equal) {
+      const settled = (orderHash: Hex) => ({ orderHash, attempt: 1, state: 'settled' as const, updatedAtMs: 4 });
+      const unsentReceipt = orderAt(0);
+      await store.withOrder(unsentReceipt, async (tx) => {
+        await tx.putTicket({ ...ticket('receipted'), orderHash: unsentReceipt, sentAtMs: 2, unsent: true });
+        await tx.putFill({ ...fill, orderHash: unsentReceipt, chain: 'canton:devnet', sentAtMs: 2 });
+      });
+      equal(await store.listOpenOrders(), [unsentReceipt]);
+      await store.withOrder(unsentReceipt, (tx) => tx.putSettlement(settled(unsentReceipt)));
+      equal(await store.listOpenOrders(), []);
+      const failedThenFilled = orderAt(1);
+      await store.withOrder(failedThenFilled, async (tx) => {
+        await tx.putTicket({ ...ticket('receipted'), orderHash: failedThenFilled, sentAtMs: 2 });
+        await tx.putFill({ ...fill, orderHash: failedThenFilled, state: 'failed', reason: 'reverted in block 12' });
+        await tx.putTicket({ ...ticket('filled'), orderHash: failedThenFilled, attempt: 1 });
+        await tx.putFill({ ...fill, orderHash: failedThenFilled, attempt: 1, state: 'confirmed' });
+      });
+      equal(await store.listOpenOrders(), [failedThenFilled]);
+      await store.withOrder(failedThenFilled, (tx) => tx.putSettlement(settled(failedThenFilled)));
+      equal(await store.listOpenOrders(), []);
+    },
+  },
+  {
+    name: 'a late ticket.issued moving an unsent intent to checking reopens the order (BUG-1878)',
+    async run(store, equal) {
+      const unsentIntent: TicketRecord = { ...ticket('intent-sent'), sentAtMs: 2, unsent: true };
+      await store.withOrder(ORDER, (tx) => tx.putTicket(unsentIntent));
+      equal(await store.listOpenOrders(), []);
+      await store.withOrder(ORDER, (tx) => tx.putTicket({ ...unsentIntent, state: 'checking', issuedAtMs: 3, updatedAtMs: 3 }));
+      equal(await store.listOpenOrders(), [ORDER]);
     },
   },
   {

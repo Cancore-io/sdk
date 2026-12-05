@@ -684,7 +684,7 @@ export class FakeChain implements EvmRpc {
     if (typeof tag === 'object' && tag !== null && 'blockHash' in tag) {
       // EIP-1898: a block this endpoint does not hold on its own chain is not served.
       const n = this.numberOfHash(String((tag as { blockHash: unknown }).blockHash), head, fork);
-      if (n === undefined) throw Object.assign(new Error('header not found'), { code: -32000 });
+      if (n === undefined) throw Object.assign(new Error('header for hash not found'), { code: -32000 });
       return n;
     }
     const n = this.blockOf(tag, head);

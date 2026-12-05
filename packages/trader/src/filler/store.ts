@@ -406,8 +406,12 @@ export interface FillerStore {
    * Orders that still need work after a restart (N-15): a ticket in a
    * non-terminal state, a `declined` ticket whose decline has not gone out
    * yet (`sentAtMs` unset), or a fill that is not `failed` while the
-   * settlement is not closed. Closed: `settled`, or `failed` with a `reason`
-   * starting `refunded`. A `failed` fill never comes back (a signed Canton
+   * settlement is not closed. A ticket of an attempt the SDK no longer moves
+   * keeps nothing open, even if `ticket.expired` never comes: an intent or a
+   * receipt marked `unsent` (it never went and never will), or a sent receipt
+   * whose fill of the same attempt `failed`. A late `ticket.issued` still moves
+   * an `unsent` intent to `checking`, which reopens the order. Closed:
+   * `settled`, or `failed` with a `reason` starting `refunded`. A `failed` fill never comes back (a signed Canton
    * claim ends `sent`, not `failed`); any other `failed` settlement is retried,
    * and a `confirmed` one still waits for `order.settled`. A refunded order
    * stays open while an attempt of it is a Canton delivery of unknown outcome

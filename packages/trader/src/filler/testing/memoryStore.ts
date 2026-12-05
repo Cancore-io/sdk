@@ -40,6 +40,11 @@ interface OrderState {
 
 const TERMINAL_TICKET_STATES = new Set(['declined', 'expired']);
 
+/** An attempt the SDK no longer moves: it keeps nothing open, even without `ticket.expired`. */
+const isDeadAttempt = (t: TicketRecord, fills: Map<number, FillRecord>): boolean =>
+  ((t.state === 'intent-sent' || t.state === 'receipted') && t.unsent === true) ||
+  (t.state === 'receipted' && t.sentAtMs !== undefined && fills.get(t.attempt)?.state === 'failed');
+
 const settlementClosed = (s: SettlementRecord | undefined): boolean =>
   s?.state === 'settled' || (s?.state === 'failed' && s.reason?.startsWith('refunded') === true);
 
@@ -149,7 +154,9 @@ export class InMemoryFillerStore implements FillerStore {
     const refundedSince = (await this.now()) - PROOF_AFTER_REFUND_MS;
     for (const [id, order] of this.orders) {
       const liveTicket = [...order.tickets.values()].some(
-        (t) => (!TERMINAL_TICKET_STATES.has(t.state) && t.state !== 'filled') || (t.state === 'declined' && t.sentAtMs === undefined),
+        (t) =>
+          (!TERMINAL_TICKET_STATES.has(t.state) && t.state !== 'filled' && !isDeadAttempt(t, order.fills)) ||
+          (t.state === 'declined' && t.sentAtMs === undefined),
       );
       const unsettledFill = [...order.fills.values()].some((f) => f.state !== 'failed') && !settlementClosed(order.settlement);
       const proofPending =
