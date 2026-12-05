@@ -260,3 +260,55 @@ describe('reads at a depth', () => {
     expect(callBlocks(chain, chain.calls)).toEqual([0n]);
   });
 });
+
+describe('BUG-1879: geth and anvil answers to an unknown block hash count as a missing block', () => {
+  const retryingClient = (endpoint: FakeEvmRpc) =>
+    new ChainClient({ chain: 'eip155:1', endpoints: [endpoint], maxHeadLagBlocks: 5, logger: createRecordingLogger(), missingBlockRetry: { attempts: 3, delayMs: 0 }, sleep: async () => {} });
+
+  const nodeFailingCalls = (error: unknown, failures: number) => {
+    let left = failures;
+    return new FakeEvmRpc('node')
+      .on('eth_chainId', '0x1')
+      .on('eth_blockNumber', '0x64')
+      .on('eth_getBlockByNumber', HEADER)
+      .on('eth_call', () => {
+        if (left-- > 0) throw error;
+        return '0x';
+      });
+  };
+  const ethCalls = (node: FakeEvmRpc) => node.calls.filter((c) => c.method === 'eth_call').length;
+
+  test.each([
+    ['BUG-1879-01: geth -32000 "header for hash not found"', { code: -32000, message: 'header for hash not found' }],
+    ['BUG-1879-02: anvil -32001 "Resource not found"', { code: -32001, message: 'Resource not found' }],
+  ])('%s: the read is tried again and succeeds', async (_name, error) => {
+    const node = nodeFailingCalls(error, 1);
+    await expect(retryingClient(node).call(ROUTER, '0x')).resolves.toBe('0x');
+    expect(ethCalls(node)).toBe(2);
+  });
+
+  test('BUG-1879-03: the block missing on every try ends unavailable with blockMissing', async () => {
+    const node = nodeFailingCalls({ code: -32000, message: 'header for hash not found' }, Infinity);
+    const error = await rejection(retryingClient(node).call(ROUTER, '0x'));
+    expect(error.reason).toBe('unavailable');
+    expect(error.blockMissing).toBe(true);
+    expect(ethCalls(node)).toBe(3);
+  });
+
+  test.each([
+    ['"Resource not found" under another code', { code: -32000, message: 'Resource not found' }],
+    ['-32001 with another message', { code: -32001, message: 'method not supported' }],
+  ])('BUG-1879-04: %s is not a missing block: no retry', async (_name, answer) => {
+    const node = nodeFailingCalls(answer, Infinity);
+    const error = await rejection(retryingClient(node).call(ROUTER, '0x'));
+    expect(error.blockMissing).toBe(false);
+    expect(ethCalls(node)).toBe(1);
+  });
+
+  test('BUG-1879-07: anvil\'s code nested by an adapter (ethers v6 `.error`) still counts', async () => {
+    const wrapped = Object.assign(new Error('could not coalesce error (error={ "code": -32001, "message": "Resource not found" })'), { code: 'UNKNOWN_ERROR', error: { code: -32001, message: 'Resource not found' } });
+    const node = nodeFailingCalls(wrapped, 1);
+    await expect(retryingClient(node).call(ROUTER, '0x')).resolves.toBe('0x');
+    expect(ethCalls(node)).toBe(2);
+  });
+});

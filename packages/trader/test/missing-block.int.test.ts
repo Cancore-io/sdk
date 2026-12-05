@@ -135,4 +135,19 @@ live('CAN-2776: a block the answering node does not have yet, on anvil', () => {
     expect(error).toMatchObject({ reason: 'unavailable', blockMissing: false });
     expect(sleeps).toEqual([]);
   });
+
+  test('BUG-1879-08: a read pinned to a block hash anvil does not know: anvil\'s own answer is taken as a missing block and retried', async () => {
+    const unknownHash = `0x${'5a'.repeat(32)}` as Hex;
+    const raw = await anvil.request({ method: 'eth_getBalance', params: [HOLDER, { blockHash: unknownHash, requireCanonical: true }] }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(raw).toMatchObject({ code: -32001, message: expect.stringMatching(/resource not found/i) });
+    const error = await client([anvil]).balance(HOLDER, { blockHash: unknownHash }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: 'unavailable', blockMissing: true });
+    expect(sleeps).toEqual([50, 100, 200]);
+  });
 });
