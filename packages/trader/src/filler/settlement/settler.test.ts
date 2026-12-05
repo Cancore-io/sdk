@@ -403,7 +403,7 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
     expect(w.settles()).toHaveLength(0);
   });
 
-  test('BUG-1837-SDK-04: past PROOF_AFTER_REFUND_MS a refunded delivery whose set never came is swept no more', async () => {
+  test('BUG-1837-SDK-04: past PROOF_AFTER_REFUND_MS a refunded delivery whose set never came is swept no more, even when the store still lists it', async () => {
     const w = await world();
     await cantonUnknown(w);
     await w.settler.sweep();
@@ -411,6 +411,9 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
     await w.settler.sweep();
     expect(w.pulls).toEqual([]);
     expect(await w.store.listOpenOrders()).toEqual([]);
+    jest.spyOn(w.store, 'listOpenOrders').mockResolvedValue([w.orderHash]);
+    await w.settler.sweep();
+    expect(w.pulls).toEqual([]);
   });
 
   test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund and is pulled again; a confirmed EVM delivery is not checked again', async () => {
