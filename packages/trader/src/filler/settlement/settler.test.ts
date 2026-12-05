@@ -413,13 +413,15 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
     expect(await w.store.listOpenOrders()).toEqual([]);
   });
 
-  test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund; a confirmed EVM delivery is not checked again', async () => {
+  test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund and is pulled again; a confirmed EVM delivery is not checked again', async () => {
     const divergent = await world();
     await cantonUnknown(divergent);
     await divergent.settler.sweep();
     await divergent.push(divergent.delivery({ proof: { ...divergent.proof, amountDelivered: '101' } }));
     expect(await divergent.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('divergent') });
     expect(attested(divergent)).toHaveLength(0);
+    await divergent.settler.sweep();
+    expect(divergent.pulls).toEqual([divergent.orderHash]);
 
     const evm = await world();
     evm.router.intents.get(evm.orderHash.toLowerCase())!.status = 3;

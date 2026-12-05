@@ -165,7 +165,7 @@ export class InMemoryFillerStore implements FillerStore {
         order.settlement.updatedAtMs > refundedSince &&
         [...order.tickets.values()].some((t) => {
           const attestations = order.attestations.get(t.attempt);
-          return isCantonUnknown(t, order.fills.get(t.attempt)) && !attestations?.verified && !attestations?.reason;
+          return isCantonUnknown(t, order.fills.get(t.attempt)) && !attestations?.verified;
         });
       if (liveTicket || unsettledFill || proofPending) open.push(id as Hex);
     }

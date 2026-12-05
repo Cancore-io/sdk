@@ -120,8 +120,6 @@ export function payloadOf(s: Settleable): SettleAttestationsPayload {
   throw new SettleError('not-ready', 'filler-gateway holds no attestation set for the fill yet');
 }
 
-/** A Canton delivery whose outcome is unknown (`sent`, no update id): settled from its attested proof (`delivery/canton.ts`). */
-
 /** The router error a reverted `settle` names, else the error's message. */
 export function revertName(error: unknown): string {
   const cause = error instanceof ChainReadError ? error.cause : error;

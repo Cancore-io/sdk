@@ -415,8 +415,8 @@ export interface FillerStore {
    * claim ends `sent`, not `failed`); any other `failed` settlement is retried,
    * and a `confirmed` one still waits for `order.settled`. A refunded order
    * stays open while an attempt of it is a Canton delivery of unknown outcome
-   * (`isCantonUnknown`) whose attestations are neither verified nor failed
-   * (no `reason`), for `PROOF_AFTER_REFUND_MS` after the refund settlement's
+   * (`isCantonUnknown`) whose attestations are not verified (none yet, not
+   * checked, or failed and replaceable), for `PROOF_AFTER_REFUND_MS` after the refund settlement's
    * `updatedAtMs` by store time: the delivery is still to be proved. Every
    * `Settler.sweep` locks each listed order, so a finished one must drop out.
    */

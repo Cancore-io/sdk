@@ -63,7 +63,7 @@ import { FeeCeilingError, LeaseLostError, type TransactionCall, type Transaction
 import type { EventSink, FillerEvent, FillerStage } from '../events';
 import type { Delivery, FillerProtocolClient } from '../protocol/client';
 import type { Cancel, Clock, Logger } from '../runtime';
-import { type FillRecord, type FillerStore, type InFlightTransaction, isCantonUnknown, type NonceLease, type SettlementRecord, type TicketRecord } from '../store';
+import { type FillRecord, type FillerStore, type InFlightTransaction, isCantonUnknown, type NonceLease, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
 import { cantonFillRef } from '../delivery/canton';
 import { CANTON_ORIGIN_FLOOR, chainsOf, orderOf } from '../tickets/terms';
 import { collectAttestations, fillProofOf } from './attestations';
@@ -459,7 +459,7 @@ export class Settler {
 
   /** The node's risk accounting counts a refunded delivery as a loss only once its set is proved; `run` refuses `refunded` after the check. */
   private async proveAfterRefund(s: Settleable): Promise<void> {
-    if (s.settlement?.state === 'failed' && isCantonUnknown(s.ticket, s.fill) && !s.rejected) await (s.payload ? this.settle(s.orderHash).catch((e: unknown) => this.quiet(s.orderHash, e)) : this.pull(s.orderHash));
+    if (s.settlement?.state === 'failed' && isCantonUnknown(s.ticket, s.fill) && this.options.clock.now() - s.settlement.updatedAtMs < PROOF_AFTER_REFUND_MS) await (s.payload ? this.settle(s.orderHash).catch((e: unknown) => this.quiet(s.orderHash, e)) : this.pull(s.orderHash));
   }
 
   private async proveRefunded(s: Settleable): Promise<void> {
