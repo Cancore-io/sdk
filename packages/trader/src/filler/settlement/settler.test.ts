@@ -355,11 +355,11 @@ describe('eth_call before sending', () => {
 
 describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set was checked', () => {
   /** The world's delivery made Canton-form and left `sent` with no update id: the outcome the executor could not learn. */
-  async function cantonUnknown(w: Awaited<ReturnType<typeof world>>) {
+  async function cantonUnknown(w: Awaited<ReturnType<typeof world>>, validUntil = BigInt(w.proof.filledAt) + 100n) {
     await w.store.withOrder(w.orderHash, async (tx) => {
       const ticket = (await tx.getTicket(0))!;
       const fill = (await tx.getFill(0))!;
-      await tx.putTicket({ ...ticket, issued: { type: 'ticket.issued', form: 'canton', orderHash: w.orderHash, attempt: 0, validUntil: String(BigInt(w.proof.filledAt) + 100n), repayTo: w.repayTo } as never });
+      await tx.putTicket({ ...ticket, issued: { type: 'ticket.issued', form: 'canton', orderHash: w.orderHash, attempt: 0, validUntil: String(validUntil), repayTo: w.repayTo } as never });
       const { received: _received, inclusion: _inclusion, ...rest } = fill;
       await tx.putFill({ ...rest, chain: 'canton:devnet', txRef: '', state: 'sent' });
     });
@@ -435,6 +435,22 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
     await late.push(late.delivery());
     expect(await late.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('set-not-active') });
     expect(attested(late)).toHaveLength(0);
+  });
+
+  test('BUG-1837-SDK-06: after the refund the delivery must fall in the set\'s activity and the ticket\'s window: activeFrom = filledAt and validUntil = filledAt prove it; one second outside does not', async () => {
+    const proveWith = async (activeFrom: bigint, validUntil: bigint) => {
+      const w = await world();
+      const filledAt = BigInt(w.proof.filledAt);
+      await cantonUnknown(w, filledAt + validUntil);
+      await w.settler.sweep();
+      w.router.attestorSets.get(1)!.activeFrom = filledAt + activeFrom;
+      await w.push(w.delivery());
+      expect(w.settles()).toHaveLength(0);
+      return { attestation: await w.attestation(), attested: attested(w).length };
+    };
+    expect(await proveWith(0n, 0n)).toEqual({ attestation: expect.objectContaining({ verified: true }), attested: 1 });
+    expect(await proveWith(1n, 0n)).toEqual({ attestation: expect.objectContaining({ verified: false, reason: expect.stringContaining('set-not-active') }), attested: 0 });
+    expect(await proveWith(0n, -1n)).toEqual({ attestation: expect.objectContaining({ verified: false, reason: expect.stringContaining('divergent') }), attested: 0 });
   });
 
   test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund and is pulled again; a confirmed EVM delivery is not checked again', async () => {
