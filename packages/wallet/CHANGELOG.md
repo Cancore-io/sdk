@@ -1,6 +1,11 @@
 # Changelog — `@cancore/wallet`
 
-## Unreleased
+## 0.4.14
+
+### Fixed — topology transactions of version 31 are read (CAN-3570, BUG-1886)
+
+- `decodeTopology` / `verifyPartyTopology` accept the version-31 envelope that Canton 3.6+ participants emit for a new
+  party, where `HostingParticipant` field 3 is the `HostingState` enum. Any other version is still refused.
 
 ### Added — a registry accepts several splice-wallet preapproval packages (CAN-3869)
 
