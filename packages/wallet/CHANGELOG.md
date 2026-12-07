@@ -6,6 +6,8 @@
 
 - `decodeTopology` / `verifyPartyTopology` accept the version-31 envelope that Canton 3.6+ participants emit for a new
   party, where `HostingParticipant` field 3 is the `HostingState` enum. Any other version is still refused.
+- A version-31 transaction is read only as a `PartyToParticipant` mapping, and `verifyPartyTopology` refuses with
+  `TopologyRefusal` a hosting whose state is set and is not `Active`: only an active participant confirms.
 
 ### Added — a registry accepts several splice-wallet preapproval packages (CAN-3869)
 
