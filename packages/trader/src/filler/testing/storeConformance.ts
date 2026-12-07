@@ -189,6 +189,11 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
         await tx.putSettlement(refunded(now));
       });
       equal(await store.listOpenOrders(), [ORDER]);
+      for (const state of ['pending', 'failed'] as const) {
+        await store.withOrder(ORDER, (tx) => tx.putFill({ ...fill, chain: 'canton:devnet', state }));
+        equal(await store.listOpenOrders(), []);
+      }
+      await store.withOrder(ORDER, (tx) => tx.putFill({ ...fill, chain: 'canton:devnet', state: 'sent' }));
       await store.withOrder(ORDER, (tx) => tx.putAttestations(attestations(false)));
       equal(await store.listOpenOrders(), [ORDER]);
       await store.withOrder(ORDER, (tx) => tx.putAttestations(attestations(false, 'insufficient-signatures: 1 of 2')));

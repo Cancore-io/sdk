@@ -56,8 +56,13 @@ export interface SettleCheck {
   payout: bigint;
 }
 
-/** `settle` records its verdicts, stages and alerts; `check` only answers. */
-export type VerifyEffects = 'settle' | 'check';
+/**
+ * `settle` records its verdicts, stages and alerts; `check` only answers;
+ * `refunded` records as `settle` but holds the set's activity at the proof's
+ * `filledAt`: after a refund the check asks only whether the delivery happened,
+ * and a set retired since then (GRACE ends with the intent) still proves it.
+ */
+export type VerifyEffects = 'settle' | 'check' | 'refunded';
 
 /** What one order's settlement works from. */
 export interface Settleable {

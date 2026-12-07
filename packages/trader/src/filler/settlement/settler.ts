@@ -465,7 +465,7 @@ export class Settler {
   private async proveRefunded(s: Settleable): Promise<void> {
     const source = chainsOf(s.order)?.source;
     const readers = source && this.options.chains.get(source);
-    if (source && readers) await this.verify(s, source, readers).catch((error: unknown) => this.quiet(s.orderHash, error));
+    if (source && readers) await this.verify(s, source, readers, 'refunded').catch((error: unknown) => this.quiet(s.orderHash, error));
   }
 
   private isCantonOrigin(order: OrderJson): boolean {
@@ -588,17 +588,17 @@ export class Settler {
     let setId: number;
     let set: Awaited<ReturnType<typeof readers.router.getAttestorSet>>;
     let revoked: Hex[];
-    let chainTime: bigint;
+    let activeAt: bigint;
     try {
       setId = await readers.router.attestationSetFor(s.orderHash);
       set = await readers.router.getAttestorSet(setId);
       revoked = (await Promise.all(set.members.map(async (m) => ((await readers.router.revokedAttestors(m)) ? m : undefined)))).filter((m): m is Hex => m !== undefined);
-      chainTime = await this.options.executor.driver(source)!.chainTime();
+      activeAt = effects === 'refunded' ? BigInt(payload.proof.filledAt) : await this.options.executor.driver(source)!.chainTime();
     } catch (error) {
       throw new SettleError('unavailable', reasonOf(error));
     }
     if (payload.setId !== setId) return fail('mismatch', `setId ${payload.setId} is not attestationSetFor(orderHash) = ${setId}`);
-    if (chainTime < set.activeFrom || (set.retiredAt !== 0n && chainTime >= set.retiredAt)) return fail('set-not-active', `set ${setId} verifies from ${set.activeFrom} to ${set.retiredAt || '∞'}, chain time ${chainTime}`);
+    if (activeAt < set.activeFrom || (set.retiredAt !== 0n && activeAt >= set.retiredAt)) return fail('set-not-active', `set ${setId} verifies from ${set.activeFrom} to ${set.retiredAt || '∞'}, ${effects === 'refunded' ? 'filledAt' : 'chain time'} ${activeAt}`);
 
     const expected = this.expectedProof(s, setId);
     const own = this.ownMismatch(s, payload.proof);

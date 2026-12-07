@@ -407,13 +407,34 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
     const w = await world();
     await cantonUnknown(w);
     await w.settler.sweep();
-    w.clock.advance(PROOF_AFTER_REFUND_MS + 1);
+    w.clock.advance(PROOF_AFTER_REFUND_MS - 1);
+    expect(await w.store.listOpenOrders()).toEqual([w.orderHash]);
     await w.settler.sweep();
-    expect(w.pulls).toEqual([]);
+    expect(w.pulls).toEqual([w.orderHash]);
+    w.clock.advance(1);
     expect(await w.store.listOpenOrders()).toEqual([]);
     jest.spyOn(w.store, 'listOpenOrders').mockResolvedValue([w.orderHash]);
     await w.settler.sweep();
-    expect(w.pulls).toEqual([]);
+    expect(w.pulls).toEqual([w.orderHash]);
+  });
+
+  test('BUG-1837-SDK-05: a set active at the delivery and retired before its proof came after the refund proves it: verified and attested, nothing sent; one retired by then does not', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    w.router.attestorSets.get(1)!.retiredAt = BigInt(w.proof.filledAt) + 1n;
+    await w.push(w.delivery());
+    expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(attested(w)).toHaveLength(1);
+    expect(w.settles()).toHaveLength(0);
+
+    const late = await world();
+    await cantonUnknown(late);
+    await late.settler.sweep();
+    late.router.attestorSets.get(1)!.retiredAt = BigInt(late.proof.filledAt);
+    await late.push(late.delivery());
+    expect(await late.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('set-not-active') });
+    expect(attested(late)).toHaveLength(0);
   });
 
   test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund and is pulled again; a confirmed EVM delivery is not checked again', async () => {
@@ -428,6 +449,9 @@ describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set
 
     const evm = await world();
     evm.router.intents.get(evm.orderHash.toLowerCase())!.status = 3;
+    await evm.settler.sweep();
+    expect(evm.pulls).toEqual([]);
+    jest.spyOn(evm.store, 'listOpenOrders').mockResolvedValue([evm.orderHash]);
     await evm.settler.sweep();
     expect(evm.pulls).toEqual([]);
     await evm.push(evm.delivery());
