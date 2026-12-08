@@ -412,6 +412,8 @@ export interface CantonAllocation {
   admin: string;
   /** The owner of the authorizer account. */
   authorizer: string | null;
+  /** Present only after the gateway verifies the same guardian mark and signature on every locked input. */
+  lockedHoldingGuardian?: string;
   committed: boolean;
   settlementId: string;
   executors: string[];
