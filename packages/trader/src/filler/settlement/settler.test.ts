@@ -5,12 +5,13 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { FillerChains, hashFillProof, hashOrder, type ChainConfig, type OpenDepth } from '../chain';
 import { decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { ChainReadError } from '../chain/client';
+import { RouterReader } from '../chain/router';
 import { Executor } from '../delivery/executor';
 import { LeaseLostError } from '../delivery/transactions';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { EvmRpcRequest } from '../rpc';
-import type { FillRecord, SettlementRecord, TicketRecord } from '../store';
+import { type FillRecord, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
 import { addressOfPublicKey } from '../signer';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, FakeChain, FakeClock, InMemoryFillerStore } from '../testing';
 import { fillProofOf } from './attestations';
@@ -349,6 +350,128 @@ describe('eth_call before sending', () => {
     expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
     expect(w.stages('settle.alert')[0]!.detail).toMatchObject({ kind: 'refunded' });
     await expect(w.settler.selfSettle(w.orderHash)).rejects.toBeInstanceOf(SettleError);
+  });
+});
+
+describe('BUG-1837: a Canton delivery of unknown outcome refunded before its set was checked', () => {
+  /** The world's delivery made Canton-form and left `sent` with no update id: the outcome the executor could not learn. */
+  async function cantonUnknown(w: Awaited<ReturnType<typeof world>>, validUntil = BigInt(w.proof.filledAt) + 100n) {
+    await w.store.withOrder(w.orderHash, async (tx) => {
+      const ticket = (await tx.getTicket(0))!;
+      const fill = (await tx.getFill(0))!;
+      await tx.putTicket({ ...ticket, issued: { type: 'ticket.issued', form: 'canton', orderHash: w.orderHash, attempt: 0, validUntil: String(validUntil), repayTo: w.repayTo } as never });
+      const { received: _received, inclusion: _inclusion, ...rest } = fill;
+      await tx.putFill({ ...rest, chain: 'canton:devnet', txRef: '', state: 'sent' });
+    });
+    w.router.intents.get(w.orderHash.toLowerCase())!.status = 3;
+  }
+  const attested = (w: Awaited<ReturnType<typeof world>>) => w.events.events.filter((e) => e.type === 'attested');
+
+  test('BUG-1837-SDK-01: a set pushed after the refund closed the settlement is still checked: verified and attested, nothing sent', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    await w.push(w.delivery());
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(attested(w)).toHaveLength(1);
+    await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'refunded' });
+  });
+
+  test('BUG-1837-SDK-02: after the refund every sweep pulls and checks the set until the check ends: a pull with no set and a failed chain read are retried', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    await w.settler.sweep();
+    expect(w.pulls).toEqual([w.orderHash]);
+    w.ready.next = w.delivery({}, 'rest');
+    const read = jest.spyOn(RouterReader.prototype, 'attestationSetFor').mockRejectedValueOnce(new Error('connection lost'));
+    await w.settler.sweep();
+    await flush();
+    read.mockRestore();
+    expect(w.pulls).toHaveLength(2);
+    expect(await w.attestation()).toMatchObject({ verified: false });
+    expect((await w.attestation())?.reason).toBeUndefined();
+    await w.settler.sweep();
+    await flush();
+    expect(w.pulls).toHaveLength(2);
+    expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(attested(w)).toHaveLength(1);
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect(w.settles()).toHaveLength(0);
+  });
+
+  test('BUG-1837-SDK-04: past PROOF_AFTER_REFUND_MS a refunded delivery whose set never came is swept no more, even when the store still lists it', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    w.clock.advance(PROOF_AFTER_REFUND_MS - 1);
+    expect(await w.store.listOpenOrders()).toEqual([w.orderHash]);
+    await w.settler.sweep();
+    expect(w.pulls).toEqual([w.orderHash]);
+    w.clock.advance(1);
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    jest.spyOn(w.store, 'listOpenOrders').mockResolvedValue([w.orderHash]);
+    await w.settler.sweep();
+    expect(w.pulls).toEqual([w.orderHash]);
+  });
+
+  test('BUG-1837-SDK-05: a set active at the delivery and retired before its proof came after the refund proves it: verified and attested, nothing sent; one retired by then does not', async () => {
+    const w = await world();
+    await cantonUnknown(w);
+    await w.settler.sweep();
+    w.router.attestorSets.get(1)!.retiredAt = BigInt(w.proof.filledAt) + 1n;
+    await w.push(w.delivery());
+    expect(await w.attestation()).toMatchObject({ verified: true });
+    expect(attested(w)).toHaveLength(1);
+    expect(w.settles()).toHaveLength(0);
+
+    const late = await world();
+    await cantonUnknown(late);
+    await late.settler.sweep();
+    late.router.attestorSets.get(1)!.retiredAt = BigInt(late.proof.filledAt);
+    await late.push(late.delivery());
+    expect(await late.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('set-not-active') });
+    expect(attested(late)).toHaveLength(0);
+  });
+
+  test('BUG-1837-SDK-06: after the refund the delivery must fall in the set\'s activity and the ticket\'s window: activeFrom = filledAt and validUntil = filledAt prove it; one second outside does not', async () => {
+    const proveWith = async (activeFrom: bigint, validUntil: bigint) => {
+      const w = await world();
+      const filledAt = BigInt(w.proof.filledAt);
+      await cantonUnknown(w, filledAt + validUntil);
+      await w.settler.sweep();
+      w.router.attestorSets.get(1)!.activeFrom = filledAt + activeFrom;
+      await w.push(w.delivery());
+      expect(w.settles()).toHaveLength(0);
+      return { attestation: await w.attestation(), attested: attested(w).length };
+    };
+    expect(await proveWith(0n, 0n)).toEqual({ attestation: expect.objectContaining({ verified: true }), attested: 1 });
+    expect(await proveWith(1n, 0n)).toEqual({ attestation: expect.objectContaining({ verified: false, reason: expect.stringContaining('set-not-active') }), attested: 0 });
+    expect(await proveWith(0n, -1n)).toEqual({ attestation: expect.objectContaining({ verified: false, reason: expect.stringContaining('divergent') }), attested: 0 });
+  });
+
+  test('BUG-1837-SDK-03: a set that is not this filler\'s own fill stays unverified after the refund and is pulled again; a confirmed EVM delivery is not checked again', async () => {
+    const divergent = await world();
+    await cantonUnknown(divergent);
+    await divergent.settler.sweep();
+    await divergent.push(divergent.delivery({ proof: { ...divergent.proof, amountDelivered: '101' } }));
+    expect(await divergent.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('divergent') });
+    expect(attested(divergent)).toHaveLength(0);
+    await divergent.settler.sweep();
+    expect(divergent.pulls).toEqual([divergent.orderHash]);
+
+    const evm = await world();
+    evm.router.intents.get(evm.orderHash.toLowerCase())!.status = 3;
+    await evm.settler.sweep();
+    expect(evm.pulls).toEqual([]);
+    jest.spyOn(evm.store, 'listOpenOrders').mockResolvedValue([evm.orderHash]);
+    await evm.settler.sweep();
+    expect(evm.pulls).toEqual([]);
+    await evm.push(evm.delivery());
+    expect(await evm.attestation()).toMatchObject({ verified: false });
   });
 });
 

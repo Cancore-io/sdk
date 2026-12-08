@@ -383,6 +383,15 @@ export interface OrderTransaction {
 // The store
 // ---------------------------------------------------------------------------
 
+/** A Canton delivery whose outcome is unknown (`sent`, no update id): only its attestation set proves it. */
+export const isCantonUnknown = (ticket: TicketRecord, fill: FillRecord | undefined): boolean => ticket.issued?.form === 'canton' && fill?.state === 'sent' && !fill.txRef;
+
+/**
+ * Attestors sign within minutes of a delivery; a week rides out a filler-gateway or RPC outage
+ * without sweeping, forever, a refunded order whose set never comes.
+ */
+export const PROOF_AFTER_REFUND_MS = 7 * 86_400_000;
+
 export interface FillerStore {
   /** Store time, unix ms (Postgres `now()`); nonce leases expire by it. */
   now(): Promise<number>;
@@ -404,7 +413,11 @@ export interface FillerStore {
    * an `unsent` intent to `checking`, which reopens the order. Closed:
    * `settled`, or `failed` with a `reason` starting `refunded`. A `failed` fill never comes back (a signed Canton
    * claim ends `sent`, not `failed`); any other `failed` settlement is retried,
-   * and a `confirmed` one still waits for `order.settled`. Every
+   * and a `confirmed` one still waits for `order.settled`. A refunded order
+   * stays open while an attempt of it is a Canton delivery of unknown outcome
+   * (`isCantonUnknown`) whose attestations are not verified (none yet, not
+   * checked, or failed and replaceable), for `PROOF_AFTER_REFUND_MS` after the refund settlement's
+   * `updatedAtMs` by store time: the delivery is still to be proved. Every
    * `Settler.sweep` locks each listed order, so a finished one must drop out.
    */
   listOpenOrders(): Promise<readonly Hex[]>;

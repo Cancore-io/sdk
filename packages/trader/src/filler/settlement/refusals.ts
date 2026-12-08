@@ -2,8 +2,9 @@
  * The refusals of a settlement and the checks both settle paths share: `selfSettle`
  * sends, `checkSettle` only answers, and each refuses with the same `SettleError`.
  */
-import { settleAttestationsPayload, type Hex, type OrderJson, type SettleAttestationsPayload } from '@cancore/contracts';
+import { CANCORE_ROUTER_ERRORS, describeRevert, settleAttestationsPayload, type Hex, type OrderJson, type SettleAttestationsPayload } from '@cancore/contracts';
 import { INTENT_STATUS } from '../chain';
+import { ChainReadError } from '../chain/client';
 import { GatewayError } from '../errors';
 import type { FillRecord, SettlementRecord, TicketRecord } from '../store';
 
@@ -55,8 +56,13 @@ export interface SettleCheck {
   payout: bigint;
 }
 
-/** `settle` records its verdicts, stages and alerts; `check` only answers. */
-export type VerifyEffects = 'settle' | 'check';
+/**
+ * `settle` records its verdicts, stages and alerts; `check` only answers;
+ * `refunded` records as `settle` but holds the set's activity at the proof's
+ * `filledAt`: after a refund the check asks only whether the delivery happened,
+ * and a set retired since then (GRACE ends with the intent) still proves it.
+ */
+export type VerifyEffects = 'settle' | 'check' | 'refunded';
 
 /** What one order's settlement works from. */
 export interface Settleable {
@@ -117,4 +123,12 @@ export function payloadOf(s: Settleable): SettleAttestationsPayload {
   const [reason, ...detail] = (s.rejected ?? '').split(': ');
   if (s.rejected) throw new SettleError(reason as SettleRefusal, detail.join(': '));
   throw new SettleError('not-ready', 'filler-gateway holds no attestation set for the fill yet');
+}
+
+/** The router error a reverted `settle` names, else the error's message. */
+export function revertName(error: unknown): string {
+  const cause = error instanceof ChainReadError ? error.cause : error;
+  const data = typeof cause === 'object' && cause !== null ? (cause as { data?: unknown }).data : undefined;
+  const hex = typeof data === 'string' ? data : typeof data === 'object' && data !== null && typeof (data as { data?: unknown }).data === 'string' ? (data as { data: string }).data : undefined;
+  return (hex && /^0x[0-9a-fA-F]{8}/.test(hex) ? describeRevert(hex, [CANCORE_ROUTER_ERRORS]) : undefined) ?? (error instanceof Error ? error.message : String(error));
 }
