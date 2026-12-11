@@ -9,7 +9,7 @@
     "url": "git+https://github.com/Cancore-io/sdk.git"
   },
   "type": "module",
-  "packageManager": "pnpm@12.15.0",
+  "packageManager": "pnpm@12.29.0",
   "engines": {
     "node": ">=26"
   },
