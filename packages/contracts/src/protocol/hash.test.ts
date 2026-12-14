@@ -26,10 +26,30 @@ describe('JCS (RFC 8785) golden cases', () => {
     ['an unsafe integer', { a: 2 ** 53 }],
     ['NaN', { a: Number.NaN }],
     ['a bigint', { a: 1n }],
-    ['undefined', { a: undefined }],
+    ['top-level undefined', undefined],
+    ['undefined inside an array', [1, undefined]],
     ['a function', { a: () => 1 }],
   ])('refuses %s: no canonical form the gateway and a taker would agree on', (_n, value) => {
-    expect(() => jcs(value)).toThrow();
+    expect(() => jcs(value)).toThrow(TypeError);
+  });
+
+  test('omits undefined object properties (including nested) like JSON.stringify, while keeping null', () => {
+    expect(jcs({ a: undefined })).toBe('{}');
+    expect(jcs({ b: 1, a: undefined })).toBe('{"b":1}');
+    expect(jcs({ a: null, b: undefined, c: 0, d: false, e: '' })).toBe('{"a":null,"c":0,"d":false,"e":""}');
+
+    const nested = {
+      z: undefined,
+      b: { y: undefined, x: 2, deep: { keep: true, drop: undefined } },
+      a: [{ d: undefined, c: 'ok' }],
+    };
+    expect(jcs(nested)).toBe('{"a":[{"c":"ok"}],"b":{"deep":{"keep":true},"x":2}}');
+    expect(jcs(nested)).toBe(jcs(JSON.parse(JSON.stringify(nested))));
+  });
+
+  test('still throws TypeError for top-level undefined and array [undefined]', () => {
+    expect(() => jcs(undefined)).toThrow(TypeError);
+    expect(() => jcs([undefined])).toThrow(TypeError);
   });
 
   test('a lone surrogate is refused too', () => {
@@ -63,6 +83,15 @@ describe('gatewayBodyHash', () => {
     expect(gatewayBodyHash({ ...offer, sig: `0x${'22'.repeat(65)}` })).toBe(gatewayBodyHash(offer));
     expect(gatewayBodyHash({ ...offer, x: 1 })).not.toBe(gatewayBodyHash(offer));
   });
+
+  test('omits optional undefined fields to match JSON.stringify wire bytes', () => {
+    const offer = gateway[0]!.body;
+    const withUndefined = { ...offer, optionalTop: undefined, nested: { a: 1, skip: undefined } };
+    const withoutUndefined = { ...offer, nested: { a: 1 } };
+    expect(gatewayBodyHash({ ...offer, optionalTop: undefined })).toBe(gatewayBodyHash(offer));
+    expect(gatewayBodyHash(withUndefined)).toBe(gatewayBodyHash(withoutUndefined));
+    expect(gatewayBodyHash(withUndefined)).toBe(gatewayBodyHash(JSON.parse(JSON.stringify(withUndefined))));
+  });
 });
 
 type FillerVector = { note: string; body: Record<string, unknown>; jcs: string; message: { bodyHash: string } };
@@ -89,6 +118,15 @@ describe('fillerMessageBodyHash', () => {
     const body = { type: 'pong', id: 'x', fillerId: 'acme', sentAt: 1790000000000, re: 'y' };
     expect(fillerMessageBodyHash({ ...body, msgSig: '0x01' })).toBe(gatewayBodyHash({ ...body, sig: '0x01' }));
     expect(fillerMessageBodyHash({ ...body, sig: '0x01' })).not.toBe(fillerMessageBodyHash(body));
+  });
+
+  test('omits optional undefined fields to match JSON.stringify wire bytes', () => {
+    const intent = filler[0]!.body;
+    const withUndefined = { ...intent, optionalNote: undefined, meta: { tag: 'v1', extra: undefined } };
+    const withoutUndefined = { ...intent, meta: { tag: 'v1' } };
+    expect(fillerMessageBodyHash({ ...intent, optionalNote: undefined })).toBe(fillerMessageBodyHash(intent));
+    expect(fillerMessageBodyHash(withUndefined)).toBe(fillerMessageBodyHash(withoutUndefined));
+    expect(fillerMessageBodyHash(withUndefined)).toBe(fillerMessageBodyHash(JSON.parse(JSON.stringify(withUndefined))));
   });
 });
 
