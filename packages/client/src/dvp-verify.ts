@@ -740,7 +740,7 @@ function checkLeg(leg: TransferLeg | undefined, terms: DvpTerms): string | null 
 const isProposal = (id: { moduleName: string; entityName: string } | undefined) => id?.moduleName === 'Swap.Trade' && id.entityName === 'SwapProposal';
 // The package a proposal node comes from is pinned by checkTree for every node of the swap steps.
 
-export function nodeType(node: DamlTransaction_Node | undefined) {
+export function nodeType(node: DamlTransaction_Node | undefined): Extract<DamlTransaction_Node['versionedNode'], { oneofKind: 'v1' }>['v1']['nodeType'] | undefined {
   return node?.versionedNode.oneofKind === 'v1' ? node.versionedNode.v1.nodeType : undefined;
 }
 
@@ -1056,7 +1056,7 @@ function readPlain(value: Value | undefined): unknown {
 }
 
 /** A leg read as far as every leg is: its bytes against its hash, its one command, its whole tree. */
-export async function openLeg(leg: Leg, what: string, party: string, refuse: Refuse) {
+export async function openLeg(leg: Leg, what: string, party: string, refuse: Refuse): Promise<{ nodes: Nodes; root: ReturnType<typeof nodeType>; inputs: Map<string, Create>; created: Map<string, Create> }> {
   const decoded = await readPrepared(leg, what, party, refuse);
   if (!decoded.transaction || decoded.transaction.roots.length !== 1) refuse(`${what}: expected a transaction with exactly one command`);
   const nodes: Nodes = new Map(decoded.transaction!.nodes.map((n) => [n.nodeId, n]));

@@ -57,7 +57,7 @@ function richTransaction(): PreparedTransaction {
         signatories: ['op::1220aa'], stakeholders: ['op::1220aa', 'filler::1220aa'], actingParties: ['filler::1220aa'],
         interfaceId: { packageId: 'cd'.repeat(32), moduleName: 'Splice.Api.Token.TransferInstructionV1', entityName: 'TransferFactory' },
         choiceId: 'DeliveryOrder_Fill', chosenValue: everyValue, consuming: true, exerciseResult: v.cid('02'.repeat(34)),
-        children: ['1', '2', '3'], choiceObservers: ['obs::1220aa'],
+        children: ['1', '2', '3'], choiceObservers: ['obs::1220aa'], byKey: false, externalCallResults: [],
       },
     }),
     node('1', {
@@ -66,7 +66,7 @@ function richTransaction(): PreparedTransaction {
     }),
     node('2', {
       oneofKind: 'fetch',
-      fetch: { lfVersion: '2.1', contractId: '04'.repeat(34), packageName: 'cancore-intent', templateId: template, signatories: ['op::1220aa'], stakeholders: ['op::1220aa'], actingParties: ['filler::1220aa'] },
+      fetch: { lfVersion: '2.1', contractId: '04'.repeat(34), packageName: 'cancore-intent', templateId: template, signatories: ['op::1220aa'], stakeholders: ['op::1220aa'], actingParties: ['filler::1220aa'], byKey: false },
     }),
     node('3', { oneofKind: 'rollback', rollback: { children: ['4'] } }),
     node('4', {
@@ -75,7 +75,7 @@ function richTransaction(): PreparedTransaction {
     }),
   ];
   return PreparedTransaction.create({
-    transaction: { version: '2.1', roots: ['0'], nodes, nodeSeeds: [{ nodeId: 0, seed: new Uint8Array(32).fill(7) }, { nodeId: 1, seed: new Uint8Array(32).fill(8) }] },
+    transaction: { version: '2.1', roots: ['0'], nodes, nodeSeeds: [{ nodeId: 0, seed: new Uint8Array(32).fill(7) }, { nodeId: 1, seed: new Uint8Array(32).fill(8) }, { nodeId: 4, seed: new Uint8Array(32).fill(9) }] },
     metadata: {
       submitterInfo: { actAs: ['filler::1220aa'], commandId: 'cmd-1' },
       synchronizerId: 'global-domain::1220dso',
@@ -101,9 +101,9 @@ describe('hashing scheme V2, ported: the same bytes as @canton-network/core-tx-v
     expect(bytesToHex(hashPreparedTransactionV2(tx))).toBe(await hashPreparedTransaction(tx, 'hex'));
   });
 
-  test('an empty transaction, and one without optional metadata', async () => {
+  test('a minimal transaction without optional metadata', async () => {
     const tx = richTransaction();
-    tx.transaction = { version: '2.1', roots: [], nodes: [], nodeSeeds: [] };
+    tx.transaction = { version: '2.1', roots: ['4'], nodes: [tx.transaction!.nodes[4]!], nodeSeeds: [{ nodeId: 4, seed: new Uint8Array(32).fill(9) }] };
     tx.metadata!.minLedgerEffectiveTime = undefined;
     tx.metadata!.inputContracts = [];
     expect(bytesToHex(hashPreparedTransactionV2(tx))).toBe(await hashPreparedTransaction(tx, 'hex'));

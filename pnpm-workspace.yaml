@@ -4,5 +4,5 @@ allowBuilds:
   '@swc/core': true
   esbuild: true
 overrides:
-  # BUG-1714: 1.18.0 moves the v30 topology types under v30_topology (trader imports them from the top level); 1.14+ makes byKey required on Exercise and Fetch.
+  # Keep a single deduplicated core-ledger-proto version across workspace packages and @canton-network/core-tx-visualizer.
   '@canton-network/core-ledger-proto': 1.20.0

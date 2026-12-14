@@ -143,14 +143,16 @@ function build(spec: NodeSpec, nodes: DamlTransaction_Node[], seeds: Array<{ nod
   nodes.push(undefined as never);
   const common = { lfVersion: '2.1', contractId: spec.kind === 'exercise' && spec.contractId ? spec.contractId : cid(slot), packageName: spec.kind !== 'fetch' && spec.packageName ? spec.packageName : 'cancore-intent', templateId: identifier(spec.template), signatories: spec.signatories, stakeholders: spec.signatories };
   let nodeType: Extract<DamlTransaction_Node['versionedNode'], { oneofKind: 'v1' }>['v1']['nodeType'];
-  if (spec.kind === 'create') nodeType = { oneofKind: 'create', create: { ...common, argument: unit } };
-  else if (spec.kind === 'fetch') nodeType = { oneofKind: 'fetch', fetch: { ...common, actingParties: [OWNER] } };
+  if (spec.kind === 'create') {
+    seeds.push({ nodeId: slot, seed: new Uint8Array(32).fill(slot + 1) });
+    nodeType = { oneofKind: 'create', create: { ...common, argument: unit } };
+  } else if (spec.kind === 'fetch') nodeType = { oneofKind: 'fetch', fetch: { ...common, actingParties: [OWNER], byKey: false } };
   else {
     seeds.push({ nodeId: slot, seed: new Uint8Array(32).fill(slot + 1) });
     const children = (spec.children ?? []).map((child) => build(child, nodes, seeds));
     nodeType = {
       oneofKind: 'exercise',
-      exercise: { ...common, ...(spec.interface ? { interfaceId: identifier(spec.interface) } : {}), actingParties: spec.actors, choiceId: spec.choice, chosenValue: unit, consuming: spec.consuming ?? false, choiceObservers: [], children },
+      exercise: { ...common, ...(spec.interface ? { interfaceId: identifier(spec.interface) } : {}), actingParties: spec.actors, choiceId: spec.choice, chosenValue: unit, consuming: spec.consuming ?? false, choiceObservers: [], children, byKey: false, externalCallResults: [] },
     };
   }
   nodes[slot] = { nodeId, versionedNode: { oneofKind: 'v1', v1: { nodeType } } };
