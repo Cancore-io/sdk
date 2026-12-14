@@ -64,6 +64,6 @@
     "node": ">=26"
   },
   "devDependencies": {
-    "@canton-network/core-tx-visualizer": "^1.13.0"
+    "@canton-network/core-tx-visualizer": "1.13.0"
   }
 }
