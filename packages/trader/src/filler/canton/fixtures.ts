@@ -2,14 +2,13 @@
 import type { CantonLegTopology, CantonLegTransaction, Hex } from '@cancore/contracts';
 import {
   CryptoKeyFormat,
-  Enums_ParticipantPermission,
-  Enums_TopologyChangeOp,
   PreparedTransaction,
   SigningKeyScheme,
   SigningKeySpec,
   type SigningPublicKey,
-  TopologyTransaction,
+  v30_topology,
 } from '@canton-network/core-ledger-proto';
+const { Enums_ParticipantPermission, Enums_TopologyChangeOp, TopologyTransaction } = v30_topology;
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -54,12 +53,12 @@ export const signingKey = (hex: string, der = false): SigningPublicKey => ({
   keySpec: SigningKeySpec.EC_CURVE25519,
 });
 
-export type Mapping = NonNullable<NonNullable<TopologyTransaction['mapping']>['mapping']>;
+export type Mapping = NonNullable<NonNullable<v30_topology.TopologyTransaction['mapping']>['mapping']>;
 export const tx = (mapping: Mapping, operation = Enums_TopologyChangeOp.ADD_REPLACE, serial = 1) =>
   TopologyTransaction.toBinary(TopologyTransaction.create({ operation, serial, mapping: { mapping } }));
 
 /** The three transactions of an honest allocation; `over` replaces parts of them. */
-export function allocation(over: { ns?: Partial<{ namespace: string; key: string }>; keys?: Partial<{ party: string; threshold: number; keys: string[] }>; hosting?: Partial<{ party: string; threshold: number; participants: Array<{ uid: string; permission: Enums_ParticipantPermission }> }> } = {}) {
+export function allocation(over: { ns?: Partial<{ namespace: string; key: string }>; keys?: Partial<{ party: string; threshold: number; keys: string[] }>; hosting?: Partial<{ party: string; threshold: number; participants: Array<{ uid: string; permission: v30_topology.Enums_ParticipantPermission }> }> } = {}) {
   return [
     tx({
       oneofKind: 'namespaceDelegation',
@@ -96,8 +95,29 @@ export async function transactionLeg(
   over: Partial<CantonLegTransaction> = {},
   body: { transaction?: PreparedTransaction['transaction'] } = {},
 ): Promise<CantonLegTransaction> {
+  const defaultTx: NonNullable<PreparedTransaction['transaction']> = {
+    version: '2.1',
+    roots: ['0'],
+    nodes: [{
+      nodeId: '0',
+      versionedNode: {
+        oneofKind: 'v1',
+        v1: {
+          nodeType: {
+            oneofKind: 'fetch',
+            fetch: {
+              lfVersion: '2.1', contractId: '00'.repeat(34), packageName: 'test-pkg',
+              templateId: { packageId: 'aa'.repeat(32), moduleName: 'M', entityName: 'T' },
+              signatories: [party()], stakeholders: [party()], actingParties: [party()], byKey: false,
+            },
+          },
+        },
+      },
+    }],
+    nodeSeeds: [],
+  };
   const message = PreparedTransaction.create({
-    transaction: body.transaction ?? { version: '2.1', roots: [], nodes: [], nodeSeeds: [] },
+    transaction: body.transaction ?? defaultTx,
     metadata: {
       submitterInfo: { actAs: [party()], commandId: 'legs-test' },
       synchronizerId: 'global-domain::1220dso',

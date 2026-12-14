@@ -312,7 +312,7 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
       exercise: {
         lfVersion: '2.1', contractId: foreign.contractId, packageName: foreign.packageName, templateId: foreign.templateId,
         signatories: [MALLORY], stakeholders: [MALLORY], actingParties: [ESCROW], choiceId: 'Drain', chosenValue: v.record({}),
-        consuming: false, children: [], choiceObservers: [],
+        consuming: false, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
       },
     });
     await refused([await accept({}, { extraChildren: [poke], extraInputs: [foreign] })], /node 2 runs on a Drain that is neither the HTLC package's nor the instrument admin's/);

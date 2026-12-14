@@ -12,15 +12,11 @@
  * so the web wallet and the SDK hold an account's onboarding to the same rules.
  */
 import {
-  Enums_ParticipantPermission,
-  Enums_TopologyChangeOp,
-  PartyToParticipant,
-  PartyToParticipant_HostingParticipant,
-  SigningPublicKey,
-  TopologyMapping,
-  TopologyTransaction,
+  type SigningPublicKey,
+  v30_topology,
+  v31_topology,
 } from '@canton-network/core-ledger-proto';
-import { MessageType, type PartialFieldInfo, RepeatType, ScalarType } from '@protobuf-ts/runtime';
+import { MessageType, type PartialFieldInfo } from '@protobuf-ts/runtime';
 import { bytesToHex } from '../bytes';
 import { cantonFingerprint } from '../cantonFingerprint';
 import { cantonHash, fromBase64, multiHashInput } from './hashing';
@@ -61,6 +57,9 @@ const refuse = (detail: string): never => {
   throw new TopologyRefusal(detail);
 };
 
+const { Enums_ParticipantPermission, Enums_TopologyChangeOp } = v30_topology;
+type TopologyTransaction = v30_topology.TopologyTransaction | v31_topology.TopologyTransaction;
+type Hosting = v30_topology.PartyToParticipant | v31_topology.PartyToParticipant;
 type Mapping = NonNullable<TopologyTransaction['mapping']>['mapping'];
 interface Expected extends PartyExpectation {
   /** The signing key, lower-case hex without `0x`. */
@@ -162,14 +161,12 @@ function checkHosting(p: Hosting, expected: Expected): boolean {
   if (p.threshold !== 1) refuse(`the hosting threshold is ${p.threshold}, not 1`);
   const [only, ...more] = p.participants;
   if (!only || more.length > 0 || participantId(only.participantUid) !== participantId(expected.participantUid)) {
-    refuse('the party is hosted elsewhere than on the expected participant alone');
+    return refuse('the party is hosted elsewhere than on the expected participant alone');
   }
-  if (only?.permission !== Enums_ParticipantPermission.CONFIRMATION) refuse('the hosting permission is not Confirmation');
-  // A participant still onboarding cannot confirm: the party would be hosted and unable to act. The
-  // runtime schema of core-ledger-proto 1.13 reads field 3; its typings do not declare it yet.
-  if ((only as { onboarding?: object } | undefined)?.onboarding) refuse('the party is still onboarding on its participant');
-  const state = (only as { state?: number } | undefined)?.state;
-  if (state !== undefined && state !== HOSTING_STATE_ACTIVE) refuse(`the hosting state is ${state}, not Active`);
+  if (only.permission !== Enums_ParticipantPermission.CONFIRMATION) refuse('the hosting permission is not Confirmation');
+  // A participant still onboarding cannot confirm: the party would be hosted and unable to act.
+  if ('onboarding' in only && only.onboarding) refuse('the party is still onboarding on its participant');
+  if ('state' in only && only.state !== HOSTING_STATE_ACTIVE) refuse(`the hosting state is ${only.state}, not Active`);
   return signing !== undefined;
 }
 
@@ -212,7 +209,7 @@ export function decodeTopology(bytes: Uint8Array): TopologyTransaction {
 }
 
 /** The transaction, only if re-encoding it gives back these exact bytes (devsecops N1 on sdk#276). */
-function canonical(bytes: Uint8Array, schema = strictTransaction): TopologyTransaction {
+function canonical(bytes: Uint8Array, schema: MessageType<TopologyTransaction> = v30_topology.TopologyTransaction): TopologyTransaction {
   const tx = schema.fromBinary(bytes, STRICT);
   if (bytesToHex(schema.toBinary(tx)) !== bytesToHex(bytes)) throw new TypeError('topology transaction is not in its canonical encoding');
   return tx;
@@ -235,48 +232,19 @@ function varint(bytes: Uint8Array, at: number, maxLastByte = 0x0f): [number, num
   throw new TypeError('varint longer than 5 bytes');
 }
 
-interface SigningKeys {
-  keys: SigningPublicKey[];
-  threshold: number;
-}
-
-// core-ledger-proto 1.13 omits PartyToParticipant field 6; use Canton's schema until its generated package catches up.
-// https://github.com/digital-asset/canton/blob/fad99cfe87ab5a4d400f2a0d45f1d4a31097e3d7/community/base/src/main/protobuf/com/digitalasset/canton/protocol/v30/topology.proto
-const keysWithThreshold = new MessageType<SigningKeys>('com.digitalasset.canton.crypto.v30.SigningKeysWithThreshold', [
-  { no: 1, name: 'keys', kind: 'message', repeat: RepeatType.UNPACKED, T: () => SigningPublicKey },
-  { no: 2, name: 'threshold', kind: 'scalar', T: ScalarType.UINT32 },
-]);
-type Hosting = PartyToParticipant & { partySigningKeys?: SigningKeys };
-const hosting = new MessageType<Hosting>(PartyToParticipant.typeName, [
-  ...PartyToParticipant.fields,
-  { no: 6, name: 'party_signing_keys', kind: 'message', T: () => keysWithThreshold },
-]);
 /** The generated message with one of its message fields read as `T` instead. */
 const withField = <M extends object>(base: { typeName: string; fields: readonly PartialFieldInfo[] }, no: number, T: () => MessageType<object>): MessageType<M> =>
   new MessageType<M>(base.typeName, base.fields.map((f) => (f.no === no ? ({ ...f, T } as PartialFieldInfo) : f)));
-const strictMapping = withField<TopologyMapping>(TopologyMapping, 9, () => hosting);
-const strictTransaction = withField<TopologyTransaction>(TopologyTransaction, 3, () => strictMapping);
 
-// Canton 3.7 topology v31 (protocol/v31/topology.proto at v3.7.3, 4eab7a0): the hosting participant's
-// v30 onboarding flag is replaced by its state (field 3, an enum), the party's signing keys move to
-// field 4. Only PartyToParticipant is declared: a v31 allocation is the self-signed hosting alone.
-// https://github.com/digital-asset/canton/blob/4eab7a047040bb61798b66abde794c8cb27f7746/community/base/src/main/protobuf/com/digitalasset/canton/protocol/v31/topology.proto
-const hostingParticipantV31 = new MessageType<object>(PartyToParticipant_HostingParticipant.typeName, [
-  ...PartyToParticipant_HostingParticipant.fields.filter((f) => f.no !== 3),
-  { no: 3, name: 'state', kind: 'scalar', T: ScalarType.INT32 },
-]);
-const hostingV31 = new MessageType<Hosting>(PartyToParticipant.typeName, [
-  ...PartyToParticipant.fields.filter((f) => f.no !== 3),
-  { no: 3, name: 'participants', kind: 'message', repeat: RepeatType.UNPACKED, T: () => hostingParticipantV31 },
-  { no: 4, name: 'party_signing_keys', kind: 'message', T: () => keysWithThreshold },
-]);
-const mappingV31 = new MessageType<TopologyMapping>(
-  TopologyMapping.typeName,
-  TopologyMapping.fields.filter((f) => f.no === 9).map((f) => ({ ...f, T: () => hostingV31 }) as PartialFieldInfo),
+// Canton 3.7 topology v31 (protocol/v31/topology.proto): only PartyToParticipant is declared,
+// because a v31 allocation is the self-signed hosting alone.
+const mappingV31 = new MessageType<v31_topology.TopologyMapping>(
+  v31_topology.TopologyMapping.typeName,
+  v31_topology.TopologyMapping.fields.filter((f) => f.no === 9),
 );
-const strictTransactionV31 = withField<TopologyTransaction>(TopologyTransaction, 3, () => mappingV31);
-const TRANSACTION_SCHEMAS = new Map([
-  [TOPOLOGY_TRANSACTION_V30, strictTransaction],
+const strictTransactionV31 = withField<v31_topology.TopologyTransaction>(v31_topology.TopologyTransaction, 3, () => mappingV31);
+const TRANSACTION_SCHEMAS = new Map<number, MessageType<TopologyTransaction>>([
+  [TOPOLOGY_TRANSACTION_V30, v30_topology.TopologyTransaction],
   [TOPOLOGY_TRANSACTION_V31, strictTransactionV31],
 ]);
 const STRICT = { readUnknownField: 'throw' } as const;
