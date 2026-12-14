@@ -205,4 +205,12 @@ describe('preapproval.create with a Splice registry (CC): the party signs only t
     expect(registriesProblem({ [DSO]: [{ ...PINNED, preapprovalProvider: undefined }] })).toMatch(/preapprovalProvider/);
     expect(registriesProblem({ [DSO]: [{ ...PINNED, preapprovalPackageId: 'wallet' }] })).toMatch(/preapprovalPackageId/);
   });
+
+  test('TC-SDK-3869-01: the proposal under splice-wallet 0.1.26 (testnet preferred) passes like 0.1.25', () => {
+    const WALLET_0_1_26 = '5838793a7f11fbc16159065094823fb662120184ede48922dff092958dae6857';
+    expect(PINNED.acceptedPreapprovalPackageIds).toContain(WALLET_0_1_26);
+    expect(() => checkCc()(preparedOf(), [proposal({ template: `${WALLET_0_1_26}:Splice.Wallet.TransferPreapproval:TransferPreapprovalProposal` })])).not.toThrow();
+    expect(() => checkCc({ [DSO]: [{ ...PINNED, acceptedPreapprovalPackageIds: undefined }] })(preparedOf(), [proposal({ template: `${WALLET_0_1_26}:Splice.Wallet.TransferPreapproval:TransferPreapprovalProposal` })])).toThrow(/not the preapproval of a pinned registry/);
+    expect(registriesProblem({ [DSO]: [{ ...PINNED, acceptedPreapprovalPackageIds: ['wallet'] }] })).toMatch(/acceptedPreapprovalPackageIds/);
+  });
 });

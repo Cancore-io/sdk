@@ -2,7 +2,7 @@ import type { Hex } from '@cancore/contracts';
 import type { ChainClient } from '../chain/client';
 import { silentLogger } from '../runtime';
 import type { TransactionSigner } from '../signer';
-import type { FillerStore, NonceLease } from '../store';
+import type { FillerStore, InFlightTransaction, NonceLease } from '../store';
 import { FeeCeilingError, MIN_FEE_BUMP_PERCENT, REPLACEMENT_FEE_CAP_MULTIPLE, ReplacementCapError, TransactionDriver, type FeePolicy, type Fees } from './transactions';
 
 const GWEI = 1_000_000_000n;
@@ -166,5 +166,32 @@ describe('withNonceWork: one turn at a time per nonce (BUG-1616)', () => {
     releaseSecond();
     await Promise.all([second, third]);
     expect(thirdOverlapped).toBe(false);
+  });
+});
+
+describe('BUG-1879: broadcast takes only a "known transaction" answer as the node holding it', () => {
+  const driverAnswering = (answer: { code: number; message: string }) =>
+    new TransactionDriver({
+      chain: 'eip155:1',
+      client: {
+        async request() {
+          throw answer;
+        },
+      } as unknown as ChainClient,
+      signer: { address: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8' as Hex } as unknown as TransactionSigner,
+      store: {} as FillerStore,
+      owner: 'r1',
+      leaseTtlMs: 5_000,
+      fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 },
+      logger: silentLogger,
+    });
+  const tx = { raw: '0x02', hash: `0x${'cd'.repeat(32)}`, kind: 'fill' } as unknown as InFlightTransaction;
+
+  test.each(['already known', 'known transaction: 0xabc', 'nonce too low'])('BUG-1879-05: "%s" is not a failure of the send', async (text) => {
+    await expect(driverAnswering({ code: -32000, message: text }).broadcast(tx)).resolves.toBeUndefined();
+  });
+
+  test('BUG-1879-06: "unknown transaction type" is a failure, not an idempotent success', async () => {
+    await expect(driverAnswering({ code: -32000, message: 'unknown transaction type' }).broadcast(tx)).rejects.toMatchObject({ message: 'unknown transaction type' });
   });
 });

@@ -31,12 +31,13 @@ export interface EvmDeployment {
 
 export const DEPLOYMENTS: Readonly<Record<DeploymentEnv, readonly EvmDeployment[]>> = {
   mainnet: [
-    { network: 'ethereum', chainId: 1, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 24699416, multiBalanceChecker: '0xe025CcCDf82F4165633C6033B7F13690B16c8a84' },
-    { network: 'bnb', chainId: 56, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 87710517, multiBalanceChecker: '0xe025CcCDf82F4165633C6033B7F13690B16c8a84' },
-    { network: 'arbitrum', chainId: 42161, htlc: '0x1794fe17eB780619FAD46BAf80F7628F7495378b', htlcBlock: 443810007, multiBalanceChecker: '0x9ed2e0220e8d069C515972AE369C3FCE3bB29239' },
-    { network: 'robinhood', chainId: 4663, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 26837336, multiBalanceChecker: '0x1794fe17eB780619FAD46BAf80F7628F7495378b' },
+    // Routers: evm-contracts deployments/router/mainnet/*.json (CAN-2530); eip712Domain() read on chain 2026-12-14.
+    { network: 'ethereum', chainId: 1, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 24699416, multiBalanceChecker: '0xe025CcCDf82F4165633C6033B7F13690B16c8a84', router: '0x14b1Fa19FF8E9b966caa85Ec72B8e522b611aed4', routerBlock: 26607203 },
+    { network: 'bnb', chainId: 56, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 87710517, multiBalanceChecker: '0xe025CcCDf82F4165633C6033B7F13690B16c8a84', router: '0x7E445DcA1ABF9066cDae7c5e07300BE9E08ebEd1', routerBlock: 138728111 },
+    { network: 'arbitrum', chainId: 42161, htlc: '0x1794fe17eB780619FAD46BAf80F7628F7495378b', htlcBlock: 443810007, multiBalanceChecker: '0x9ed2e0220e8d069C515972AE369C3FCE3bB29239', router: '0x7E445DcA1ABF9066cDae7c5e07300BE9E08ebEd1', routerBlock: 532363458 },
+    { network: 'robinhood', chainId: 4663, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 26837336, multiBalanceChecker: '0x1794fe17eB780619FAD46BAf80F7628F7495378b', router: '0x25784cB63423eD76492aB82366d11Da1feba373A', routerBlock: 135546182 },
     // Base (CAN-3264), deployed 2026-11-05 — same nonce-derived addresses as Ethereum/BNB/Arbitrum, different contracts.
-    { network: 'base', chainId: 8453, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 53546156, multiBalanceChecker: '0xe025CcCDf82F4165633C6033B7F13690B16c8a84' },
+    { network: 'base', chainId: 8453, htlc: '0xB3f8BD762fa2a895Ba8Cd35142b7b82b8b413F76', htlcBlock: 53546156, multiBalanceChecker: '0xe025CcCDf82F4165633C6033B7F13690B16c8a84', router: '0x15A3e8B3d03a8171A0aCF50bea041a236ec8978e', routerBlock: 69021619 },
   ],
   testnet: [
     // Routers: evm-contracts deployments/router/testnet/*.json (CAN-2529), verified on chain 2026-11-16.

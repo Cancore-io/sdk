@@ -161,7 +161,7 @@ const message = (error: unknown): string =>
   error instanceof Error ? error.message : typeof error === 'object' && error !== null && 'message' in error ? String((error as { message: unknown }).message) : String(error);
 
 /** A broadcast the node answers this way already holds the transaction, or its nonce is spent: not a failure of the send. */
-const KNOWN = /already known|known transaction|already imported|nonce too low|transaction already exists/i;
+const KNOWN = /already known|\bknown transaction|already imported|nonce too low|transaction already exists/i;
 
 export class TransactionDriver {
   readonly chain: EvmChainId;

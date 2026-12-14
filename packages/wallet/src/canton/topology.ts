@@ -11,14 +11,25 @@
  * Moved here from the trader's filler (protocol §3.19), which keeps calling it,
  * so the web wallet and the SDK hold an account's onboarding to the same rules.
  */
-import { Enums_ParticipantPermission, Enums_TopologyChangeOp, PartyToParticipant, SigningPublicKey, TopologyMapping, TopologyTransaction } from '@canton-network/core-ledger-proto';
+import {
+  Enums_ParticipantPermission,
+  Enums_TopologyChangeOp,
+  PartyToParticipant,
+  PartyToParticipant_HostingParticipant,
+  SigningPublicKey,
+  TopologyMapping,
+  TopologyTransaction,
+} from '@canton-network/core-ledger-proto';
 import { MessageType, type PartialFieldInfo, RepeatType, ScalarType } from '@protobuf-ts/runtime';
 import { bytesToHex } from '../bytes';
 import { cantonFingerprint } from '../cantonFingerprint';
 import { cantonHash, fromBase64, multiHashInput } from './hashing';
 
-/** The `UntypedVersionedMessage` version Canton 3.4 writes around a topology transaction. */
-const TOPOLOGY_TRANSACTION_VERSION = 30;
+/** The `UntypedVersionedMessage` versions around a topology transaction: Canton 3.4 writes 30, Canton 3.7 writes 31. */
+const TOPOLOGY_TRANSACTION_V30 = 30;
+const TOPOLOGY_TRANSACTION_V31 = 31;
+/** `HostingParticipant.HostingState.HOSTING_STATE_ACTIVE` of the v31 schema: the only state in which the participant confirms. */
+const HOSTING_STATE_ACTIVE = 4;
 /** Canton `HashPurpose` ids (`HashPurpose.scala`). */
 const TOPOLOGY_TRANSACTION_PURPOSE = 11;
 const MULTI_TOPOLOGY_TRANSACTION_PURPOSE = 55;
@@ -157,6 +168,8 @@ function checkHosting(p: Hosting, expected: Expected): boolean {
   // A participant still onboarding cannot confirm: the party would be hosted and unable to act. The
   // runtime schema of core-ledger-proto 1.13 reads field 3; its typings do not declare it yet.
   if ((only as { onboarding?: object } | undefined)?.onboarding) refuse('the party is still onboarding on its participant');
+  const state = (only as { state?: number } | undefined)?.state;
+  if (state !== undefined && state !== HOSTING_STATE_ACTIVE) refuse(`the hosting state is ${state}, not Active`);
   return signing !== undefined;
 }
 
@@ -177,9 +190,9 @@ function rawEd25519(key: SigningPublicKey | undefined): string | undefined {
 
 /**
  * A topology transaction as the Ledger API serializes it: Canton's
- * `UntypedVersionedMessage` (`data` = 1, `version` = 2, which must be
- * {@link TOPOLOGY_TRANSACTION_VERSION}) around the `TopologyTransaction`, or the
- * bare message. Every field must be one Canton's schema has, and the bytes must
+ * `UntypedVersionedMessage` (`data` = 1, `version` = 2, 30 or 31) around the
+ * `TopologyTransaction`, read with the schema of that version, or the bare v30
+ * message. Every field must be one Canton's schema has, and the bytes must
  * be the message's own encoding: an unknown field, a known one under another
  * wire type, a repeated field or a padded varint is refused, so this check and
  * Canton never read two different mappings.
@@ -193,14 +206,15 @@ export function decodeTopology(bytes: Uint8Array): TopologyTransaction {
   if (end === bytes.length || bytes[end] !== 0x10) throw new TypeError('unexpected field after the versioned topology transaction');
   const [version, after] = varint(bytes, end + 1, 0x07);
   if (after !== bytes.length) throw new TypeError('unexpected bytes after the version of the topology transaction');
-  if (version !== TOPOLOGY_TRANSACTION_VERSION) throw new TypeError(`topology transaction version ${version}, not ${TOPOLOGY_TRANSACTION_VERSION}`);
-  return canonical(bytes.subarray(start, end));
+  const schema = TRANSACTION_SCHEMAS.get(version);
+  if (!schema) throw new TypeError(`topology transaction version ${version}, not ${TOPOLOGY_TRANSACTION_V30} or ${TOPOLOGY_TRANSACTION_V31}`);
+  return canonical(bytes.subarray(start, end), schema);
 }
 
 /** The transaction, only if re-encoding it gives back these exact bytes (devsecops N1 on sdk#276). */
-function canonical(bytes: Uint8Array): TopologyTransaction {
-  const tx = strictTransaction.fromBinary(bytes, STRICT);
-  if (bytesToHex(strictTransaction.toBinary(tx)) !== bytesToHex(bytes)) throw new TypeError('topology transaction is not in its canonical encoding');
+function canonical(bytes: Uint8Array, schema = strictTransaction): TopologyTransaction {
+  const tx = schema.fromBinary(bytes, STRICT);
+  if (bytesToHex(schema.toBinary(tx)) !== bytesToHex(bytes)) throw new TypeError('topology transaction is not in its canonical encoding');
   return tx;
 }
 
@@ -242,4 +256,27 @@ const withField = <M extends object>(base: { typeName: string; fields: readonly 
   new MessageType<M>(base.typeName, base.fields.map((f) => (f.no === no ? ({ ...f, T } as PartialFieldInfo) : f)));
 const strictMapping = withField<TopologyMapping>(TopologyMapping, 9, () => hosting);
 const strictTransaction = withField<TopologyTransaction>(TopologyTransaction, 3, () => strictMapping);
+
+// Canton 3.7 topology v31 (protocol/v31/topology.proto at v3.7.3, 4eab7a0): the hosting participant's
+// v30 onboarding flag is replaced by its state (field 3, an enum), the party's signing keys move to
+// field 4. Only PartyToParticipant is declared: a v31 allocation is the self-signed hosting alone.
+// https://github.com/digital-asset/canton/blob/4eab7a047040bb61798b66abde794c8cb27f7746/community/base/src/main/protobuf/com/digitalasset/canton/protocol/v31/topology.proto
+const hostingParticipantV31 = new MessageType<object>(PartyToParticipant_HostingParticipant.typeName, [
+  ...PartyToParticipant_HostingParticipant.fields.filter((f) => f.no !== 3),
+  { no: 3, name: 'state', kind: 'scalar', T: ScalarType.INT32 },
+]);
+const hostingV31 = new MessageType<Hosting>(PartyToParticipant.typeName, [
+  ...PartyToParticipant.fields.filter((f) => f.no !== 3),
+  { no: 3, name: 'participants', kind: 'message', repeat: RepeatType.UNPACKED, T: () => hostingParticipantV31 },
+  { no: 4, name: 'party_signing_keys', kind: 'message', T: () => keysWithThreshold },
+]);
+const mappingV31 = new MessageType<TopologyMapping>(
+  TopologyMapping.typeName,
+  TopologyMapping.fields.filter((f) => f.no === 9).map((f) => ({ ...f, T: () => hostingV31 }) as PartialFieldInfo),
+);
+const strictTransactionV31 = withField<TopologyTransaction>(TopologyTransaction, 3, () => mappingV31);
+const TRANSACTION_SCHEMAS = new Map([
+  [TOPOLOGY_TRANSACTION_V30, strictTransaction],
+  [TOPOLOGY_TRANSACTION_V31, strictTransactionV31],
+]);
 const STRICT = { readUnknownField: 'throw' } as const;
