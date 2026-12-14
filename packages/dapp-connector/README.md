@@ -19,7 +19,7 @@ what comes back is the outcome, never the material.
 import { CancoreProvider } from '@cancore/dapp-connector';
 
 const provider = new CancoreProvider({
-  host: 'https://app.cancore.io',      // the wallet's origin
+  host: 'https://cancore.io',      // the wallet's origin
   appName: 'My dApp',                  // shown on the consent screen
   scopes: ['wallet:accounts', 'wallet:sign'],
 });
@@ -40,7 +40,7 @@ provider.on('messageSignature', ({ messageId, signature }) => { /* … */ });
 
 | Option | Meaning |
 | --- | --- |
-| `host` | wallet origin, e.g. `https://app.cancore.io` — the only required option |
+| `host` | wallet origin, e.g. `https://cancore.io` — the only required option |
 | `appName` | name shown on the consent screen; display only, the wallet trusts your origin, not this string |
 | `scopes` | defaults to the read-only pair; add `wallet:sign` to ask for signatures |
 | `session` | a grant you already hold — skips the ceremony entirely |
@@ -152,7 +152,7 @@ for tests and for wrapping.
 ```ts
 import { cancoreAdapterFactory } from '@cancore/dapp-connector';
 
-const adapter = cancoreAdapterFactory({ appName: 'My dApp' }).create('https://app.cancore.io');
+const adapter = cancoreAdapterFactory({ appName: 'My dApp' }).create('https://cancore.io');
 if (await adapter.detect()) {
   const provider = adapter.provider();
 }
