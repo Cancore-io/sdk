@@ -1,11 +1,9 @@
-/**
- * Prepared DvP transactions built the way the participant returns them, for the
- * tests: the protobuf `PreparedTransaction` base64-encoded, and its hash under
- * Canton's hashing scheme v2. Test-only; no entry point imports it.
- */
+/** Prepared DvP transactions for tests (protobuf base64 + V2 hash). Test-only; no entry point imports it. */
+import { hashPreparedTransactionV2 } from '@cancore/wallet/canton/proto';
 import { PreparedTransaction, type Create, type DamlTransaction_Node, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { ALLOCATION_FACTORY_INTERFACE, DEFAULT_TRUSTED_PACKAGES } from './dvp-verify';
+const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(() => Buffer.from(hashPreparedTransactionV2(msg)).toString('base64'));
 
 /**
  * The ids the dev stand actually runs, read from its own records (dev DB `swap_legs.details`
@@ -117,7 +115,7 @@ export function proposalAccept(nodeId: string, approver: string, children: strin
       chosenValue: v.record({ approver: v.party(approver) }),
       consuming: true,
       children,
-      choiceObservers: [],
+      choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
 }
@@ -157,7 +155,7 @@ export function allocate(nodeId: string, input: { executor: string; swapId: stri
       }),
       consuming: false,
       children: input.children ?? [],
-      choiceObservers: [],
+      choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
 }
@@ -228,7 +226,7 @@ export const spendTransfer = (from: Create, receiver: string, sender?: string): 
     signatories: from.signatories, stakeholders: from.stakeholders, actingParties: [owner.sum.oneofKind === 'party' ? owner.sum.party : ''],
     choiceId: 'TransferFactory_Transfer',
     chosenValue: v.record({ transfer: v.record({ sender: owner, receiver: v.party(receiver), amount: v.numeric('5.0000000000') }) }),
-    consuming: false, children: [], choiceObservers: [],
+    consuming: false, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
   };
 };
 
@@ -239,7 +237,7 @@ export const spend = (nodeId: string, target: Create, actor: string): DamlTransa
     exercise: {
       lfVersion: '2.1', contractId: target.contractId, packageName: target.packageName, templateId: target.templateId,
       signatories: target.signatories, stakeholders: target.stakeholders, actingParties: [actor],
-      choiceId: 'Archive', chosenValue: v.record({}), consuming: true, children: [], choiceObservers: [],
+      choiceId: 'Archive', chosenValue: v.record({}), consuming: true, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
 
@@ -284,7 +282,7 @@ export function allocationTree(input: {
     v.record({ dso: v.party(leg.instrumentId.admin), provider: v.party(leg.sender), featured: { sum: { oneofKind: 'bool', bool: false } }, amount: v.numeric('0.0000000001'), round: v.record({ number: v.numeric('1') }), beneficiary: v.none() }),
     [leg.instrumentId.admin]);
   const fetchOf = (nodeId: string, target: Create, interfaceId?: { packageId: string; moduleName: string; entityName: string }) =>
-    node(nodeId, { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: target.contractId, packageName: target.packageName, templateId: target.templateId, signatories: target.signatories, stakeholders: target.stakeholders, actingParties: [leg.sender], interfaceId } });
+    node(nodeId, { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: target.contractId, packageName: target.packageName, templateId: target.templateId, signatories: target.signatories, stakeholders: target.stakeholders, actingParties: [leg.sender], interfaceId, byKey: false } });
   const ccNodes = cc
     ? [
       fetchOf('5', owned, { packageId: '718a0f77e505a8de22f188bd4c87fe74101274e9d4cb1bfac7d09aec7158d35b', moduleName: 'Splice.Api.Token.HoldingV1', entityName: 'Holding' }),
@@ -352,7 +350,7 @@ export function withdrawTree(input: {
       }),
       consuming: t.consuming ?? true,
       children,
-      choiceObservers: [],
+      choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
   return {
@@ -368,7 +366,7 @@ export async function prepared(actAs: string, nodes: DamlTransaction_Node[], inp
       version: '2.1',
       roots,
       nodes,
-      nodeSeeds: nodes.map((n) => ({ nodeId: Number(n.nodeId), seed: new Uint8Array(32).fill(7) })),
+      nodeSeeds: nodes.filter((n) => n.versionedNode.oneofKind === 'v1' && (n.versionedNode.v1.nodeType.oneofKind === 'create' || n.versionedNode.v1.nodeType.oneofKind === 'exercise')).map((n) => ({ nodeId: Number(n.nodeId), seed: new Uint8Array(32).fill(7) })),
     },
     metadata: {
       submitterInfo: { actAs: [actAs], commandId: 'fixture-command-id' },
@@ -381,7 +379,7 @@ export async function prepared(actAs: string, nodes: DamlTransaction_Node[], inp
     },
   });
   const preparedTransaction = Buffer.from(PreparedTransaction.toBinary(message)).toString('base64');
-  return { preparedTransaction, preparedTransactionHash: await hashPreparedTransaction(preparedTransaction, 'base64') };
+  return { preparedTransaction, preparedTransactionHash: await hashTx(preparedTransaction, message) };
 }
 
 /** A party's CC TransferPreapproval, as a send through it discloses it: signed by the DSO, the receiver and its provider. */
@@ -417,7 +415,7 @@ export async function selfSendLeg(input: {
       lfVersion: '2.1', contractId: preapproval.contractId, packageName: on.packageName, templateId: on.templateId,
       signatories: input.commandSignatories ?? preapproval.signatories, stakeholders: preapproval.stakeholders, actingParties: [input.party],
       choiceId: 'TransferPreapproval_Send', chosenValue: v.record({ sender: v.party(input.party), amount: v.numeric(numeric10(input.outputs[0]!.amount)) }),
-      consuming: false, children: ['1', ...outputs.map((n) => n.nodeId), ...extra.map((n) => n.nodeId)], choiceObservers: [],
+      consuming: false, children: ['1', ...outputs.map((n) => n.nodeId), ...extra.map((n) => n.nodeId)], choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
   const built = await prepared(input.actAs ?? input.party, [root, spend('1', owned, input.party), ...outputs, ...extra], [preapproval, owned, ...(input.extraInput ? [input.extraInput] : [])]);
@@ -429,7 +427,7 @@ export async function remade<L extends { preparedTransaction: string }>(leg: L, 
   const decoded = PreparedTransaction.fromBinary(Buffer.from(leg.preparedTransaction, 'base64'));
   edit(decoded);
   const preparedTransaction = Buffer.from(PreparedTransaction.toBinary(decoded)).toString('base64');
-  return { ...leg, preparedTransaction, preparedTransactionHash: await hashPreparedTransaction(preparedTransaction, 'base64') };
+  return { ...leg, preparedTransaction, preparedTransactionHash: await hashTx(preparedTransaction, decoded) };
 }
 
 const TRANSFER_API = '55ba4deb0ad4662c4168b39859738a0e91388d252286480c7331b3f71a517281';
@@ -476,7 +474,7 @@ export async function factoryTransferLeg(input: {
       signatories: input.commandSignatories ?? factory.signatories, stakeholders: factory.stakeholders, actingParties: [input.party],
       choiceId: 'TransferFactory_Transfer',
       chosenValue: v.record({ expectedAdmin: v.party(input.expectedAdmin ?? input.instrument.admin), transfer: legValue(leg), extraArgs: v.record({ context: v.record({ values: v.textMap({}) }), meta: meta() }) }),
-      consuming: false, children: ['1', ...outputs.map((n) => n.nodeId), ...offer.map((n) => n.nodeId)], choiceObservers: [],
+      consuming: false, children: ['1', ...outputs.map((n) => n.nodeId), ...offer.map((n) => n.nodeId)], choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
   return { kind: 'transfer', ...(await prepared(input.actAs ?? input.party, [root, spend('1', owned, input.party), ...outputs, ...offer], [factory, owned])) };
@@ -513,7 +511,7 @@ export async function acceptTransferLeg(input: {
       signatories: input.commandSignatories ?? offer.signatories, stakeholders: offer.stakeholders, actingParties: [input.party],
       choiceId: input.choice ?? 'TransferInstruction_Accept',
       chosenValue: v.record({ extraArgs: v.record({ context: v.record({ values: v.textMap({}) }), meta: meta() }) }),
-      consuming: true, children: ['1', ...outputs.map((n) => n.nodeId), ...also.map((n) => n.nodeId)], choiceObservers: [],
+      consuming: true, children: ['1', ...outputs.map((n) => n.nodeId), ...also.map((n) => n.nodeId)], choiceObservers: [], byKey: false, externalCallResults: [],
     },
   });
   const built = await prepared(input.actAs ?? input.party, [root, spend('1', locked, admin), ...outputs, ...also], [offer, locked, ...(input.alsoSpend ? [input.alsoSpend] : [])]);

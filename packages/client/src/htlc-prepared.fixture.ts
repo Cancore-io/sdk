@@ -149,7 +149,7 @@ export async function acceptCounterLeg(p: Proposal, over: {
     lfVersion: '2.1', contractId: PROPOSAL_CID, packageName: HTLC_PACKAGE.name, templateId: template('HTLC.HTLC', 'HTLCProposal', over.proposalPackageId ?? HTLC_PACKAGE.id),
     signatories: signers, stakeholders: proposal.stakeholders, actingParties: [p.party],
     choiceId: 'Proposal_Accept', chosenValue: v.record(argument), consuming: true,
-    children: [...htlcs, ...extra].map((n) => n.nodeId), choiceObservers: [],
+    children: [...htlcs, ...extra].map((n) => n.nodeId), choiceObservers: [], byKey: false, externalCallResults: [],
   };
   over.command?.(command);
   const disclosed = over.disclose === false ? [] : [over.disclose ? over.disclose(proposal) : proposal];
