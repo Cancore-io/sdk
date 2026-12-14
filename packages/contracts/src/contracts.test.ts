@@ -174,8 +174,23 @@ describe('deployments', () => {
     }
     const routers = routed.map((d) => d.router!.toLowerCase());
     expect(new Set(routers).size).toBe(routers.length);
-    // Routers are not on mainnet yet.
-    expect(DEPLOYMENTS.mainnet.every((d) => d.router === undefined)).toBe(true);
+  });
+
+  test('CAN-3914: every mainnet chain has its own intent router at its deployment block (evm-contracts deployments/router/mainnet, CAN-2530)', () => {
+    // Values as recorded in evm-contracts deployments/router/mainnet/<network>.json.
+    const records: Record<string, [router: string, block: number]> = {
+      ethereum: ['0x14b1Fa19FF8E9b966caa85Ec72B8e522b611aed4', 26607203],
+      bnb: ['0x7E445DcA1ABF9066cDae7c5e07300BE9E08ebEd1', 138728111],
+      arbitrum: ['0x7E445DcA1ABF9066cDae7c5e07300BE9E08ebEd1', 532363458],
+      robinhood: ['0x25784cB63423eD76492aB82366d11Da1feba373A', 135546182],
+      base: ['0x15A3e8B3d03a8171A0aCF50bea041a236ec8978e', 69021619],
+    };
+    expect(DEPLOYMENTS.mainnet.map((d) => d.network).sort()).toEqual(Object.keys(records).sort());
+    for (const [network, [router, block]] of Object.entries(records)) {
+      expect(deploymentOf('mainnet', network)).toMatchObject({ router, routerBlock: block });
+    }
+    const others = new Set([...DEPLOYMENTS.devnet, ...DEPLOYMENTS.testnet].flatMap((d) => (d.router ? [d.router.toLowerCase()] : [])));
+    expect(Object.values(records).some(([router]) => others.has(router.toLowerCase()))).toBe(false);
   });
 
   test('every testnet chain has its own intent router at its deployment block (evm-contracts deployments/router/testnet, CAN-2529)', () => {

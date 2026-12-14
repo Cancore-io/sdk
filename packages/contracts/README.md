@@ -469,6 +469,11 @@ Full documentation: <https://docs.cancore.io/sdk/contracts>
 
 ## Changes
 
+- `0.2.0-rc.31` — the mainnet intent routers (CAN-3914): every `DEPLOYMENTS.mainnet` row
+  (Ethereum, BNB, Arbitrum, Robinhood, Base) gains `router` and `routerBlock` from evm-contracts
+  `deployments/router/mainnet` (CAN-2530). Each router's `eip712Domain()` is
+  `{name: "CancoreRouter", version: "1", chainId, verifyingContract: router}`, the domain
+  `routerDomain` builds. Additive.
 - `0.2.0-rc.30` — the price claim of a `PRICE_MOVED` decline (CAN-3797, protocol §3.5 «Price-moved
   declines»): a declining `quote.reconfirm.reply` carries `reason`, `midE18` and `shiftBps`, a
   `ticket.decline` carries `midE18` and `shiftBps`. Cancore checks the claim against its own price
