@@ -47,3 +47,19 @@ export const CAPTURE = {
     }
   }
 } as const;
+
+/**
+ * The real answer of the Cancore testnet participant (Canton 3.7.3) to
+ * `POST /v2/parties/external/generate-topology`, captured 2026-11-30 (CAN-3570):
+ * topology version 31, one self-signed PartyToParticipant. The key is 32 random
+ * bytes, not a key anyone holds; nothing was signed or allocated.
+ */
+export const CAPTURE_V31 = {
+  key: '13c91cac5489bd9686877bdba0eacbb4da5b19f24659cd542a6218c233cd89e5',
+  participant: 'Cancore-testnet-1::12207fca8abfbcb8b8d936539ef9272f0f86c7e4e39dd4a3ece8c0f9aa59ebcf5fc2',
+  partyId: 'probe-can3570::1220b7ddc2bb8cac0411dfb8d5007140e7c279dde3afc05eee15c173b7bed0c79598',
+  multiHash: '122031ea9127893e814900b8a9a0d1cc26a1bd99bed0cea2988aba6c70b59a2ebccf',
+  topologyTransactions: [
+    'Cv0BCAEQARr2AUrzAQpTcHJvYmUtY2FuMzU3MDo6MTIyMGI3ZGRjMmJiOGNhYzA0MTFkZmI4ZDUwMDcxNDBlN2MyNzlkZGUzYWZjMDVlZWUxNWMxNzNiN2JlZDBjNzk1OTgQARpdCldDYW5jb3JlLXRlc3RuZXQtMTo6MTIyMDdmY2E4YWJmYmNiOGI4ZDkzNjUzOWVmOTI3MmYwZjg2YzdlNGUzOWRkNGEzZWNlOGMwZjlhYTU5ZWJjZjVmYzIQAhgEIjsKNxAEGiwwKjAFBgMrZXADIQATyRysVIm9loaHe9ug6su02lsZ8kZZzVQqYhjCM82J5SoDAQUEMAEQARAf',
+  ],
+} as const;
