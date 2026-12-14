@@ -109,9 +109,10 @@ export function hashTypedData({ domain, types, primaryType, message }: TypedData
 
 /**
  * RFC 8785 canonical JSON. Keys sorted by UTF-16 code units (`Array#sort`),
- * strings as `JSON.stringify` writes them. Numbers are safe integers only —
- * the wire carries every wider value as a decimal string — so the ECMAScript
- * number serialisation JCS borrows is never exercised beyond integers.
+ * `undefined` object properties omitted as `JSON.stringify` does, strings as
+ * `JSON.stringify` writes them. Numbers are safe integers only — the wire
+ * carries every wider value as a decimal string — so the ECMAScript number
+ * serialisation JCS borrows is never exercised beyond integers.
  */
 export function jcs(value: unknown): string {
   if (value === null || typeof value === 'boolean') return JSON.stringify(value);
@@ -126,7 +127,7 @@ export function jcs(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(jcs).join(',')}]`;
   if (typeof value === 'object') {
     const obj = value as Record<string, unknown>;
-    return `{${Object.keys(obj).sort().map((k) => `${jcs(k)}:${jcs(obj[k])}`).join(',')}}`;
+    return `{${Object.keys(obj).filter((k) => obj[k] !== undefined).sort().map((k) => `${jcs(k)}:${jcs(obj[k])}`).join(',')}}`;
   }
   throw new TypeError(`jcs: a ${typeof value} has no JSON form`);
 }
