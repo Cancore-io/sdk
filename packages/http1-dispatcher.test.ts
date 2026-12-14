@@ -4,7 +4,7 @@ import * as http2 from 'http2';
 import type { AddressInfo } from 'net';
 import * as path from 'path';
 import { promisify } from 'util';
-import selfsigned from 'selfsigned';
+import * as selfsigned from 'selfsigned';
 
 /**
  * CAN-3344: Node 26 global fetch negotiates HTTP/2 and a dead h2 session hangs
@@ -43,7 +43,11 @@ describe('global fetch protocol in daemon processes', () => {
   let url: string;
 
   beforeAll(async () => {
-    const pems = selfsigned.generate([{ name: 'commonName', value: 'localhost' }], { days: 1, keySize: 2048 });
+    const pems = await selfsigned.generate([{ name: 'commonName', value: 'localhost' }], {
+      keySize: 2048,
+      algorithm: 'sha256',
+      notAfterDate: new Date(Date.now() + 86_400_000),
+    });
     server = http2.createSecureServer({ key: pems.private, cert: pems.cert, allowHTTP1: true }, (req, res) => res.end(req.httpVersion));
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     url = `https://localhost:${(server.address() as AddressInfo).port}/`;
