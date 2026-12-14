@@ -9,7 +9,7 @@
     "url": "git+https://github.com/Cancore-io/sdk.git"
   },
   "type": "module",
-  "packageManager": "pnpm@12.15.0",
+  "packageManager": "pnpm@12.29.0",
   "engines": {
     "node": ">=26"
   },
@@ -52,8 +52,8 @@
     "ethers": "^6.17.0",
     "jest": "^29.7.0",
     "jest-environment-jsdom": "^30.5.1",
-    "jest-junit": "^16.0.0",
-    "selfsigned": "^2.4.1",
+    "jest-junit": "^17.0.0",
+    "selfsigned": "^5.0.0",
     "socket.io-client": "^4.8.3",
     "tsup": "^9.0.0",
     "typescript": "^6.0.3",

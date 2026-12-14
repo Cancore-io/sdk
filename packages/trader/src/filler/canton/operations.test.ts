@@ -247,7 +247,7 @@ describe('preapproval.create (CAN-2904)', () => {
 
   test('one leg that is not the create is refused by the same check, nothing signed', async () => {
     const h = harness({ prepared: async () => preapproval(h.clock, [await transactionLeg()]) });
-    await expect(h.ops.createPreapproval(ADMIN)).rejects.toThrow(/does more than one create/);
+    await expect(h.ops.createPreapproval(ADMIN)).rejects.toThrow(/the root is not a create/);
     expect(h.signer.signed).toEqual([]);
   });
 });
