@@ -292,9 +292,12 @@ export function signerBounds(
   for (const node of nodes.values()) {
     const type = nodeType(node)!;
     const values = type.oneofKind === 'create' ? [type.create.argument] : type.oneofKind === 'exercise' ? [type.exercise.chosenValue] : [];
-    const parties = [...(type.oneofKind === 'exercise' ? type.exercise.actingParties : []), ...values.flatMap((v) => [...partiesIn(v)])];
+    const own = type.oneofKind === 'create' ? type.create : type.oneofKind === 'exercise' ? type.exercise : undefined;
+    const parties = [...(type.oneofKind === 'exercise' ? type.exercise.actingParties : []), ...(own ? [...own.signatories, ...own.stakeholders] : []), ...values.flatMap((v) => [...partiesIn(v)])];
     const stranger = parties.find((p) => !p || !allowed.has(p));
     if (stranger !== undefined) return `node ${node.nodeId} involves ${stranger || 'an empty party'}, who is not part of this ${what}`;
+    const target = type.oneofKind === 'exercise' ? inputs.get(type.exercise.contractId) ?? created.get(type.exercise.contractId) : undefined;
+    if (type.oneofKind === 'exercise' && !runsAsDisclosed(target, type.exercise)) return `node ${node.nodeId} runs under other signatories, stakeholders or template than the contract it names`;
     if (type.oneofKind === 'exercise' && type.exercise.actingParties.includes(party)) {
       const wrong = signerActs(type.exercise.contractId, inputs, created, party, admins, entryCid);
       if (wrong) return `node ${node.nodeId}: ${wrong}`;
@@ -384,7 +387,7 @@ function checkTransaction(operation: DvpOperation, decoded: PreparedTransaction,
       // factory was created with: the package NAME, module and entity must match, the id may differ.
       if (!sameTemplate(factory, root.exercise)) return 'the command runs on another template than the factory it names';
       // The leg's admin is the pinned one (checkLeg holds it to the instruments, which the caller pinned).
-      if (!factory.signatories.includes(leg!.instrumentId.admin)) return 'the allocation factory is not signed by the instrument admin';
+      if (!signedBy(factory, root.exercise, [leg!.instrumentId.admin])) return 'the allocation factory is not signed by the instrument admin';
       const holdings = checkHoldings(decoded, nodes, terms, leg!, factory, root.exercise.contractId);
       if (holdings) return holdings;
       funded.push(leg!);
@@ -422,17 +425,12 @@ function checkWithdraw(root: ReturnType<typeof nodeType>, decoded: PreparedTrans
   const wrong = checkWithdrawnLeg(leg, terms);
   if (wrong) return wrong;
   if (leg!.sender !== terms.party) return 'the allocation is not this account’s';
-  if (!allocation.signatories.includes(leg!.instrumentId.admin) || !allocation.signatories.includes(terms.party)) {
-    return 'the allocation is not signed by this account and the instrument admin';
-  }
+  const signers = [allocation.signatories, root.exercise.signatories];
+  if (!signers.every((s) => s.includes(leg!.instrumentId.admin) && s.includes(terms.party))) return 'the allocation is not signed by this account and the instrument admin';
   const holdings = checkHoldings(decoded, nodes, terms, leg!, allocation, root.exercise.contractId);
   if (holdings) return holdings;
   const inputs = inputContracts(decoded);
-  const created = new Map<string, Create>();
-  for (const node of nodes.values()) {
-    const type = nodeType(node)!;
-    if (type.oneofKind === 'create') created.set(type.create.contractId, type.create);
-  }
+  const created = createdIn(nodes);
   let returned = 0n;
   for (const contract of created.values()) {
     const holding = holdingOf(contract);
@@ -461,8 +459,7 @@ function checkWithdraw(root: ReturnType<typeof nodeType>, decoded: PreparedTrans
       return `it archives a ${target.templateId?.entityName ?? 'contract'} that is neither this allocation nor this account's holding`;
     }
   }
-  if (released !== returned) return 'what it returns is not what the allocation locked';
-  return null;
+  return released === returned ? null : 'what it returns is not what the allocation locked';
 }
 
 /** An allocation by structure, not by name: a record carrying a settlement and a transfer leg. */
@@ -578,6 +575,9 @@ function checkHoldings(decoded: PreparedTransaction, nodes: Nodes, terms: DvpTer
 }
 
 export type Create = Extract<NonNullable<ReturnType<typeof nodeType>>, { oneofKind: 'create' }>['create'];
+/** The ledger holds an exercise to the signers its NODE names (Canton's, from the contract; an upgrade may not change them), so they must be the disclosed contract's. */
+const runsAsDisclosed = (contract: Create | undefined, command: Exercise) => !contract || (sameTemplate(contract, command) &&
+  [[contract.signatories, command.signatories], [contract.stakeholders, command.stakeholders]].every(([a, b]) => new Set(a).size === new Set(b).size && b!.every((p) => a!.includes(p))));
 
 /** Why the signer may not act in a choice on this contract, or null when it may. */
 function signerActs(cid: string, inputs: Map<string, Create>, created: Map<string, Create>, party: string, admins: string[], entryCid: string): string | null {
@@ -1270,7 +1270,7 @@ function acceptLeg({ nodes, root, inputs, created }: Opened, what: string, refus
 }
 
 /** Signed by one of `admins` — as the contract disclosed says and as the command exercising it says. */
-const signedBy = (contract: Create, command: Exercise, admins: string[]) =>
+export const signedBy = (contract: Create, command: Exercise, admins: string[]) =>
   [contract.signatories, command.signatories].every((signed) => signed.some((p) => admins.includes(p)));
 
 /** The same transfer: sender, receiver, amount, instrument and admin. */

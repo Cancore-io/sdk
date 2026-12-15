@@ -1182,3 +1182,53 @@ describe('every node of an honest DvP transaction, not only the ones the cases a
     }
   });
 });
+
+describe('BUG-1899: the signers the ledger holds a node to are the ones the disclosed contract names', () => {
+  const THIEF = 'thief::1220';
+  const commandOf = (n: DamlTransaction_Node) => {
+    const type = n.versionedNode.oneofKind === 'v1' ? n.versionedNode.v1.nodeType : undefined;
+    if (type?.oneofKind !== 'exercise') throw new Error(`node ${n.nodeId} is not an exercise`);
+    return type.exercise;
+  };
+  const allocation = (edit: (nodes: DamlTransaction_Node[]) => void, extra?: Tree['extra']) => {
+    const { nodes, inputs } = allocationTree({ executor: VENUE, swapId: 'swap-1', legId: 'leg-main', leg: LEGS['leg-main']!, balance: '10000', extra });
+    edit(nodes);
+    return prepared(MAKER, nodes, inputs);
+  };
+  const withdrawal = (signatories: string[]) => {
+    const { nodes, inputs } = withdrawTree({ executor: VENUE, swapId: 'swap-1', legId: 'leg-main', leg: LEGS['leg-main']! });
+    commandOf(nodes[0]!).signatories = signatories;
+    return prepared(MAKER, nodes, inputs);
+  };
+  const wterms = terms(MAKER, { pinnedAdmins: { [instrumentKey(CBTC.id)]: [CBTC.admin] } });
+  // A contract of the admin's, disclosed as such, that the account acts on below the factory.
+  const adminsOwn = { ...factoryContract(CBTC.admin, { instrument: 'CBTC' }), contractId: 'ab'.repeat(34) };
+  const actOn = (id: string, over: Partial<ReturnType<typeof commandOf>> = {}) =>
+    ({ ...exercise({ ...spendTransfer(adminsOwn, MAKER, MAKER), contractId: adminsOwn.contractId, signatories: adminsOwn.signatories, stakeholders: adminsOwn.stakeholders, ...over }), nodeId: id });
+
+  test('BUG-1899 the honest allocation, and the admin-signed contract the account acts on, still sign', async () => {
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [actOn(id(0))], inputs: [adminsOwn] }))], terms(MAKER))).resolves.toBeUndefined();
+  });
+  test('BUG-1899 an allocation whose factory is disclosed as the admin\'s but whose command names other signers', async () => {
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation((n) => { commandOf(n[0]!).signatories = [DEV.utilityOperator, THIEF]; })], terms(MAKER)), /not signed by the instrument admin/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation((n) => { commandOf(n[0]!).signatories = [DEV.utilityOperator, CBTC.admin, THIEF]; })], terms(MAKER)), /node 0 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation((n) => { commandOf(n[0]!).signatories = [CBTC.admin]; })], terms(MAKER)), /node 0 runs under other signatories, stakeholders or template/);
+  });
+  test('BUG-1899 a withdrawal whose command is not signed by the account and the admin, whatever the allocation says', async () => {
+    await expect(verifyDvpPrepared('dvpWithdrawAllocation', [await withdrawal([DEV.utilityOperator, CBTC.admin, MAKER])], wterms)).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpWithdrawAllocation', [await withdrawal([DEV.utilityOperator, CBTC.admin])], wterms), /not signed by this account and the instrument admin/);
+    await refused(verifyDvpPrepared('dvpWithdrawAllocation', [await withdrawal([DEV.utilityOperator, MAKER])], wterms), /not signed by this account and the instrument admin/);
+  });
+  test('BUG-1899 a choice the account acts in on a contract disclosed as the admin\'s whose node names other signers, stakeholders or template', async () => {
+    const tampered = (over: Partial<ReturnType<typeof commandOf>>) => allocation(() => {}, (id) => ({ nodes: [actOn(id(0), over)], inputs: [adminsOwn] }));
+    const why = /node 10 runs under other signatories, stakeholders or template than the contract it names/;
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ signatories: [VENUE] })], terms(MAKER)), why);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ stakeholders: [DEV.utilityOperator] })], terms(MAKER)), why);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ templateId: { ...adminsOwn.templateId!, entityName: 'Drain' } })], terms(MAKER)), why);
+  });
+  test('BUG-1899 a stranger among the signatories or stakeholders of a node, named nowhere in its argument', async () => {
+    const watched = { ...adminsOwn, stakeholders: [...adminsOwn.signatories, THIEF] };
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [spend(id(0), watched, VENUE)], inputs: [watched] }))], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [createNode(id(0), { ...watched, contractId: 'cd'.repeat(34) })] }))], terms(MAKER)), /node 10 involves thief/);
+  });
+});
