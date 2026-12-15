@@ -1204,7 +1204,7 @@ describe('BUG-1899: the signers the ledger holds a node to are the ones the disc
   // A contract of the admin's, disclosed as such, that the account acts on below the factory.
   const adminsOwn = { ...factoryContract(CBTC.admin, { instrument: 'CBTC' }), contractId: 'ab'.repeat(34) };
   const actOn = (id: string, over: Partial<ReturnType<typeof commandOf>> = {}) =>
-    ({ ...exercise({ ...spendTransfer(adminsOwn, MAKER, MAKER), contractId: adminsOwn.contractId, signatories: adminsOwn.signatories, stakeholders: adminsOwn.stakeholders, ...over }), nodeId: id });
+    ({ ...exercise({ ...spendTransfer(adminsOwn, MAKER, MAKER), contractId: adminsOwn.contractId, packageName: adminsOwn.packageName, templateId: adminsOwn.templateId, signatories: adminsOwn.signatories, stakeholders: adminsOwn.stakeholders, ...over }), nodeId: id });
 
   test('BUG-1899 the honest allocation, and the admin-signed contract the account acts on, still sign', async () => {
     await expect(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [actOn(id(0))], inputs: [adminsOwn] }))], terms(MAKER))).resolves.toBeUndefined();
