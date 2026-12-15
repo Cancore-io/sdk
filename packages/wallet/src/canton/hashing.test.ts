@@ -175,7 +175,7 @@ describe('BUG-1898: a node seed is 32 bytes, on the create and exercise nodes on
     return tx;
   };
 
-  test('TC-SDK-1898-01: a benign transaction whose oversized seed carries a malicious one’s prefix hashes like it, and is refused', async () => {
+  test('TC-SDK-1898-01: a benign transaction whose oversized seed carries a malicious one’s prefix is refused, as Digital Asset’s hashing refuses it', async () => {
     const parties = ['user::1220aa'];
     const benign = { packageId: 'cd'.repeat(32), moduleName: 'Cancore.Intent.Factory', entityName: 'IntentFactory' };
     const drain = { packageId: 'ef'.repeat(32), moduleName: 'Evil.Drain', entityName: 'Drain' };
@@ -196,10 +196,9 @@ describe('BUG-1898: a node seed is 32 bytes, on the create and exercise nodes on
       create: { lfVersion: '2.1', contractId: '00'.repeat(34), packageName: 'cancore-intent', templateId: benign, argument: benignArgument, signatories: parties, stakeholders: parties },
     }, forgedSeed);
 
-    const realHash = await hashPreparedTransaction(real, 'hex');
-    // The encoding itself collides: the reference library, which checks no seed length, hashes both alike.
-    expect(await hashPreparedTransaction(fake, 'hex')).toBe(realHash);
-    expect(bytesToHex(hashPreparedTransactionV2(real))).toBe(realHash);
+    // Unchecked, `fake` encodes to `real`'s bytes and hashes alike: the seed is the one field with no length before it.
+    expect(bytesToHex(hashPreparedTransactionV2(real))).toBe(await hashPreparedTransaction(real, 'hex'));
+    await expect(hashPreparedTransaction(fake, 'hex')).rejects.toThrow(`node seed has ${forgedSeed.length} bytes, not 32`);
     expect(() => hashPreparedTransactionV2(fake)).toThrow(`node 0 has a ${forgedSeed.length}-byte seed, not 32`);
   });
 
