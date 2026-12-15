@@ -528,6 +528,40 @@ describe('BUG-1901: a late answer for a message of a state the attempt left touc
     }
   });
 
+  test('BUG-1901 reseal: replica B receipts while replica A re-envelopes its refused intent — A neither overwrites the stored intent nor sends it', async () => {
+    let otherReplica: (() => Promise<void>) | undefined;
+    // The fresh envelope is signed between step()'s read and reseal()'s write: replica B moves the attempt right there.
+    const messageSigner: typeof quote = {
+      ...quote,
+      signTypedData: async (input) => {
+        const move = input.primaryType === 'FillerMessage' ? otherReplica : undefined;
+        otherReplica = undefined;
+        await move?.();
+        return quote.signTypedData(input);
+      },
+    };
+    const h = await harness({ messageSigner });
+    try {
+      const accept = h.answer.intent;
+      h.answer.intent = refusedOnceThen((m) => accept(m) as FakeAnswer);
+      await consent(h);
+      const [intent] = h.sent('ticket.intent');
+      const receipt = { type: 'ticket.receipt', id: 'replica-b-receipt', orderHash: h.w.orderHash, attempt: 0 } as never;
+      otherReplica = () => h.store.withOrder(h.w.orderHash, async (tx) => tx.putTicket({ ...(await tx.getTicket(0))!, state: 'receipted', receipt }));
+
+      h.clock.advance(1_000);
+      await settle();
+      expect(otherReplica).toBeUndefined();
+      expect(h.sent('ticket.intent')).toHaveLength(1);
+      const record = (await h.record())!;
+      expect(record).toMatchObject({ state: 'receipted', intent: { id: intent!.id } });
+      expect(record.sentAtMs).toBeUndefined();
+      expect(isBoundToDeliver(record)).toBe(false);
+    } finally {
+      await h.filler.stop();
+    }
+  });
+
   test('BUG-1901 scenario B: replica A\'s receipt acknowledged after replica B declined TICKET_TTL_TOO_SHORT: the decline still goes, A reports no receipt', async () => {
     const clock = new FakeClock();
     const store = new InMemoryFillerStore(clock);
