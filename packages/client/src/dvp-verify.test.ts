@@ -143,7 +143,7 @@ describe('the whole tree of an allocation, not just its root', () => {
   test('a choice the signer acts in on a contract that is neither its holding nor the admin’s', async () => {
     const strangers = factoryContract(VENUE, { instrument: 'CBTC', signatory: VENUE });
     const foreign = { ...strangers, contractId: 'ab'.repeat(34) };
-    const act = { ...exercise({ ...spendTransfer(foreign, VENUE, MAKER), contractId: foreign.contractId, actingParties: [MAKER] }), nodeId: '' };
+    const act = { ...exercise({ ...spendTransfer(foreign, VENUE, MAKER), contractId: foreign.contractId, packageName: foreign.packageName, templateId: foreign.templateId, actingParties: [MAKER] }), nodeId: '' };
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await withExtra((id) => ({ nodes: [{ ...act, nodeId: id(0) }], inputs: [foreign] }))], terms(MAKER)), /acts on a .* that is neither its holding nor the instrument admin's/);
   });
   test('a lock on another instrument than the leg’s, even a small one', async () => {
@@ -528,7 +528,8 @@ describe('a fee split (a CC send to oneself) is signed only as the account asked
   });
 
   test('acting on a contract neither the account nor the admin signs', async () => {
-    const stranger = { ...preapprovalContract('c0'.repeat(34), 'other::1220ee', 'other::1220ee'), signatories: ['other::1220ee'], stakeholders: ['other::1220ee'] };
+    // The venue: a party of this send, so only who signs the contract can tell (BUG-1899 refuses a stranger among its stakeholders first).
+    const stranger = { ...preapprovalContract('c0'.repeat(34), DEV.venue, DEV.venue), signatories: [DEV.venue], stakeholders: [DEV.venue] };
     await refused([await transfer({ extra: (c) => spend('x', c, ME), extraInput: stranger }), await feeLeg()],
       /acts on a TransferPreapproval that is neither its holding nor the instrument admin's/);
   });
@@ -1105,7 +1106,8 @@ describe('what a second, hostile reading of these verifiers found (CAN-2249)', (
     });
     await refusedWith(verifyAcceptPrepared([signing], acceptTerms), /creates a Paper signed by this account that is neither its holding nor this accept/);
     // A CC send that spends a holding of another instrument along the way.
-    const cbtc = holding('d5'.repeat(34), BOT, CBTC, '0.5');
+    // Its signers are this send's own parties: a registry operator among them is refused as a stranger first (BUG-1899).
+    const cbtc = { ...holding('d5'.repeat(34), BOT, CBTC, '0.5'), signatories: [DEV.dso, BOT], stakeholders: [DEV.dso, BOT] };
     await refusedWith(verifySendPrepared([await ccTransfer({ extra: (c) => spend('x', c, DEV.dso), extraInput: cbtc })], sendTerms), /leg 0 spends \S+, not \S+/);
     // A "merge" whose one command is another choice of the account's own preapproval.
     const cancel = await remade(await ccMerge(), (decoded) => { exerciseIn(decoded, '0').choiceId = 'TransferPreapproval_Cancel'; });
