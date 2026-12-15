@@ -121,7 +121,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
   // Every executor is stopped after its test, passed or not: no timer outlives the suite.
   const built: Executor[] = [];
   const track = (e: Executor) => (built.push(e), e);
-  async function scenario(options: { ttlS?: number; validUntil?: bigint; clockAt?: () => number; delivery?: DeliveryOptions; chain?: Partial<ChainConfig>; instanceId?: string; outputToken?: Hex; receiptSent?: boolean } = {}) {
+  async function scenario(options: { ttlS?: number; validUntil?: bigint; clockAt?: () => number; delivery?: DeliveryOptions; chain?: Partial<ChainConfig>; instanceId?: string; outputToken?: Hex; receiptSent?: boolean; originChainId?: bigint } = {}) {
     const now = await chainTime();
     const offset = Number(now) * 1000 - Date.now();
     const clock = options.clockAt ? { ...offsetClock(() => 0), now: options.clockAt } : offsetClock(() => offset);
@@ -129,7 +129,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     const recipient = `0x${Date.now().toString(16).padStart(40, '0').slice(-40)}` as Hex;
     const order: OrderJson = {
       user: '0x1111111111111111111111111111111111111111',
-      originChainId: String(stand.chainId),
+      originChainId: String(options.originChainId ?? stand.chainId),
       inputToken: token,
       inputAmount: '1000000000000000000',
       destination,
@@ -251,6 +251,14 @@ live('Executor against the stand router (make intent-genesis)', () => {
       expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'send-guard' });
       expect(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] })).toBe(before);
     }
+  });
+
+  test('BUG-1902: an EVM → EVM order from a source with no fill key is refused and nothing is sent — settle could never go out there', async () => {
+    const s = await scenario({ originChainId: BigInt(stand.chainId) + 1n });
+    const before = await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] });
+    expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'ticket-mismatch' });
+    expect(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] })).toBe(before);
+    expect(await s.fill()).toBeUndefined();
   });
 
   test('validUntil is inclusive at the router (T-28): a fill in a block stamped validUntil is accepted, one stamped validUntil + 1 is not', async () => {
