@@ -22,9 +22,9 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CANCORE_ROUTER_ABI, FILL_TICKET_DOMAIN, IBURN_MINT_ERC20_ABI, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketJson } from '@cancore/contracts';
-import { FillerChains, hashOrder, type ChainConfig } from '../src/filler/chain';
+import { ChainReadError, FillerChains, hashOrder, type ChainConfig } from '../src/filler/chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../src/filler/chain/abi';
-import { Executor, type DeliveryOptions } from '../src/filler/delivery/executor';
+import { Executor, type DeliveryOptions, type ExecutorOptions } from '../src/filler/delivery/executor';
 import { TransactionDriver } from '../src/filler/delivery/transactions';
 import type { GasSpentEvent, StageEvent } from '../src/filler/events';
 import type { EvmRpc } from '../src/filler/rpc';
@@ -187,8 +187,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
     const state = (want: FillRecord['state']) => waitFor(async () => ((await fill())?.state === want ? (await fill())! : undefined), `fill ${want}`);
     const stages = (name: string) => events.events.filter((e): e is StageEvent => e.type === 'stage' && e.stage === name);
     const filled = async () => (await chains.get(chain)!.router.filled(orderHash)) as boolean;
-    const executorFor = (instanceId: string) =>
-      track(new Executor({ store, chains, fillSigners: { [chain]: delivery }, fillerId: FILLER, receipted, instanceId, clock, logger, events, delivery: { pollIntervalMs: 200, replaceAfterMs: 1_500, nonceLeaseTtlMs: 1_000, ...options.delivery } }));
+    const executorFor = (instanceId: string, extra: Partial<ExecutorOptions> = {}) =>
+      track(new Executor({ store, chains, fillSigners: { [chain]: delivery }, fillerId: FILLER, receipted, instanceId, clock, logger, events, delivery: { pollIntervalMs: 200, replaceAfterMs: 1_500, nonceLeaseTtlMs: 1_000, ...options.delivery }, ...extra }));
     return { clock, store, order, orderHash, ticket, ticketSig, executor, executorFor, events, fill, state, stages, filled, chains };
   }
 
@@ -575,6 +575,81 @@ live('Executor against the stand router (make intent-genesis)', () => {
       await rpc.request({ method: 'evm_setAutomine', params: [true] });
       await rpc.request({ method: 'anvil_setNextBlockBaseFeePerGas', params: [`0x${before.toString(16)}`] });
       await mine(1);
+    }
+  });
+
+  /**
+   * The first header read of a block by number fails as `rawBlock` fails when the node answers `null` for a block it
+   * does not have yet (a lagging node behind a load balancer, CAN-2776); every other read is anvil's own.
+   */
+  const lagOnce = () => {
+    const real = TransactionDriver.prototype.rawBlock;
+    let missed = 0;
+    jest.spyOn(TransactionDriver.prototype, 'rawBlock').mockImplementation(async function (this: TransactionDriver, at) {
+      if (missed === 0 && typeof at === 'bigint') {
+        missed += 1;
+        throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
+      }
+      return real.call(this, at);
+    });
+    return { missed: () => missed };
+  };
+
+  test('BUG-1900-INT-01: the fill block missing on the node once: the next look keeps the header, receipt and received; the fill confirms with them on the real router', async () => {
+    try {
+      const s = await scenario();
+      const lag = lagOnce();
+      await s.executor.start();
+      const sent = await s.executor.deliver(s.orderHash, 0);
+      const included = await s.state('included');
+      expect(lag.missed()).toBe(1);
+      expect(included).toMatchObject({ txRef: sent.txHash, received: s.order.minReceived });
+      expect(included.inclusion).toMatchObject({ receipt: { transactionHash: sent.txHash } });
+      expect(included.inclusion!.header.timestamp).toBeDefined();
+      await mine(2);
+      const fill = await s.state('confirmed');
+      expect(fill).toMatchObject({ received: s.order.minReceived, inclusion: { blockHash: included.inclusion!.blockHash } });
+      expect(await s.filled()).toBe(true);
+      expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+      expect(await gasOf(s, sent.txHash!)).toMatchObject({ kind: 'fill', orderHash: s.orderHash, attempt: 0, ...(await receiptCost(sent.txHash!)) });
+      await quiet();
+      expect(gasEventsOf(s)).toHaveLength(1);
+      s.executor.stop();
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('BUG-1900-INT-02: N-15 on the real router — the sender died before its fill record, the new owner misses the block once: the fill is recorded, confirmed, filled and handed to settlement', async () => {
+    try {
+      const settled: Hex[] = [];
+      const s = await scenario({ instanceId: 'int-1900' });
+      const dead = new TransactionDriver({ chain, client: s.chains.get(chain)!.client, signer: delivery, store: s.store, owner: 'int-dead', leaseTtlMs: 1_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger });
+      const lease = await dead.acquire();
+      const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), s.ticket, s.ticketSig]);
+      const call = { to: router, data, value: 0n, gasLimit: 400_000n, maxFeePerGas: 50_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n };
+      const raw = await delivery.signTransaction({ chainId: BigInt(stand.chainId), nonce: lease.nonce, ...call });
+      const { hash } = decodeSignedTransaction(raw);
+      expect(await s.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: s.orderHash, attempt: 0, ...call, sentAtMs: s.clock.now() })).toBe(true);
+      expect(await s.fill()).toBeUndefined();
+
+      const b = s.executorFor('int-1900-b', { onFilled: (orderHash) => void settled.push(orderHash) });
+      const lag = lagOnce();
+      await b.start();
+      expect(await b.deliver(s.orderHash, 0)).toMatchObject({ status: 'tracking', txHash: hash });
+      await s.state('included');
+      expect(lag.missed()).toBe(1);
+      await mine(2);
+      const fill = await s.state('confirmed');
+      expect(fill).toMatchObject({ txRef: hash, amount: s.order.minReceived, received: s.order.minReceived });
+      expect(fill.inclusion).toMatchObject({ receipt: { transactionHash: hash } });
+      expect(await s.store.withOrder(s.orderHash, (tx) => tx.getTicket(0))).toMatchObject({ state: 'filled' });
+      expect(s.events.events.filter((e) => e.type === 'filled')).toEqual([{ type: 'filled', orderHash: s.orderHash, attempt: 0, txHash: hash, amount: s.order.minReceived }]);
+      expect(settled).toEqual([s.orderHash]);
+      expect(await s.filled()).toBe(true);
+      b.stop();
+    } finally {
+      jest.restoreAllMocks();
     }
   });
 });

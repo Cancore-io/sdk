@@ -756,7 +756,6 @@ export class Executor {
     const orderHash = tx.orderHash;
     const attempt = tx.attempt;
     if (t.includedIn !== receipt.blockHash) {
-      t.includedIn = receipt.blockHash;
       const header = await t.driver.rawBlock(receipt.blockNumber);
       const received = this.receivedOf(receipt, orderHash);
       await store.withOrder(orderHash, async (otx) => {
@@ -772,6 +771,7 @@ export class Executor {
           updatedAtMs: await store.now(),
         });
       });
+      t.includedIn = receipt.blockHash; // only once the proof is stored: a failed read or write is retried next tick
       this.stage('fill.included', orderHash, attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString(), status: receipt.status });
     }
     if (!(await this.deepEnough(t, receipt, depth))) return false;
