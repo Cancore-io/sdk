@@ -102,7 +102,9 @@ const key = (orderHash: string, attempt: number) => `${orderHash.toLowerCase()}:
 /** `again`: a message sent before (or its fate unknown) goes out under a fresh envelope — see `reseal`. */
 type Outgoing = { action: 'intent' | 'receipt' | 'decline'; message: TicketAction['message']; deadlineMs: number; again?: boolean };
 
-const FIELD = { intent: 'intent', receipt: 'receipt', decline: 'decline' } as const;
+const SENT_FROM: Readonly<Record<Outgoing['action'], readonly TicketState[]>> = { intent: ['intent-sent', 'intent-acked'], receipt: ['receipted'], decline: ['declined'] };
+/** `out` is the unsent message of the attempt's current state: an answer for a state the attempt left (another replica moved it) touches nothing (T-22). */
+const isCurrentUnsent = (record: TicketRecord | undefined, out: Outgoing): record is TicketRecord => record !== undefined && record.sentAtMs === undefined && SENT_FROM[out.action].includes(record.state) && record[out.action]?.id === out.message.id;
 
 /** `validUntil` of an issued ticket, unix ms; 0 when it does not parse (then nothing is sent). */
 function validUntilMs(issued: TicketIssued | undefined): number {
@@ -470,12 +472,12 @@ export class TicketDesk {
     } catch (error) {
       const final = isFinalTicketRefusal(error);
       this.options.logger.warn(final ? 'tickets: refused by filler-gateway, not sent again' : 'tickets: not delivered to filler-gateway', { orderHash, attempt, action: out.action, error: String(error) });
-      if (final) return this.markSent(orderHash, attempt, out, true);
+      if (final) return void (await this.markSent(orderHash, attempt, out, true));
       const retryMs = Math.max(SEND_RETRY_MS, error instanceof GatewayError ? (error.retryAfterMs ?? 0) : 0);
       if (this.options.clock.now() + retryMs <= out.deadlineMs) this.options.clock.schedule(retryMs, () => void this.work(orderHash, attempt));
       return;
     }
-    await this.markSent(orderHash, attempt, out, false);
+    if (!(await this.markSent(orderHash, attempt, out, false))) return;
     this.stage(stage, orderHash, attempt, out.action === 'decline' ? { reason: String((out.message as TicketDecline).reason) } : {});
     if (out.action === 'receipt') this.options.onReceipted?.(orderHash, attempt);
   }
@@ -488,29 +490,27 @@ export class TicketDesk {
    * the stored bytes could not go out again after a lost answer or a long
    * outage; a repeat of the same consent or receipt is idempotent for it
    * («Duplicate intent/receipt: idempotent, same ack returned», protocol §6).
-   * Undefined when the stored message changed meanwhile (another worker).
+   * Undefined when the stored message or its state changed meanwhile (another worker or replica).
    */
   private async reseal(orderHash: Hex, attempt: number, out: Outgoing): Promise<Outgoing | undefined> {
     const { id: _id, fillerId: _f, sentAt: _s, msgSig: _m, ...content } = out.message as TicketAction['message'] & Record<string, unknown>;
     const message = (await this.options.protocol.seal({ ...content, id: this.options.nextId() } as never)) as TicketAction['message'];
-    const field = FIELD[out.action];
     const stored = await this.options.store.withOrder(orderHash, async (tx) => {
       const record = await tx.getTicket(attempt);
-      if (!record || record.sentAtMs !== undefined || record[field]?.id !== out.message.id) return false;
-      await tx.putTicket({ ...record, [field]: message, updatedAtMs: await this.options.store.now() });
+      if (!isCurrentUnsent(record, out)) return false;
+      await tx.putTicket({ ...record, [out.action]: message, updatedAtMs: await this.options.store.now() });
       return true;
     });
     return stored ? { ...out, message } : undefined;
   }
 
   /** Records that the message of the current state went out — or, `unsent`, that it never will. */
-  private async markSent(orderHash: Hex, attempt: number, out: Outgoing, unsent: boolean): Promise<void> {
-    await this.options.store.withOrder(orderHash, async (tx) => {
+  private async markSent(orderHash: Hex, attempt: number, out: Outgoing, unsent: boolean): Promise<boolean> {
+    return this.options.store.withOrder(orderHash, async (tx) => {
       const record = await tx.getTicket(attempt);
-      const current = out.action === 'intent' ? record?.intent : out.action === 'receipt' ? record?.receipt : record?.decline;
-      if (record && current?.id === out.message.id && record.sentAtMs === undefined) {
-        await tx.putTicket({ ...record, sentAtMs: this.options.clock.now(), ...(unsent ? { unsent: true as const } : {}), updatedAtMs: await this.options.store.now() });
-      }
+      if (!isCurrentUnsent(record, out)) return false;
+      await tx.putTicket({ ...record, sentAtMs: this.options.clock.now(), ...(unsent ? { unsent: true as const } : {}), updatedAtMs: await this.options.store.now() });
+      return true;
     });
   }
 
