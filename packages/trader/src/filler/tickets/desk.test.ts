@@ -528,35 +528,83 @@ describe('BUG-1901: a late answer for a message of a state the attempt left touc
     }
   });
 
-  test('BUG-1901 reseal: replica B receipts while replica A re-envelopes its refused intent — A neither overwrites the stored intent nor sends it', async () => {
-    let otherReplica: (() => Promise<void>) | undefined;
-    // The fresh envelope is signed between step()'s read and reseal()'s write: replica B moves the attempt right there.
+  /** A message key whose next envelope signature first lets another replica write: between step()'s read and reseal()'s write. */
+  const interleaved = () => {
+    let otherReplica: (() => Promise<unknown>) | undefined;
     const messageSigner: typeof quote = {
       ...quote,
       signTypedData: async (input) => {
-        const move = input.primaryType === 'FillerMessage' ? otherReplica : undefined;
+        const write = input.primaryType === 'FillerMessage' ? otherReplica : undefined;
         otherReplica = undefined;
-        await move?.();
+        await write?.();
         return quote.signTypedData(input);
       },
     };
-    const h = await harness({ messageSigner });
+    return { messageSigner, then: (write: () => Promise<unknown>) => void (otherReplica = write), wrote: () => otherReplica === undefined };
+  };
+  const rewrite = (h: Harness, change: (record: TicketRecord) => TicketRecord) => () => h.store.withOrder(h.w.orderHash, async (tx) => tx.putTicket(change((await tx.getTicket(0))!)));
+
+  test('BUG-1901 reseal: replica B receipts while replica A re-envelopes its refused intent — A neither overwrites the stored intent nor sends it', async () => {
+    const replicaB = interleaved();
+    const h = await harness({ messageSigner: replicaB.messageSigner });
     try {
       const accept = h.answer.intent;
       h.answer.intent = refusedOnceThen((m) => accept(m) as FakeAnswer);
       await consent(h);
       const [intent] = h.sent('ticket.intent');
-      const receipt = { type: 'ticket.receipt', id: 'replica-b-receipt', orderHash: h.w.orderHash, attempt: 0 } as never;
-      otherReplica = () => h.store.withOrder(h.w.orderHash, async (tx) => tx.putTicket({ ...(await tx.getTicket(0))!, state: 'receipted', receipt }));
+      replicaB.then(rewrite(h, (r) => ({ ...r, state: 'receipted', receipt: { type: 'ticket.receipt', id: 'replica-b-receipt', orderHash: h.w.orderHash, attempt: 0 } as never })));
 
       h.clock.advance(1_000);
       await settle();
-      expect(otherReplica).toBeUndefined();
+      expect(replicaB.wrote()).toBe(true);
       expect(h.sent('ticket.intent')).toHaveLength(1);
       const record = (await h.record())!;
       expect(record).toMatchObject({ state: 'receipted', intent: { id: intent!.id } });
       expect(record.sentAtMs).toBeUndefined();
       expect(isBoundToDeliver(record)).toBe(false);
+    } finally {
+      await h.filler.stop();
+    }
+  });
+
+  test('BUG-1901 reseal: replica B records the receipt sent while replica A re-envelopes it — A sends no second receipt and calls no second delivery', async () => {
+    const replicaB = interleaved();
+    const h = await harness({ messageSigner: replicaB.messageSigner });
+    try {
+      h.answer.receipt = refusedOnceThen(() => OK);
+      const { offer } = await consent(h);
+      h.socket.receive(h.gateway.frame(await h.issuedFrame(offer)));
+      await settle();
+      expect(h.sent('ticket.receipt')).toHaveLength(1);
+      const stored = (await h.record())!;
+      replicaB.then(rewrite(h, (r) => ({ ...r, sentAtMs: h.clock.now() })));
+
+      h.clock.advance(1_000);
+      await settle();
+      expect(replicaB.wrote()).toBe(true);
+      expect(h.sent('ticket.receipt')).toHaveLength(1);
+      expect((await h.record())!).toMatchObject({ state: 'receipted', receipt: { id: stored.receipt!.id } });
+      expect(h.stages()).not.toContain('ticket.receipted');
+    } finally {
+      await h.filler.stop();
+    }
+  });
+
+  test('BUG-1901 reseal: replica B stored its own envelope of the intent while replica A re-envelopes its own — A neither replaces B\'s nor sends', async () => {
+    const replicaB = interleaved();
+    const h = await harness({ messageSigner: replicaB.messageSigner });
+    try {
+      const accept = h.answer.intent;
+      h.answer.intent = refusedOnceThen((m) => accept(m) as FakeAnswer);
+      await consent(h);
+      replicaB.then(rewrite(h, (r) => ({ ...r, intent: { ...r.intent!, id: 'replica-b-intent' } })));
+
+      h.clock.advance(1_000);
+      await settle();
+      expect(replicaB.wrote()).toBe(true);
+      expect(h.sent('ticket.intent')).toHaveLength(1);
+      expect((await h.record())!).toMatchObject({ state: 'intent-sent', intent: { id: 'replica-b-intent' } });
+      expect((await h.record())!.sentAtMs).toBeUndefined();
     } finally {
       await h.filler.stop();
     }
