@@ -76,6 +76,8 @@ interface Over {
   credit?: TransactionNode[];
   extra?: TransactionNode[];
   batchTemplate?: string;
+  /** The factory the party's receipt allocation runs on. */
+  receiptFactory?: string;
   /** The operator's RegistryFactoryPin the settle names; fields replace the honest one's, `null` leaves it undisclosed. */
   pin?: Record<string, DamlValue> | null;
   /** The settle names no factory pin: the field is left out (a 0.4.2 command) or None. */
@@ -99,6 +101,14 @@ const pinContract = (over: Record<string, DamlValue> = {}) => ({
   signatories: [OPERATOR], stakeholders: [OPERATOR],
 });
 
+const OTHER_REG_PKG = 'bc'.repeat(32);
+const OTHER_ADMIN = 'other-admin::1220bb';
+/** A receipt allocation the settle runs on `templateId` with the party's authority (CAN-3352). */
+const allocate = (templateId: string, signatories: string[], interfaceId = `${'99'.repeat(32)}:Splice.Api.Token.AllocationInstructionV2:AllocationFactory`): TransactionNode => ({
+  nodeId: '30', kind: 'exercise', contractId: '00af', packageName: 'registry', templateId, interfaceId,
+  choice: 'AllocationFactory_Allocate', chosenValue: v.record({}), actingParties: [ME, OPERATOR], signatories, stakeholders: signatories, consuming: false, children: [],
+});
+
 function honest(o: Over = {}): CantonTransaction {
   const credit = o.credit ?? [holding('10', ME, PAYOUT), holding('11', OPERATOR, FEE)];
   const batch: TransactionNode = {
@@ -112,8 +122,14 @@ function honest(o: Over = {}): CantonTransaction {
     nodeId: '4', kind: 'exercise', contractId: '00give', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Holding:CnrxHolding`, choice: 'Archive',
     chosenValue: v.record({}), actingParties: [ADMIN, OWNER], signatories: [ADMIN, OWNER], stakeholders: [ADMIN, OWNER], consuming: true, children: [],
   };
-  const fetchEntry: TransactionNode = { nodeId: '1', kind: 'fetch', contractId: '00en', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, actingParties: [ME], signatories: [OPERATOR, ME], stakeholders: [OPERATOR, ME] };
-  const receipt: TransactionNode = { nodeId: '2', kind: 'create', contractId: '00ra', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Allocation:CnrxAllocationV2`, argument: v.record({}), signatories: [ADMIN, ME], stakeholders: [ADMIN, ME] };
+  // assertFillerEntry: the party reads its entry through FillerRegistryEntry_PublicFetch, `controller reader`.
+  const fetchEntry: TransactionNode = {
+    nodeId: '1', kind: 'exercise', contractId: '00en', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch',
+    chosenValue: v.record({ reader: v.party(ME) }), actingParties: [ME], signatories: [OPERATOR, ME], stakeholders: [OPERATOR, ME], consuming: false, children: [],
+  };
+  // allocateVia: the party's receipt allocation, created by the registry's factory with the party as its actor.
+  const receipt: TransactionNode = { nodeId: '5', kind: 'create', contractId: '00ra', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Allocation:CnrxAllocationV2`, argument: v.record({}), signatories: [ADMIN, ME], stakeholders: [ADMIN, ME] };
+  const allocateReceipt: TransactionNode = { ...allocate(o.receiptFactory ?? `${REG_PKG}:Cnrx.Allocation:CnrxAllocationRules`, [ADMIN, G]), nodeId: '2', actingParties: [ME], children: ['5'] };
   const extra = o.extra ?? [];
   const root: ExerciseNode = {
     nodeId: '0', kind: 'exercise', contractId: intent.intentCid, packageName: 'cancore-intent', templateId: intent.templateId, choice: 'SwapIntent_SettleWithProof',
@@ -121,17 +137,9 @@ function honest(o: Over = {}): CantonTransaction {
     actingParties: [ME], signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME], consuming: true, children: ['1', '2', '3', ...extra.map((n) => n.nodeId)],
     ...o.root,
   };
-  const nodes = [root, fetchEntry, receipt, batch, give, ...credit, ...extra];
+  const nodes = [root, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
   return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.noIntent ? [] : [intentContract(o.intentPackage)]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
 }
-
-const OTHER_REG_PKG = 'bc'.repeat(32);
-const OTHER_ADMIN = 'other-admin::1220bb';
-/** A receipt allocation the settle runs on `templateId` with the party's authority (CAN-3352). */
-const allocate = (templateId: string, signatories: string[], interfaceId = `${'99'.repeat(32)}:Splice.Api.Token.AllocationInstructionV2:AllocationFactory`): TransactionNode => ({
-  nodeId: '30', kind: 'exercise', contractId: '00af', packageName: 'registry', templateId, interfaceId,
-  choice: 'AllocationFactory_Allocate', chosenValue: v.record({}), actingParties: [ME, OPERATOR], signatories, stakeholders: signatories, consuming: false, children: [],
-});
 
 const summary = { orderHash: ORDER_HASH, intentCid: '00si', asset: { admin: ADMIN, id: 'CNRX' }, amount: PAYOUT, executeBefore: '1790004200', payee: ME, giveAmount: '100.0', fee: { receiver: OPERATOR, amount: FEE } };
 const prepared = (s: Partial<typeof summary> = {}) => ({ summary: { ...summary, ...s } }) as unknown as PreparedOf<'intent.settle'>;
@@ -264,7 +272,8 @@ describe('intent.settle of a CNRX registry with a guardian G: G accounts for eve
 
   test('TC-SDK-3132-08: a registry that is not cnrx-registry needs no guardian and credits a holding whatever its mark', () => {
     const other = settleWith({ guardian: undefined, factory: 'Other.Rules:Rules', holding: 'Other.Holding:Holding' });
-    expect(() => other(prepared(), [honest({ credit: credit(marked(v.text(G_PRIME)), 'Other.Holding:Holding') })])).not.toThrow();
+    const factory = `${REG_PKG}:Other.Rules:Rules`;
+    expect(() => other(prepared(), [honest({ credit: credit(marked(v.text(G_PRIME)), 'Other.Holding:Holding'), batchTemplate: factory, receiptFactory: factory })])).not.toThrow();
   });
 });
 
@@ -281,5 +290,89 @@ describe('intent.settle of a registry whose holdings live in a package of their 
 
   test('TC-SDK-3301-02: a holding of the app package is no payout of a registry that keeps holdings apart', () => {
     refused(() => checkSplit(prepared(), [honest({ credit: credited(REG_PKG) })]), /credited 0, not 99\.7008973081/);
+  });
+});
+
+describe('intent.settle: the party’s authority reaches only its entry’s fetch and the pinned registry’s factories (BUG-1906)', () => {
+  const ATTACKER = 'mallory::1220dd';
+  /** What a rogue root runs after the batch: `extra`, children of the settle. */
+  const after = (...extra: TransactionNode[]) => honest({ extra });
+  const spendPayout: TransactionNode = {
+    nodeId: '41', kind: 'exercise', contractId: 'h-10', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Holding:CnrxHolding`, choice: 'Archive',
+    chosenValue: v.record({}), actingParties: [ADMIN, ME, G], signatories: [ADMIN, ME, G], stakeholders: [ADMIN, ME, G], consuming: true, children: [],
+  };
+  const toAttacker = { ...holding('42', ATTACKER, PAYOUT), signatories: [ADMIN, ATTACKER, G] };
+
+  test('BUG-1906: the honest settle — entry fetch, receipt allocation, batch — passes', () => {
+    expect(() => check(prepared(), [honest()])).not.toThrow();
+  });
+
+  test('BUG-1906: a transfer of the fresh payout to another party, run as the party on the pinned registry’s factory, is refused', () => {
+    const transfer: TransactionNode = {
+      nodeId: '40', kind: 'exercise', contractId: '00rules', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Rules:CnrxRules`,
+      interfaceId: `${'99'.repeat(32)}:Splice.Api.Token.TransferInstructionV1:TransferFactory`, choice: 'TransferFactory_Transfer',
+      chosenValue: v.record({}), actingParties: [ME], signatories: [ADMIN, G], stakeholders: [ADMIN, G], consuming: false, children: ['41', '42'],
+    };
+    refused(() => check(prepared(), [after(transfer, spendPayout, toAttacker)]), /party's authority reaches Cnrx.Rules:CnrxRules.TransferFactory_Transfer/);
+  });
+
+  test('BUG-1906: the fresh payout spent again under the pinned registry’s own allocation factory is not credited', () => {
+    const allocation = { ...allocate(`${REG_PKG}:Cnrx.Allocation:CnrxAllocationRules`, [ADMIN, G]), nodeId: '40', actingParties: [ME], children: ['41', '42'] };
+    refused(() => check(prepared(), [after(allocation, spendPayout, toAttacker)]), /spends h-10, a holding it credits the party/);
+  });
+
+  test('BUG-1906: a contract the party would sign besides the registry’s is refused', () => {
+    const evil: TransactionNode = { nodeId: '40', kind: 'create', contractId: '00evil', packageName: 'evil', templateId: `${'ee'.repeat(32)}:Evil:FullControl`, argument: v.record({}), signatories: [ME, ATTACKER], stakeholders: [ME, ATTACKER] };
+    refused(() => check(prepared(), [after(evil)]), /makes the party sign Evil:FullControl 00evil/);
+  });
+
+  test.each<[string, Partial<ExerciseNode>]>([
+    ['acting as the party', { actingParties: [ME], signatories: [ATTACKER] }],
+    ['on a contract the party signs', { actingParties: [ATTACKER], signatories: [ME, ATTACKER] }],
+    ['a cancore-intent choice other than the entry’s fetch', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_Deactivate', actingParties: [ME], signatories: [OPERATOR, ME] }],
+  ])('BUG-1906: a choice %s outside the registry’s factories is refused', (_name, over) => {
+    const proxy: TransactionNode = {
+      nodeId: '40', kind: 'exercise', contractId: '00proxy', packageName: 'evil', templateId: `${'ee'.repeat(32)}:Evil:Proxy`, choice: 'Proxy_Run',
+      chosenValue: v.record({}), actingParties: [], signatories: [], stakeholders: [ME, ATTACKER], consuming: false, children: [], ...over,
+    };
+    refused(() => check(prepared(), [after(proxy)]), /party's authority reaches/);
+  });
+
+  test('BUG-1906: the party’s authority in a choice below a choice that does not carry it is still found', () => {
+    const outer: TransactionNode = {
+      nodeId: '40', kind: 'exercise', contractId: '00book', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.SwapIntent:FillBook`, choice: 'FillBook_RecordWithCutoff',
+      chosenValue: v.record({}), actingParties: [OPERATOR], signatories: [OPERATOR], stakeholders: [OPERATOR], consuming: true, children: ['41'],
+    };
+    const evil: TransactionNode = { nodeId: '41', kind: 'create', contractId: '00evil', packageName: 'evil', templateId: `${'ee'.repeat(32)}:Evil:FullControl`, argument: v.record({}), signatories: [ME], stakeholders: [ME] };
+    refused(() => check(prepared(), [after(outer, evil)]), /makes the party sign Evil:FullControl/);
+  });
+
+  test('BUG-1906: a root of a package not named cancore-intent is refused', () => {
+    refused(() => check(prepared(), [honest({ root: { packageName: 'evil-intent' } })]), /the root is evil-intent Intent.SwapIntent:SwapIntent/);
+  });
+});
+
+describe('intent.settle of a registry without a guardian (CC, CBTC): the batch is the registry’s own settlement factory (BUG-1906)', () => {
+  const OTHER_FACTORY = `${REG_PKG}:Other.Rules:Rules`;
+  const other = checkIntentSettle({
+    publicKey: KEY, party: ME, intent, feeBps: 30n, proof, entryCid: '00en',
+    factories: { [ADMIN]: [{ ...(FACTORIES[ADMIN]?.[0] as CantonTransferFactory), guardian: undefined, factory: 'Other.Rules:Rules', holding: 'Other.Holding:Holding' }] },
+  });
+  const otherSettle = (batch: Partial<ExerciseNode>) => {
+    const credit = [holding('10', ME, PAYOUT, false, REG_PKG, null, 'Other.Holding:Holding'), holding('11', OPERATOR, FEE, false, REG_PKG, null, 'Other.Holding:Holding')];
+    const tx = honest({ credit, batchTemplate: OTHER_FACTORY, receiptFactory: OTHER_FACTORY });
+    Object.assign(tx.nodes['3'] as ExerciseNode, { signatories: [ADMIN], ...batch });
+    return tx;
+  };
+
+  test('BUG-1906: the batch on the admin’s factory through the SettlementFactory interface passes', () => {
+    expect(() => other(prepared(), [otherSettle({})])).not.toThrow();
+  });
+
+  test.each<[string, Partial<ExerciseNode>, RegExp]>([
+    ['a batch the admin does not sign', { signatories: [OPERATOR] }, /settlement factory .* lacks the signature of its admin or guardian/],
+    ['a batch not run through the SettlementFactory interface', { interfaceId: undefined }, /does not exercise the SettlementFactory interface/],
+  ])('BUG-1906: %s is refused', (_name, batch, detail) => {
+    refused(() => other(prepared(), [otherSettle(batch)]), detail);
   });
 });
