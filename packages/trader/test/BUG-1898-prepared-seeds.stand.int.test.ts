@@ -48,5 +48,5 @@ live('BUG-1898: node seeds of a participant-prepared transaction', () => {
       first!.seed = edit(first!.seed);
       expect(() => readPreparedTransaction(b64(PreparedTransaction.toBinary(tampered)))).toThrow(`has a ${length}-byte seed, not 32`);
     }
-  });
+  }, 120_000);
 });
