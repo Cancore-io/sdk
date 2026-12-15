@@ -1226,6 +1226,9 @@ describe('BUG-1899: the signers the ledger holds a node to are the ones the disc
     const why = /node 10 runs under other signatories, stakeholders or template than the contract it names/;
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ signatories: [VENUE] })], terms(MAKER)), why);
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ stakeholders: [DEV.utilityOperator] })], terms(MAKER)), why);
+    // As many signers as the contract has, the admin swapped for a party of this allocation.
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ signatories: [DEV.utilityOperator, VENUE] })], terms(MAKER)), why);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ stakeholders: [DEV.utilityOperator, VENUE] })], terms(MAKER)), why);
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ templateId: { ...adminsOwn.templateId!, entityName: 'Drain' } })], terms(MAKER)), why);
   });
   test('BUG-1899 a stranger among the signatories or stakeholders of a node, named nowhere in its argument', async () => {

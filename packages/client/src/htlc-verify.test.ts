@@ -319,16 +319,18 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
   });
 
   test('BUG-1899: a node on an admin\'s or HTLC contract is held to the signers and code its own node names', async () => {
-    const run = (on: ReturnType<typeof createOf>, over: Partial<{ packageId: string; signatories: string[] }> = {}) => node('x', {
+    const run = (on: ReturnType<typeof createOf>, over: Partial<{ packageId: string; signatories: string[]; entityName: string }> = {}) => node('x', {
       oneofKind: 'exercise',
       exercise: {
-        lfVersion: '2.1', contractId: on.contractId, packageName: on.packageName, templateId: { ...on.templateId!, packageId: over.packageId ?? on.templateId!.packageId },
+        lfVersion: '2.1', contractId: on.contractId, packageName: on.packageName, templateId: { ...on.templateId!, packageId: over.packageId ?? on.templateId!.packageId, entityName: over.entityName ?? on.templateId!.entityName },
         signatories: over.signatories ?? on.signatories, stakeholders: on.stakeholders, actingParties: [ESCROW], choiceId: 'Poke', chosenValue: v.record({}),
         consuming: false, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
       },
     });
     const dsos = createOf('e5'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]);
     await refused([await accept({}, { extraChildren: [run(dsos, { signatories: [MALLORY] })], extraInputs: [dsos] })],
+      /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    await refused([await accept({}, { extraChildren: [run(dsos, { entityName: 'Drain' })], extraInputs: [dsos] })],
       /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
     const htlc = createOf('e6'.repeat(34), HTLC_PACKAGE.name, HTLC_PACKAGE.id, 'HTLC.HTLC', 'HTLC', v.record({}), [ESCROW]);
     await refused([await accept({}, { extraChildren: [run(htlc, { packageId: UNTRUSTED_ID })], extraInputs: [htlc] })],
