@@ -1,6 +1,6 @@
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { type Create, type DamlTransaction_Node, PreparedTransaction } from '@canton-network/core-ledger-proto';
-import { acceptTransferLeg, allocationTree, createNode, DEV, exercise, factoryContract, factoryTransferLeg, holding, OFFER_CID, preapprovalContract, preapprovalProposalLeg, prepared, proposalAccept, remade, proposalCreate, selfSendLeg, spend, spendTransfer, v, withdrawTree, type FixtureLeg } from './dvp-prepared.fixture';
+import { acceptTransferLeg, allocationTree, createNode, DEV, exercise, factoryContract, factoryTransferLeg, holding, node, OFFER_CID, preapprovalContract, preapprovalProposalLeg, prepared, proposalAccept, remade, proposalCreate, selfSendLeg, spend, spendTransfer, v, withdrawTree, type FixtureLeg } from './dvp-prepared.fixture';
 import { DEFAULT_INSTRUMENT_ADMINS, DEFAULT_VENUES, instrumentKey, mergeLists, networkOf } from './dvp-admins';
 import { DEFAULT_TRUSTED_PACKAGES, UnverifiedTransactionError, verifyAcceptPrepared, verifyConsolidatePrepared, verifyDvpPrepared, verifyFeePrepared, verifyPreapprovalSetupPrepared, verifySelfSendPrepared, verifySendPrepared, type AcceptTerms, type ConsolidateTerms, type DvpOperation, type DvpTerms, type PreapprovalSetupTerms, type SelfSendTerms, type SendTerms } from './dvp-verify';
 
@@ -1235,5 +1235,28 @@ describe('BUG-1899: the signers the ledger holds a node to are the ones the disc
     const watched = { ...adminsOwn, stakeholders: [...adminsOwn.signatories, THIEF] };
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [spend(id(0), watched, VENUE)], inputs: [watched] }))], terms(MAKER)), /node 10 involves thief/);
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [createNode(id(0), { ...watched, contractId: 'cd'.repeat(34) })] }))], terms(MAKER)), /node 10 involves thief/);
+    const observed = (id: (n: number) => string) => ({ ...exercise({ ...commandOf(spend('x', adminsOwn, VENUE)), choiceObservers: [THIEF] }), nodeId: id(0) });
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [observed(id)], inputs: [adminsOwn] }))], terms(MAKER)), /node 10 involves thief/);
+  });
+  test('BUG-1899 a choice on a contract created earlier in the same transaction is held to that contract', async () => {
+    const made = { ...adminsOwn, contractId: 'ce'.repeat(34) };
+    const madeThenRun = (over: Partial<ReturnType<typeof commandOf>>) => allocation(() => {}, (id) => ({ nodes: [createNode(id(0), made), actOn(id(1), { contractId: made.contractId, ...over })] }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await madeThenRun({})], terms(MAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await madeThenRun({ signatories: [VENUE] })], terms(MAKER)), /node 11 runs under other signatories, stakeholders or template/);
+  });
+  test('BUG-1899 a choice on a contract the transaction neither discloses nor creates', async () => {
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [actOn(id(0))] }))], terms(MAKER)), /node 10 runs on a contract the transaction does not disclose/);
+  });
+  test('BUG-1899 a read that changes nothing may name a party outside the trade, and is still held to the contract it reads', async () => {
+    const ISSUER = 'credential-issuer::1220';
+    const credential = { ...adminsOwn, contractId: 'cf'.repeat(34), signatories: [ISSUER, MAKER], stakeholders: [ISSUER, MAKER] };
+    const read = (over: Partial<ReturnType<typeof commandOf>> = {}) => allocation(() => {}, (id) => ({ nodes: [{ ...exercise({ ...commandOf(spend('x', credential, DEV.utilityOperator)), choiceId: 'Credential_Get', consuming: false, ...over }), nodeId: id(0) }], inputs: [credential] }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await read()], terms(MAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ consuming: true })], terms(MAKER)), /node 10 involves credential-issuer/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ signatories: [ISSUER] })], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ stakeholders: [ISSUER, MAKER, ''] })], terms(MAKER)), /node 10 involves an empty party/);
+    const fetchOf = (signatories: string[]) => allocation(() => {}, (id) => ({ nodes: [node(id(0), { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: credential.contractId, packageName: credential.packageName, templateId: credential.templateId, signatories, stakeholders: credential.stakeholders, actingParties: [DEV.utilityOperator], byKey: false } })], inputs: [credential] }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf(credential.signatories)], terms(MAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf([ISSUER])], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
   });
 });

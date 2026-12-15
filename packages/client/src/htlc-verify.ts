@@ -234,7 +234,9 @@ function checkAcceptTree(
   const htlc = checkCreatedHtlcContract(created, params, what, terms, refuse);
 
   // The parties of the proposal, and those of the admin's own contracts the accept re-escrows through.
-  const adminContracts = [...inputs.values(), ...created.values()].filter((c) => c.signatories.some((p) => terms.admins.includes(p)));
+  // Only contracts a node runs on: one disclosed and never touched is the API's word alone.
+  const used = new Set([...nodes.values()].map((n) => contractOf(nodeType(n)!)));
+  const adminContracts = [...[...inputs].filter(([cid]) => used.has(cid)).map(([, c]) => c), ...created.values()].filter((c) => c.signatories.some((p) => terms.admins.includes(p)));
   const allowed = new Set([
     terms.party, ...terms.admins, ...[...params.values()].flatMap((v) => partiesOf(v)),
     ...adminContracts.flatMap((c) => [...c.signatories, ...c.stakeholders]),
@@ -253,9 +255,9 @@ function checkAcceptNodeOrigin(node: { nodeId: string } & Parameters<typeof node
   if (type.oneofKind === 'exercise' && type.exercise.actingParties.includes(terms.party)) refuse(`this account acts below the accept, in node ${node.nodeId}`);
 }
 
-/** An exercise runs the code of its own node's package, under the signatories its node names: both are held, not only the contract's. */
+/** An exercise or fetch runs the code of its own node's package, under the signatories its node names: both are held, not only the contract's. */
 function runsTrustedCode(type: NonNullable<ReturnType<typeof nodeType>>, on: Create, terms: AcceptCounterTerms): boolean {
-  const command = type.oneofKind === 'exercise' ? type.exercise : undefined;
+  const command = type.oneofKind === 'exercise' ? type.exercise : type.oneofKind === 'fetch' ? type.fetch : undefined;
   if (isHtlcCode(on, terms) && (!command || isHtlcCode(command, terms))) return true;
   return command ? sameTemplate(on, command) && signedBy(on, command, terms.admins) : on.signatories.some((p) => terms.admins.includes(p));
 }

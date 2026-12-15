@@ -417,9 +417,15 @@ and refuses on any difference. It then walks the whole decoded tree, not just it
 - in an allocation, no node may create a holding owned by anyone but this account; what is
   locked is at most the leg's amount, of the leg's instrument and nothing else; every holding spent is this account's and disclosed; no
   more of an instrument is spent than the leg locks; and no party appears in any created
-  contract or choice argument but this account, the venue, the leg's receiver and the
+  contract, choice argument, or the signatories, stakeholders, actors or choice observers of a
+  node that changes the ledger, but this account, the venue, the leg's receiver and the
   registry's own parties (the factory's signatories and stakeholders) — a transfer, lock or
-  instruction for anyone else is refused;
+  instruction for anyone else is refused. A read that changes nothing (a fetch, or a
+  non-consuming choice with only such reads below it) may name another party, a registry's
+  credential issuer say;
+- every exercise and fetch names a contract the transaction discloses or creates, and runs
+  under that contract's template, signatories and stakeholders: the ledger holds a choice to
+  what its node says, so a node that names other signers than its disclosed contract is refused;
 - every deadline in it (the proposal's expiry, the allocation's `allocateBefore` and
   `settleBefore`) lies between now (less five minutes of clock skew) and
   `maxSettlementWindowMs` ahead (default 3 hours), and `requestedAt` within that window before

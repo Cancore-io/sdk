@@ -336,4 +336,24 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
     await refused([await accept({}, { extraChildren: [run(htlc, { packageId: UNTRUSTED_ID })], extraInputs: [htlc] })],
       /node 2 runs on a HTLC that is neither the HTLC package's nor the instrument admin's/);
   });
+
+  test('BUG-1899: a fetch is held to its own node, and a disclosed contract no node runs on widens nothing', async () => {
+    const dsos = createOf('e7'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]);
+    const read = (over: { signatories?: string[]; entityName?: string } = {}) => node('x', {
+      oneofKind: 'fetch',
+      fetch: { lfVersion: '2.1', contractId: dsos.contractId, packageName: dsos.packageName, templateId: { ...dsos.templateId!, entityName: over.entityName ?? dsos.templateId!.entityName }, signatories: over.signatories ?? dsos.signatories, stakeholders: dsos.stakeholders, actingParties: [ESCROW], byKey: false },
+    });
+    await refused([await accept({}, { extraChildren: [read({ signatories: [MALLORY] })], extraInputs: [dsos] })], /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    await refused([await accept({}, { extraChildren: [read({ entityName: 'Drain' })], extraInputs: [dsos] })], /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    const THIEF = 'thief::1220';
+    const pay = node('x', {
+      oneofKind: 'exercise',
+      exercise: {
+        lfVersion: '2.1', contractId: dsos.contractId, packageName: dsos.packageName, templateId: dsos.templateId, signatories: dsos.signatories, stakeholders: dsos.stakeholders,
+        actingParties: [ESCROW], choiceId: 'Pay', chosenValue: v.record({ to: v.party(THIEF) }), consuming: true, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
+      },
+    });
+    const unused = { ...createOf('e8'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]), stakeholders: [DEV.dso, THIEF] };
+    await refused([await accept({}, { extraChildren: [pay], extraInputs: [dsos, unused] })], /node 2 involves thief/);
+  });
 });
