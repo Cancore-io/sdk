@@ -403,7 +403,8 @@ export interface WalletOperations {
    * and this is exactly the call it always was.
    *
    * An intent operation needs `intentPolicy` (CAN-3340): its legs are verified
-   * against it before `confirm` is asked.
+   * against it before `confirm` is asked. A policy given with any other `type`, or
+   * whose `roots` leave out the operation's, is refused before the prepare.
    */
   execute<TResult = unknown>(
     signer: HashSigner,
@@ -484,10 +485,11 @@ export function createWalletOperations(request: WalletRequest, polling?: Outcome
       confirm?: OperationConfirm,
       intentPolicy?: IntentSigningPolicy,
     ): Promise<TResult> {
+      const policy = intentPolicyFor(type, intentPolicy);
       const prepared = await prepare(type, params);
       // Before the screen: a user is not asked to confirm what will not be signed.
       assertOperationLegs(prepared.legs, type);
-      verifyIntentLegs(prepared.legs, intentPolicyFor(type, intentPolicy));
+      verifyIntentLegs(prepared.legs, policy);
       if (confirm && !(await confirm(prepared.legs, prepared.meta))) {
         throw new OperationDeclinedError();
       }

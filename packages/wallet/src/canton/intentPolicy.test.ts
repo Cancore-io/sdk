@@ -603,7 +603,7 @@ describe('BUG-1905: a given intent signing policy is never dropped', () => {
     await expect(signLegs(key, [open], { operation: 'intent.open', intentPolicy: policy(AMULET, { roots: ['open', 'withdraw'] }) })).resolves.toHaveLength(1);
   });
 
-  test('TC-SDK-1905-05: execute with a policy refuses before confirm and submit when the operation is not an intent one or a root is left out', async () => {
+  test('TC-SDK-1905-05: execute with a policy refuses before the prepare when the operation is not an intent one or a root is left out', async () => {
     const leg = await openLeg(rogueRoot);
     const calls: string[] = [];
     const request: WalletRequest = async <T>(endpoint: string) => {
@@ -615,7 +615,7 @@ describe('BUG-1905: a given intent signing policy is never dropped', () => {
     const ops = createWalletOperations(request);
     await expect(ops.execute(key, 'intent.renew', {}, confirm, policy(AMULET))).rejects.toThrow(UnexpectedLegError);
     await expect(ops.execute(key, 'intent.refund', {}, confirm, policy(AMULET, { roots: ['open'] }))).rejects.toThrow(UnexpectedLegError);
-    expect(calls).toEqual(['/wallet/operations/prepare', '/wallet/operations/prepare']);
+    expect(calls).toEqual([]);
     expect(confirm).not.toHaveBeenCalled();
     expect(key.signPreparedHash).not.toHaveBeenCalled();
   });

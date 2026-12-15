@@ -24,6 +24,7 @@ live('BUG-1905: an intent signing policy over a participant-prepared transaction
     );
     const [synchronizer] = connectedSynchronizers;
     if (!synchronizer) throw new Error(`the operator ${operator} is connected to no synchronizer`);
+    // A create node and an exercise node as two roots, none an intent choice; the pin's factory id is never fetched.
     const createAndArchive = {
       CreateAndExerciseCommand: {
         templateId: PIN,
@@ -44,6 +45,7 @@ live('BUG-1905: an intent signing policy over a participant-prepared transaction
     const intentPolicy: IntentSigningPolicy = { owner: operator, admin };
 
     await expect(signLegs(key, [leg], { intentPolicy })).rejects.toThrow(IntentTransactionRefusedError);
+    await expect(signLegs(key, [leg], { intentPolicy })).rejects.toThrow(/expected one root action|root is not a choice of an allowed cancore-intent package/);
     await expect(signLegs(key, [leg], { operation: 'intent.renew', intentPolicy })).rejects.toThrow(UnexpectedLegError);
     await expect(signLegs(key, [{ legId: leg.legId, kind: leg.kind, hash: leg.hash }], { intentPolicy })).rejects.toThrow(UnexpectedLegError);
     expect(key.signPreparedHash).not.toHaveBeenCalled();
