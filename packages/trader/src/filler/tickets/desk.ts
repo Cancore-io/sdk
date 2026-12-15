@@ -104,7 +104,7 @@ type Outgoing = { action: 'intent' | 'receipt' | 'decline'; message: TicketActio
 
 const SENT_FROM: Readonly<Record<Outgoing['action'], readonly TicketState[]>> = { intent: ['intent-sent', 'intent-acked'], receipt: ['receipted'], decline: ['declined'] };
 /** `out` is the unsent message of the attempt's current state: an answer for a state the attempt left (another replica moved it) touches nothing (T-22). */
-const isCurrentUnsent = (record: TicketRecord | undefined, out: Outgoing): record is TicketRecord => record !== undefined && record.sentAtMs === undefined && SENT_FROM[out.action].includes(record.state) && record[out.action]?.id === out.message.id;
+const isCurrentUnsent = (record: TicketRecord, out: Outgoing): boolean => record.sentAtMs === undefined && SENT_FROM[out.action].includes(record.state) && record[out.action]?.id === out.message.id;
 
 /** `validUntil` of an issued ticket, unix ms; 0 when it does not parse (then nothing is sent). */
 function validUntilMs(issued: TicketIssued | undefined): number {
@@ -497,7 +497,7 @@ export class TicketDesk {
     const message = (await this.options.protocol.seal({ ...content, id: this.options.nextId() } as never)) as TicketAction['message'];
     const stored = await this.options.store.withOrder(orderHash, async (tx) => {
       const record = await tx.getTicket(attempt);
-      if (!isCurrentUnsent(record, out)) return false;
+      if (!record || !isCurrentUnsent(record, out)) return false;
       await tx.putTicket({ ...record, [out.action]: message, updatedAtMs: await this.options.store.now() });
       return true;
     });
@@ -508,7 +508,7 @@ export class TicketDesk {
   private async markSent(orderHash: Hex, attempt: number, out: Outgoing, unsent: boolean): Promise<boolean> {
     return this.options.store.withOrder(orderHash, async (tx) => {
       const record = await tx.getTicket(attempt);
-      if (!isCurrentUnsent(record, out)) return false;
+      if (!record || !isCurrentUnsent(record, out)) return false;
       await tx.putTicket({ ...record, sentAtMs: this.options.clock.now(), ...(unsent ? { unsent: true as const } : {}), updatedAtMs: await this.options.store.now() });
       return true;
     });
