@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: Apache-2.0
  * Modified by Cancore: rewritten synchronous on @noble/hashes; int64 encoded from its exact decimal;
  * an exercise node without a seed is an error; a node reached twice is an error; a node seed is checked
- * (32 bytes; one on every create and exercise node hashed, none on any other node); a contract id is lower-case hex.
+ * (32 bytes; one on every create and exercise node hashed, none on any other node); a contract id is lower-case hex;
+ * unknown protobuf fields, fields scheme V2 does not cover, an LF version other than 2.1 and a node no root reaches are
+ * errors; nodes and nesting are bounded as in @canton-network/core-tx-hashing 1.3.
  */
 /**
  * Canton's hashes the node recomputes before it signs (interactive submission
@@ -41,8 +43,21 @@ import { utf8ToBytes } from '@noble/hashes/utils.js';
 /** `HashPurpose.PreparedSubmission` = 48, as int32BE. */
 const PREPARED_TRANSACTION_PURPOSE = Uint8Array.of(0, 0, 0, 48);
 const NODE_ENCODING_VERSION = 1;
+const LF_VERSION = '2.1';
+/**
+ * `DEFAULT_LIMITS` of @canton-network/core-tx-hashing 1.3: a participant prepares nothing larger, and they bound the
+ * recursion below, so a crafted transaction is refused instead of overflowing the stack.
+ */
+const MAX_NODES = 10_000;
+const MAX_NODE_DEPTH = 100;
+const MAX_VALUE_DEPTH = 101;
 
 export function concat(...parts: Array<Uint8Array | number>): Uint8Array {
+  return concatAll(parts);
+}
+
+/** `concat` of an array: a long list spread into call arguments overflows the stack. */
+function concatAll(parts: ReadonlyArray<Uint8Array | number>): Uint8Array {
   const arrays = parts.map((p) => (typeof p === 'number' ? Uint8Array.of(p) : p));
   const out = new Uint8Array(arrays.reduce((n, a) => n + a.length, 0));
   let at = 0;
@@ -80,12 +95,14 @@ function hexBytes(value = ''): Uint8Array {
 const optional = <T>(value: T | undefined | null, encode: (v: T) => Uint8Array): Uint8Array =>
   value === undefined || value === null ? Uint8Array.of(0) : concat(1, encode(value));
 const repeated = <T>(values: readonly T[] | undefined, encode: (v: T) => Uint8Array): Uint8Array =>
-  concat(int32(values?.length ?? 0), ...(values ?? []).map(encode));
+  concatAll([int32(values?.length ?? 0), ...(values ?? []).map(encode)]);
 
 const identifier = (id: Identifier | undefined): Uint8Array =>
   concat(text(id?.packageId), repeated((id?.moduleName ?? '').split('.'), text), repeated((id?.entityName ?? '').split('.'), text));
 
-function value(v: Value | undefined): Uint8Array {
+function value(v: Value | undefined, depth = 1): Uint8Array {
+  if (depth > MAX_VALUE_DEPTH) throw new TypeError(`a value is nested deeper than ${MAX_VALUE_DEPTH} levels`);
+  const inner = (child: Value | undefined): Uint8Array => value(child, depth + 1);
   const sum = v?.sum;
   switch (sum?.oneofKind) {
     case 'unit':
@@ -107,19 +124,19 @@ function value(v: Value | undefined): Uint8Array {
     case 'contractId':
       return concat(8, hexBytes(sum.contractId));
     case 'optional':
-      return concat(9, optional(sum.optional.value, value));
+      return concat(9, optional(sum.optional.value, inner));
     case 'list':
-      return concat(10, repeated(sum.list.elements, value));
+      return concat(10, repeated(sum.list.elements, inner));
     case 'textMap':
-      return concat(11, repeated(sum.textMap.entries, (e) => concat(text(e.key), value(e.value))));
+      return concat(11, repeated(sum.textMap.entries, (e) => concat(text(e.key), inner(e.value))));
     case 'record':
-      return concat(12, optional(sum.record.recordId, identifier), repeated(sum.record.fields, (f) => concat(optional(f.label, text), value(f.value))));
+      return concat(12, optional(sum.record.recordId, identifier), repeated(sum.record.fields, (f) => concat(optional(f.label, text), inner(f.value))));
     case 'variant':
-      return concat(13, optional(sum.variant.variantId, identifier), text(sum.variant.constructor), value(sum.variant.value));
+      return concat(13, optional(sum.variant.variantId, identifier), text(sum.variant.constructor), inner(sum.variant.value));
     case 'enum':
       return concat(14, optional(sum.enum.enumId, identifier), text(sum.enum.constructor));
     case 'genMap':
-      return concat(15, repeated(sum.genMap.entries, (e) => concat(value(e.key), value(e.value))));
+      return concat(15, repeated(sum.genMap.entries, (e) => concat(inner(e.key), inner(e.value))));
     default:
       throw new TypeError(`unsupported value ${String(sum?.oneofKind)}`);
   }
@@ -153,7 +170,21 @@ function checkedSeeds(nodeSeeds: readonly DamlTransaction_NodeSeed[], nodes: Nod
   return seeds;
 }
 
+/** What scheme V2 leaves out of the hash could be changed after signing, so it is refused, not dropped. */
+const notCovered = (what: string, where: string): TypeError => new TypeError(`${where}: ${what} is not covered by hashing scheme V2`);
+
+function checkLfVersion(lfVersion: string, where: string): void {
+  if (lfVersion !== LF_VERSION) throw new TypeError(`${where}: hashing scheme V2 hashes LF version ${LF_VERSION} only, not ${JSON.stringify(lfVersion)}`);
+}
+
+function checkNoKey(node: Exercise | Fetch, where: string): void {
+  if (node.key !== undefined) throw notCovered('a contract key', where);
+  if (node.byKey) throw notCovered('byKey', where);
+}
+
 function createNode(create: Create, nodeId: string, seeds: Seeds): Uint8Array {
+  checkLfVersion(create.lfVersion, `node ${nodeId}`);
+  if (create.key !== undefined) throw notCovered('a contract key', `node ${nodeId}`);
   return concat(
     NODE_ENCODING_VERSION,
     text(create.lfVersion),
@@ -168,9 +199,12 @@ function createNode(create: Create, nodeId: string, seeds: Seeds): Uint8Array {
   );
 }
 
-function exerciseNode(exercise: Exercise, nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<string>): Uint8Array {
+function exerciseNode(exercise: Exercise, nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<string>, depth: number): Uint8Array {
   const seed = seeds.get(nodeId);
   if (!seed) throw new TypeError(`exercise node ${nodeId} has no seed`);
+  checkLfVersion(exercise.lfVersion, `node ${nodeId}`);
+  checkNoKey(exercise, `node ${nodeId}`);
+  if (exercise.externalCallResults.length > 0) throw notCovered('external call results', `node ${nodeId}`);
   return concat(
     NODE_ENCODING_VERSION,
     text(exercise.lfVersion),
@@ -188,11 +222,13 @@ function exerciseNode(exercise: Exercise, nodeId: string, nodes: Nodes, seeds: S
     bool(exercise.consuming),
     optional(exercise.exerciseResult, value),
     repeated(exercise.choiceObservers, text),
-    repeated(exercise.children, (child) => nodeHash(child, nodes, seeds, reached)),
+    repeated(exercise.children, (child) => nodeHash(child, nodes, seeds, reached, depth + 1)),
   );
 }
 
-function fetchNode(fetch: Fetch): Uint8Array {
+function fetchNode(fetch: Fetch, nodeId: string): Uint8Array {
+  checkLfVersion(fetch.lfVersion, `node ${nodeId}`);
+  checkNoKey(fetch, `node ${nodeId}`);
   return concat(
     NODE_ENCODING_VERSION,
     text(fetch.lfVersion),
@@ -207,8 +243,9 @@ function fetchNode(fetch: Fetch): Uint8Array {
   );
 }
 
-function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<string>): Uint8Array {
+function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<string>, depth: number): Uint8Array {
   if (reached.has(nodeId)) throw new TypeError(`node ${nodeId} is reached twice`);
+  if (depth > MAX_NODE_DEPTH) throw new TypeError(`nodes are nested deeper than ${MAX_NODE_DEPTH} levels`);
   reached.add(nodeId);
   const node = nodes.get(nodeId);
   if (!node) throw new TypeError(`node ${nodeId} is not in the transaction`);
@@ -219,11 +256,11 @@ function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<strin
       if (!seeds.has(nodeId)) throw new TypeError(`create node ${nodeId} has no seed`);
       return sha256(createNode(type.create, nodeId, seeds));
     case 'exercise':
-      return sha256(exerciseNode(type.exercise, nodeId, nodes, seeds, reached));
+      return sha256(exerciseNode(type.exercise, nodeId, nodes, seeds, reached, depth));
     case 'fetch':
-      return sha256(fetchNode(type.fetch));
+      return sha256(fetchNode(type.fetch, nodeId));
     case 'rollback':
-      return sha256(concat(NODE_ENCODING_VERSION, 3, repeated(type.rollback.children, (child) => nodeHash(child, nodes, seeds, reached))));
+      return sha256(concat(NODE_ENCODING_VERSION, 3, repeated(type.rollback.children, (child) => nodeHash(child, nodes, seeds, reached, depth + 1))));
     default:
       throw new TypeError(`node ${nodeId}: unsupported node type`);
   }
@@ -236,6 +273,7 @@ const inputContract = (c: Metadata_InputContract): Uint8Array => {
 
 function metadataHash(m: Metadata | undefined): Uint8Array {
   if (!m) throw new TypeError('no metadata');
+  if (m.maxRecordTime !== undefined) throw notCovered('maxRecordTime', 'metadata');
   const encoded = concat(
     1,
     repeated(m.submitterInfo?.actAs, text),
@@ -253,11 +291,16 @@ function metadataHash(m: Metadata | undefined): Uint8Array {
 
 function transactionHash(t: DamlTransaction | undefined): Uint8Array {
   if (!t) throw new TypeError('no transaction');
+  checkLfVersion(t.version, 'transaction');
+  if (t.roots.length === 0) throw new TypeError('the transaction has no roots');
+  if (t.nodes.length > MAX_NODES) throw new TypeError(`the transaction has ${t.nodes.length} nodes, more than ${MAX_NODES}`);
   const nodes = new Map(t.nodes.map((n) => [n.nodeId, n] as const));
   if (nodes.size !== t.nodes.length) throw new TypeError('a node id appears twice');
   const seeds = checkedSeeds(t.nodeSeeds, nodes);
   const reached = new Set<string>();
-  const encoded = concat(text(t.version), repeated(t.roots, (root) => nodeHash(root, nodes, seeds, reached)));
+  const encoded = concat(text(t.version), repeated(t.roots, (root) => nodeHash(root, nodes, seeds, reached, 1)));
+  // A node no root reaches is not hashed, yet a view of the transaction would show it.
+  if (reached.size !== nodes.size) throw new TypeError(`node ${t.nodes.find((n) => !reached.has(n.nodeId))!.nodeId} is not reachable from any root`);
   return sha256(concat(PREPARED_TRANSACTION_PURPOSE, encoded));
 }
 
@@ -277,7 +320,7 @@ export function multiHashInput(hashes: readonly Uint8Array[]): Uint8Array {
     }
     return a.length - b.length;
   });
-  return concat(int32(sorted.length), ...sorted.flatMap((h) => [int32(h.length), h]));
+  return concatAll([int32(sorted.length), ...sorted.flatMap((h) => [int32(h.length), h])]);
 }
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -306,5 +349,5 @@ export function fromBase64(b64: string): Uint8Array {
   return out;
 }
 
-/** A base64 prepared transaction, decoded. */
-export const decodePreparedTransaction = (b64: string): PreparedTransaction => PreparedTransaction.fromBinary(fromBase64(b64));
+/** A base64 prepared transaction, decoded. A field this schema does not know would be signed unseen: an error. */
+export const decodePreparedTransaction = (b64: string): PreparedTransaction => PreparedTransaction.fromBinary(fromBase64(b64), { readUnknownField: 'throw' });

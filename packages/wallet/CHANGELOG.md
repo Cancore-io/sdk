@@ -1,5 +1,18 @@
 # Changelog — `@cancore/wallet`
 
+## 0.4.16
+
+### Security — a prepared transaction is hashed whole or refused (BUG-1903)
+
+- `decodePreparedTransaction` refuses a protobuf field the schema does not know: it was dropped, so it could ride
+  along under an honest hash.
+- `hashPreparedTransactionV2` refuses what hashing scheme V2 does not hash: `metadata.maxRecordTime`, a contract key on
+  a create, an exercise, a fetch or an input contract, `byKey`, external call results, an LF version other than 2.1,
+  a transaction with no roots and a node no root reaches. Digital Asset's `@canton-network/core-tx-hashing` 1.3
+  refuses the same; a transaction a Canton participant prepares carries none of them.
+- More than 10 000 nodes, nodes nested deeper than 100 levels and a value nested deeper than 101 levels are refused
+  (the library's default limits), and a long list no longer overflows the stack while it is encoded.
+
 ## 0.4.15
 
 ### Security — a node seed of a prepared transaction is checked before it is hashed (BUG-1898)
