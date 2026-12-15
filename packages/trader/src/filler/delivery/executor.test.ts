@@ -3,7 +3,7 @@ import { CANCORE_ROUTER_ABI } from '@cancore/contracts';
 import { ChainClient, ChainReadError, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import type { FillerEvent, GasSpentEvent, StageEvent } from '../events';
-import type { TicketRecord } from '../store';
+import type { FillerStore, TicketRecord } from '../store';
 import {
   createRecordingEventSink,
   createRecordingLogger,
@@ -1351,29 +1351,46 @@ describe('delivery finality through Executor', () => {
 /**
  * The first read of a block's header by number goes wrong, every later read is real: `missing` fails as `rawBlock`
  * fails on a node that answers `null` for a block it does not have yet (a lagging node behind a load balancer,
- * CAN-2776); `other-fork` answers a header of another block at that height, as a node on another fork does.
+ * CAN-2776); `other-fork` answers a header of another block at that height, as a node on another fork does;
+ * `store-write` reads the header and fails the store write that follows it, the write of the inclusion proof.
  */
-function lagOnce(fault: 'missing' | 'other-fork' = 'missing'): { missed: () => number } {
+function lagOnce(fault: 'missing' | 'other-fork' | 'store-write' = 'missing', store?: FillerStore): { missed: () => number } {
   const real = TransactionDriver.prototype.rawBlock;
   let missed = 0;
+  let armed = false;
   jest.spyOn(TransactionDriver.prototype, 'rawBlock').mockImplementation(async function (this: TransactionDriver, at) {
-    if (missed > 0 || typeof at !== 'bigint') return real.call(this, at);
+    if (missed > 0 || armed || typeof at !== 'bigint') return real.call(this, at);
+    if (fault === 'store-write') {
+      armed = true;
+      return real.call(this, at);
+    }
     missed += 1;
     if (fault === 'missing') throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
     return { ...(await real.call(this, at)), hash: `0x${'ee'.repeat(32)}` };
   });
+  if (store) {
+    const write = store.withOrder.bind(store);
+    jest.spyOn(store, 'withOrder').mockImplementation(((orderHash, fn) => {
+      if (!armed || missed > 0) return write(orderHash, fn);
+      missed += 1;
+      return Promise.reject(new Error('store unavailable'));
+    }) as FillerStore['withOrder']);
+  }
   return { missed: () => missed };
 }
 
 describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () => {
   afterEach(() => jest.restoreAllMocks());
 
-  test('BUG-1900-01: the fill block missing on the node once: the next look stores the inclusion proof and received, and the fill confirms with them', async () => {
+  test.each([
+    ['BUG-1900-01', 'the fill block missing on the node once', 'missing'],
+    ['BUG-1900-04', 'the store write of the inclusion failing once', 'store-write'],
+  ] as const)('%s: %s: the next look stores the inclusion proof and received, and the fill confirms with them', async (_id, _case, fault) => {
     const w = await world();
     const executor = w.executor();
     await executor.start();
     const result = await executor.deliver(w.orderHash, 0);
-    const lag = lagOnce();
+    const lag = lagOnce(fault, w.store);
     await w.tick(1_000);
     expect(lag.missed()).toBe(1);
     await w.tick(1_000);
@@ -1389,7 +1406,10 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
     executor.stop();
   });
 
-  test('BUG-1900-02: N-15 — the sender died before its fill record and the new owner misses the block once: the fill is still recorded, confirmed, filled and handed to settlement', async () => {
+  test.each([
+    ['BUG-1900-02', 'misses the block once', 'missing'],
+    ['BUG-1900-05', 'fails the store write of the inclusion once', 'store-write'],
+  ] as const)('%s: N-15 — the sender died before its fill record and the new owner %s: the fill is still recorded, confirmed, filled and handed to settlement', async (_id, _case, fault) => {
     const w = await world();
     const dead = new TransactionDriver({ chain: DST, client: w.chains.get(DST)!.client, signer: fillSigner, store: w.store, owner: 'r1', leaseTtlMs: 5_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger: w.logger });
     const lease = await dead.acquire();
@@ -1406,7 +1426,7 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
     expect(await b.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', txHash: hash });
     await w.tick(7_000, false);
     expect(w.dst.pendingByHash(hash)).toBeDefined();
-    const lag = lagOnce();
+    const lag = lagOnce(fault, w.store);
     await w.tick(1_000);
     expect(lag.missed()).toBe(1);
     expect(await fillOf(w)).toBeUndefined();
