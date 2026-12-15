@@ -1,5 +1,13 @@
 # Changelog — `@cancore/wallet`
 
+## 0.4.15
+
+### Fixed — two disclosed contracts under one contract id are refused (BUG-1958)
+
+- `transactionView` (and so `readPreparedTransaction`, `verifyPreparedTransaction` and the trader's transaction legs)
+  throws when the metadata discloses two contracts under one contract id. Checks read a disclosed contract by its id,
+  while a Canton participant keeps the last of two under one id, so they could judge a contract the ledger does not run.
+
 ## 0.4.14
 
 ### Fixed — topology transactions of version 31 are read (CAN-3570, BUG-1886)
