@@ -153,7 +153,6 @@ export class RouterEventWatcher {
         rewindTo = log.blockNumber + 1n;
         break;
       }
-      if (log.blockNumber < rewindTo) rewindTo = log.blockNumber;
       this.reported.delete(identity(log));
       this.options.logger.warn('chain: router log removed by a reorg', { chain: client.chain, event: log.name, orderHash: log.orderHash, block: log.blockNumber.toString() });
       await this.options.onUpdate({ kind: 'removed', log });
@@ -197,26 +196,13 @@ export class RouterEventWatcher {
   private async fetch(from: bigint, to: bigint): Promise<{ logs: RouterLog[]; header: BlockHeader }> {
     const { client, router } = this.options;
     const { logs: raw, header } = await client.logs({ address: router, topics: [[...ENTRIES.keys()]] }, from, to);
-    if (!Array.isArray(raw)) throw new ChainReadError(client.chain, 'malformed', 'eth_getLogs did not return an array');
     const logs: RouterLog[] = [];
-    for (const item of raw as unknown[]) {
-      const log = this.routerLog(item, from, to);
-      if (log) logs.push(log);
+    for (const item of raw) {
+      if (item.removed === true) continue;
+      if (typeof item.address !== 'string' || item.address.toLowerCase() !== router.toLowerCase()) continue;
+      logs.push(this.parse(item));
     }
     return { logs: logs.sort((a, b) => (a.blockNumber < b.blockNumber ? -1 : a.blockNumber > b.blockNumber ? 1 : a.logIndex - b.logIndex)), header };
-  }
-
-  /** The router log of one `eth_getLogs` entry over `[from, to]`; undefined for a removed log or another address. */
-  private routerLog(item: unknown, from: bigint, to: bigint): RouterLog | undefined {
-    const { client, router } = this.options;
-    if (typeof item !== 'object' || item === null) throw new ChainReadError(client.chain, 'malformed', 'eth_getLogs returned an entry that is not a log');
-    const entry = item as Record<string, unknown>;
-    if (entry.removed === true) return undefined;
-    if (typeof entry.address !== 'string' || entry.address.toLowerCase() !== router.toLowerCase()) return undefined;
-    const log = this.parse(entry);
-    // A log above `to` has not got its confirmations yet; below `from` it was scanned already.
-    if (log.blockNumber < from || log.blockNumber > to) throw new ChainReadError(client.chain, 'malformed', `eth_getLogs ${from}..${to} returned a log of block ${log.blockNumber}`);
-    return log;
   }
 
   private parse(item: Record<string, unknown>): RouterLog {

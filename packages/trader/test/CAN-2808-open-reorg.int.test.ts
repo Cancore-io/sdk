@@ -340,9 +340,14 @@ live('CAN-2808: V-E2 against reorgs of the open on the stand router', () => {
   /** A second, real node behind the stand: anvil forked from it at `forkBlock`, so it holds nothing above that block. */
   async function laggingNode(forkBlock: bigint, port: number): Promise<{ rpc: EvmRpc; stop: () => void }> {
     const child = spawn('anvil', ['--fork-url', stand.rpcUrlHost, '--fork-block-number', forkBlock.toString(), '--port', String(port), '--chain-id', String(stand.chainId)], { stdio: 'ignore' });
+    let spawnError: Error | undefined;
+    child.on('error', (error) => (spawnError = error));
     const node = { ...httpRpc(`http://127.0.0.1:${port}`), label: 'lagging' };
     try {
-      await waitFor(() => node.request({ method: 'eth_chainId' }).then(() => true, () => undefined), 'the forked anvil');
+      await waitFor(async () => {
+        if (spawnError) throw spawnError;
+        return node.request({ method: 'eth_chainId' }).then(() => true, () => undefined);
+      }, 'the forked anvil');
     } catch (error) {
       child.kill();
       throw error;

@@ -284,16 +284,19 @@ describe('BUG-1907 no router event is lost or reported early', () => {
       return original({ method: 'eth_getLogs', params: [{ ...(request.params![0] as object), toBlock: 'latest' }] });
     }) as typeof chain.request;
     const { watcher, seen } = watch([chain], { confirmations: 3 });
-    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed' });
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', message: expect.stringContaining('eth_getLogs 90..98 returned a log of block 100') });
     expect(seen()).toEqual([]);
   });
 
-  test('a null entry in eth_getLogs is a malformed answer, not a TypeError', async () => {
+  test('a null entry in eth_getLogs fails over to an endpoint that answers logs, not a raw TypeError', async () => {
     const chain = new FakeChain(1n);
-    const original = chain.request.bind(chain);
-    chain.request = (async (request) => (request.method === 'eth_getLogs' ? [null] : original(request))) as typeof chain.request;
-    const { watcher } = watch([chain], { confirmations: 0 });
-    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed' });
+    chain.emit(ROUTER, 'Filled', filled(A), 95n);
+    const broken = chain.endpoint({ label: 'broken' });
+    const original = broken.request.bind(broken);
+    broken.request = (async (request) => (request.method === 'eth_getLogs' ? [null] : original(request))) as typeof broken.request;
+    const { watcher, seen } = watch([broken, chain.endpoint({ label: 'sound' })], { confirmations: 0 });
+    await watcher.poll();
+    expect(seen()).toEqual(['added Filled 0xaa @95']);
   });
 
   test('maxRange below 1 is refused at construction', () => {

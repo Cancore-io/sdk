@@ -147,7 +147,17 @@ const HEX_QUANTITY = /^0x(0|[1-9a-f][0-9a-f]*)$/i;
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 /** A `eth_getBlockBy*` answer that is a block at all; `null` is the node not having it. */
 const isBlock = (raw: unknown): boolean => typeof raw === 'object' && raw !== null;
-/** A read answer meaning "this endpoint does not have the block (yet)". */
+/** `eth_getLogs` entries, each an object of a block in `[from, to]`: a log above `to` lacks its confirmations, below `from` it was read already. */
+function logsOf(raw: unknown, from: bigint, to: bigint): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) throw new TypeError('eth_getLogs did not return an array');
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) throw new TypeError('eth_getLogs returned an entry that is not a log');
+    const block = quantity((item as Record<string, unknown>).blockNumber, 'log.blockNumber');
+    if (block < from || block > to) throw new RangeError(`eth_getLogs ${from}..${to} returned a log of block ${block}`);
+  }
+  return raw as Array<Record<string, unknown>>;
+}
+/** A read answer meaning "this endpoint cannot serve the read from one block": it does not have the block yet, or the block moved under the read. */
 const NO_BLOCK = Symbol('no block');
 
 export function quantity(value: unknown, what: string): bigint {
@@ -345,8 +355,9 @@ export class ChainClient {
    * endpoint behind `to` answers only the logs it has, and a reorg between the
    * reads would pair the logs of one fork with the header of another. Either is
    * a missing block: the next endpoint is asked, then the read is tried again.
+   * An answer that is not a list of logs of `[from, to]` fails over too.
    */
-  logs(filter: { address: Hex; topics: unknown[] }, from: bigint, to: bigint): Promise<{ logs: unknown; header: BlockHeader }> {
+  logs(filter: { address: Hex; topics: unknown[] }, from: bigint, to: bigint): Promise<{ logs: Array<Record<string, unknown>>; header: BlockHeader }> {
     const tag = toQuantity(to);
     const headerOf = async (rpc: EvmRpc) => {
       const raw = await rpc.request<unknown>({ method: 'eth_getBlockByNumber', params: [tag, false] });
@@ -356,7 +367,7 @@ export class ChainClient {
       this.onEndpoint('eth_getLogs', async (rpc) => {
         const before = await headerOf(rpc);
         if (!before) return NO_BLOCK;
-        const logs = await rpc.request<unknown>({ method: 'eth_getLogs', params: [{ ...filter, fromBlock: toQuantity(from), toBlock: tag }] });
+        const logs = logsOf(await rpc.request<unknown>({ method: 'eth_getLogs', params: [{ ...filter, fromBlock: toQuantity(from), toBlock: tag }] }), from, to);
         const after = await headerOf(rpc);
         return after?.hash === before.hash ? { logs, header: after } : NO_BLOCK;
       }),
