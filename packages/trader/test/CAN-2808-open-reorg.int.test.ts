@@ -13,6 +13,7 @@
  * Skipped without the stand. In this repository's CI the `stand` job brings it
  * up on anvil (test/stand/up.mjs) and runs it.
  */
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -33,7 +34,7 @@ import {
 import { secp256k1 } from '@noble/curves/secp256k1.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { FillerChains, hashOrder, INTENT_STATUS, RouterEventWatcher, type ChainConfig, type OpenDepth, type RouterEventUpdate } from '../src/filler/chain';
+import { ChainClient, FillerChains, hashOrder, INTENT_STATUS, RouterEventWatcher, type ChainConfig, type OpenDepth, type RouterEventUpdate } from '../src/filler/chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../src/filler/chain/abi';
 import { toQuantity } from '../src/filler/chain/client';
 import type { EvmRpc, EvmRpcRequest } from '../src/filler/rpc';
@@ -334,5 +335,72 @@ live('CAN-2808: V-E2 against reorgs of the open on the stand router', () => {
     ]);
     expect(updates.some((u) => u.log.name === 'Filled' && u.log.orderHash === first.orderHash)).toBe(false);
     expect((await readers(1).router.intents(first.orderHash, 'latest')).status).toBe(INTENT_STATUS.Opened);
+  }, 60_000);
+
+  /** A second, real node behind the stand: anvil forked from it at `forkBlock`, so it holds nothing above that block. */
+  async function laggingNode(forkBlock: bigint, port: number): Promise<{ rpc: EvmRpc; stop: () => void }> {
+    const child = spawn('anvil', ['--fork-url', stand.rpcUrlHost, '--fork-block-number', forkBlock.toString(), '--port', String(port), '--chain-id', String(stand.chainId)], { stdio: 'ignore' });
+    const node = { ...httpRpc(`http://127.0.0.1:${port}`), label: 'lagging' };
+    try {
+      await waitFor(() => node.request({ method: 'eth_chainId' }).then(() => true, () => undefined), 'the forked anvil');
+    } catch (error) {
+      child.kill();
+      throw error;
+    }
+    return { rpc: node, stop: () => child.kill() };
+  }
+
+  test('TC-SDK-1907-INT-01 BUG-1907: RouterEventWatcher — a backup node one block behind the scanned range never answers it, the open is reported once a node that holds the block answers', async () => {
+    const intent = await openIntent();
+    const backup = await laggingNode(intent.block - 1n, 8547);
+    try {
+      let primaryLogsDown = true;
+      const primary: EvmRpc = {
+        label: 'primary',
+        request: <T>(request: EvmRpcRequest) => (request.method === 'eth_getLogs' && primaryLogsDown ? Promise.reject(new Error('primary: eth_getLogs timed out')) : rpc.request<T>(request)),
+      };
+      const client = new ChainClient({ chain, endpoints: [primary, backup.rpc], maxHeadLagBlocks: 5, logger });
+      const updates: RouterEventUpdate[] = [];
+      const watcher = new RouterEventWatcher({ client, router, confirmations: 1, fromBlock: intent.block, onUpdate: (u) => void updates.push(u), logger });
+
+      await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'unavailable' });
+      expect(updates).toEqual([]);
+      expect(watcher.cursor).toBe(intent.block);
+
+      primaryLogsDown = false;
+      await watcher.poll();
+      expect(updates.filter((u) => u.log.orderHash === intent.orderHash).map((u) => [u.kind, u.log.name, u.log.blockHash])).toEqual([['added', 'IntentOpened', intent.blockHash]]);
+    } finally {
+      backup.stop();
+    }
+  }, 60_000);
+
+  test('TC-SDK-1907-INT-02 BUG-1907: RouterEventWatcher with maxRange above retentionBlocks — a reorg under a forgotten log, found in a later chunk, reports no removal it never rescans', async () => {
+    const beforeOpen = await snapshot();
+    const first = await openIntent();
+    await mine(11);
+    const lastChunkEnd = toQuantity(first.block + 11n);
+    let reorged = false;
+    const endpoint: EvmRpc = {
+      label: 'anvil',
+      async request<T>(request: EvmRpcRequest): Promise<T> {
+        if (!reorged && request.method === 'eth_getBlockByNumber' && request.params?.[0] === lastChunkEnd) {
+          reorged = true;
+          await revert(beforeOpen);
+          await openIntent(first.order);
+          await mine(11);
+        }
+        return rpc.request<T>(request);
+      },
+    };
+    const client = new ChainClient({ chain, endpoints: [endpoint], maxHeadLagBlocks: 5, logger });
+    const updates: RouterEventUpdate[] = [];
+    const watcher = new RouterEventWatcher({ client, router, confirmations: 1, fromBlock: first.block, maxRange: 8n, retentionBlocks: 4n, onUpdate: (u) => void updates.push(u), logger });
+
+    await watcher.poll();
+    await watcher.poll();
+    expect(reorged).toBe(true);
+    expect((await block(first.block)).hash.toLowerCase()).not.toBe(first.blockHash);
+    expect(updates.filter((u) => u.log.orderHash === first.orderHash).map((u) => [u.kind, u.log.name, u.log.blockHash])).toEqual([['added', 'IntentOpened', first.blockHash]]);
   }, 60_000);
 });

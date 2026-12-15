@@ -147,6 +147,8 @@ const HEX_QUANTITY = /^0x(0|[1-9a-f][0-9a-f]*)$/i;
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 /** A `eth_getBlockBy*` answer that is a block at all; `null` is the node not having it. */
 const isBlock = (raw: unknown): boolean => typeof raw === 'object' && raw !== null;
+/** A read answer meaning "this endpoint does not have the block (yet)". */
+const NO_BLOCK = Symbol('no block');
 
 export function quantity(value: unknown, what: string): bigint {
   if (typeof value !== 'string' || !HEX_QUANTITY.test(value)) throw new TypeError(`${what}: expected a hex quantity, got ${String(value)}`);
@@ -208,15 +210,23 @@ export class ChainClient {
    * endpoint failed and each failure was a missing block, the error is
    * `unavailable` with `blockMissing`.
    */
-  private async ask<T>(method: string, params: readonly unknown[], has?: (result: T) => boolean): Promise<T> {
+  private ask<T>(method: string, params: readonly unknown[], has?: (result: T) => boolean): Promise<T> {
+    return this.onEndpoint(method, async (rpc) => {
+      const result = await rpc.request<T>({ method, params });
+      return !has || has(result) ? result : NO_BLOCK;
+    });
+  }
+
+  /** `ask` for reads of several requests that must all be answered by one endpoint; `NO_BLOCK` moves to the next. */
+  private async onEndpoint<T>(method: string, read: (rpc: EvmRpc) => Promise<T | typeof NO_BLOCK>): Promise<T> {
     const ordered = [...this.endpoints.filter((e) => !e.lagging), ...this.endpoints.filter((e) => e.lagging)];
     const errors: string[] = [];
     let missing = 0;
     for (const endpoint of ordered) {
       if (!(await this.verified(endpoint, errors))) continue;
       try {
-        const result = await endpoint.rpc.request<T>({ method, params });
-        if (!has || has(result)) return result;
+        const result = await read(endpoint.rpc);
+        if (result !== NO_BLOCK) return result;
         missing += 1;
         errors.push(`${endpoint.rpc.label}: no such block`);
         this.options.logger.warn('chain: endpoint has no such block, trying the next', { chain: this.chain, endpoint: endpoint.rpc.label, method });
@@ -327,6 +337,30 @@ export class ChainClient {
   /** A block header by number or tag; `unavailable` (`blockMissing`) when no endpoint has it after the retries. */
   block(at: bigint | 'latest' | 'safe' | 'finalized'): Promise<BlockHeader> {
     return this.retried(() => this.blockOnce(at));
+  }
+
+  /**
+   * `eth_getLogs` over `[from, to]` and the header of `to`, all from one endpoint
+   * that holds `to` with the same hash before and after the logs (BUG-1907): an
+   * endpoint behind `to` answers only the logs it has, and a reorg between the
+   * reads would pair the logs of one fork with the header of another. Either is
+   * a missing block: the next endpoint is asked, then the read is tried again.
+   */
+  logs(filter: { address: Hex; topics: unknown[] }, from: bigint, to: bigint): Promise<{ logs: unknown; header: BlockHeader }> {
+    const tag = toQuantity(to);
+    const headerOf = async (rpc: EvmRpc) => {
+      const raw = await rpc.request<unknown>({ method: 'eth_getBlockByNumber', params: [tag, false] });
+      return isBlock(raw) ? this.header(raw, tag) : undefined;
+    };
+    return this.retried(() =>
+      this.onEndpoint('eth_getLogs', async (rpc) => {
+        const before = await headerOf(rpc);
+        if (!before) return NO_BLOCK;
+        const logs = await rpc.request<unknown>({ method: 'eth_getLogs', params: [{ ...filter, fromBlock: toQuantity(from), toBlock: tag }] });
+        const after = await headerOf(rpc);
+        return after?.hash === before.hash ? { logs, header: after } : NO_BLOCK;
+      }),
+    );
   }
 
   private async blockOnce(at: bigint | 'latest' | 'safe' | 'finalized'): Promise<BlockHeader> {

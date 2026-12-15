@@ -208,3 +208,95 @@ describe('reorgs never produce a false or a duplicate event', () => {
     expect(seen()).toEqual(['added Filled 0xaa @95']);
   });
 });
+
+describe('BUG-1907 no router event is lost or reported early', () => {
+  function watch(endpoints: ConstructorParameters<typeof ChainClient>[0]['endpoints'], options: { confirmations: number; fromBlock?: bigint; maxRange?: bigint; retentionBlocks?: bigint }) {
+    const updates: RouterEventUpdate[] = [];
+    const client = new ChainClient({ chain: 'eip155:1', endpoints, maxHeadLagBlocks: 5, logger: createRecordingLogger(), sleep: async () => {} });
+    const watcher = new RouterEventWatcher({ client, router: ROUTER, fromBlock: 90n, onUpdate: (u) => void updates.push(u), logger: createRecordingLogger(), ...options });
+    return { watcher, seen: () => updates.map((u) => `${u.kind} ${u.log.name} ${u.log.orderHash.slice(0, 4)} @${u.log.blockNumber}`) };
+  }
+
+  test('a backup endpoint behind the scanned range never answers its logs: the range waits for an endpoint that has it', async () => {
+    const chain = new FakeChain(1n);
+    chain.emit(ROUTER, 'Filled', filled(A), 98n);
+    const primary = chain.endpoint({ label: 'primary' });
+    const backup = chain.endpoint({ label: 'backup', headLag: 3n });
+    let primaryLogsDown = true;
+    const original = primary.request.bind(primary);
+    primary.request = (async (request) => {
+      if (request.method === 'eth_getLogs' && primaryLogsDown) throw new Error('primary: eth_getLogs timed out');
+      return original(request);
+    }) as typeof primary.request;
+    const { watcher, seen } = watch([primary, backup], { confirmations: 3 });
+
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'unavailable' });
+    expect(watcher.cursor).toBe(90n);
+    primaryLogsDown = false;
+    await watcher.poll();
+    expect(seen()).toEqual(['added Filled 0xaa @98']);
+  });
+
+  test('a reorg between the logs and the header of one read reads the range again, on the new fork', async () => {
+    const chain = new FakeChain(1n);
+    const original = chain.request.bind(chain);
+    let reads = 0;
+    chain.request = (async (request) => {
+      const result = await original(request);
+      if (request.method === 'eth_getLogs' && ++reads === 1) {
+        chain.reorg(96n);
+        chain.emit(ROUTER, 'Filled', filled(A), 97n);
+      }
+      return result;
+    }) as typeof chain.request;
+    const { watcher, seen } = watch([chain], { confirmations: 3 });
+    await watcher.poll();
+    expect(seen()).toEqual(['added Filled 0xaa @97']);
+    expect(watcher.cursor).toBe(99n);
+  });
+
+  test('maxRange above retentionBlocks: a reorg found in a later chunk never removes a log it does not rescan', async () => {
+    const chain = new FakeChain(1n);
+    chain.emit(ROUTER, 'Filled', filled(A), 91n);
+    const original = chain.request.bind(chain);
+    let reorged = false;
+    chain.request = (async (request) => {
+      if (!reorged && request.method === 'eth_getBlockByNumber' && request.params?.[0] === '0x64') {
+        reorged = true;
+        chain.reorg(91n);
+        chain.emit(ROUTER, 'Filled', filled(A), 92n);
+      }
+      return original(request);
+    }) as typeof chain.request;
+    const { watcher, seen } = watch([chain], { confirmations: 0, maxRange: 10n, retentionBlocks: 5n });
+    await watcher.poll();
+    await watcher.poll();
+    // Block 91 is below retention once the first chunk is done: the reorg under it is out of reach, so neither a removal nor a re-add.
+    expect(seen()).toEqual(['added Filled 0xaa @91']);
+  });
+
+  test('a log outside the requested range fails the read instead of being reported without its confirmations', async () => {
+    const chain = new FakeChain(1n);
+    chain.emit(ROUTER, 'Filled', filled(A), 100n);
+    const original = chain.request.bind(chain);
+    chain.request = (async (request) => {
+      if (request.method !== 'eth_getLogs') return original(request);
+      return original({ method: 'eth_getLogs', params: [{ ...(request.params![0] as object), toBlock: 'latest' }] });
+    }) as typeof chain.request;
+    const { watcher, seen } = watch([chain], { confirmations: 3 });
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed' });
+    expect(seen()).toEqual([]);
+  });
+
+  test('a null entry in eth_getLogs is a malformed answer, not a TypeError', async () => {
+    const chain = new FakeChain(1n);
+    const original = chain.request.bind(chain);
+    chain.request = (async (request) => (request.method === 'eth_getLogs' ? [null] : original(request))) as typeof chain.request;
+    const { watcher } = watch([chain], { confirmations: 0 });
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed' });
+  });
+
+  test('maxRange below 1 is refused at construction', () => {
+    expect(() => watch([new FakeChain(1n)], { confirmations: 0, maxRange: 0n })).toThrow(TypeError);
+  });
+});
