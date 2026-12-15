@@ -4,7 +4,8 @@
  * Copyright (c) 2025-2026 Digital Asset (Switzerland) GmbH and/or its affiliates. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  * Modified by Cancore: rewritten synchronous on @noble/hashes; int64 encoded from its exact decimal;
- * an exercise node without a seed is an error; a node reached twice is an error.
+ * an exercise node without a seed is an error; a node reached twice is an error; a node seed is checked
+ * (32 bytes; one on every create and exercise node hashed, none on any other node).
  */
 /**
  * Canton's hashes the node recomputes before it signs (interactive submission
@@ -13,10 +14,11 @@
  * needs neither.
  *
  * The V2 encoding follows `@canton-network/core-tx-visualizer` 1.13 (see the
- * notice above), with three deliberate differences: an `int64` value is encoded from its exact decimal (the
+ * notice above), with four deliberate differences: an `int64` value is encoded from its exact decimal (the
  * library parses it through a double), an exercise node without a seed is
  * an error instead of an undefined read, and a node reached twice (a shared
- * child or a cycle) is an error instead of a walk exponential in its depth. The tests hold this port to the
+ * child or a cycle) is an error instead of a walk exponential in its depth, and the node seeds are checked
+ * before any node is hashed (BUG-1898). The tests hold this port to the
  * library on the shapes both handle.
  */
 import {
@@ -123,14 +125,39 @@ function value(v: Value | undefined): Uint8Array {
 }
 
 type Nodes = ReadonlyMap<string, DamlTransaction_Node>;
-const seedOf = (nodeId: string, seeds: readonly DamlTransaction_NodeSeed[]): Uint8Array | undefined => seeds.find((s) => String(s.nodeId) === nodeId)?.seed;
+type Seeds = ReadonlyMap<string, Uint8Array>;
 
-function createNode(create: Create, nodeId: string, seeds: readonly DamlTransaction_NodeSeed[]): Uint8Array {
+/**
+ * A node seed goes into the encoding raw, with no length before it: only its fixed 32 bytes keep the encoding
+ * injective. A longer seed can carry another transaction's prefix and forge its hash (BUG-1898); Canton seeds
+ * exactly the create and exercise nodes, 32 bytes each.
+ */
+const NODE_SEED_BYTES = 32;
+
+function takesSeed(node: DamlTransaction_Node): boolean {
+  const kind = node.versionedNode.oneofKind === 'v1' ? node.versionedNode.v1.nodeType.oneofKind : undefined;
+  return kind === 'create' || kind === 'exercise';
+}
+
+function checkedSeeds(nodeSeeds: readonly DamlTransaction_NodeSeed[], nodes: Nodes): Seeds {
+  const seeds = new Map<string, Uint8Array>();
+  for (const { nodeId, seed } of nodeSeeds) {
+    const id = String(nodeId);
+    if (seeds.has(id)) throw new TypeError(`node ${id} has two seeds`);
+    const node = nodes.get(id);
+    if (!node || !takesSeed(node)) throw new TypeError(`node ${id} takes no seed`);
+    if (seed.length !== NODE_SEED_BYTES) throw new TypeError(`node ${id} has a ${seed.length}-byte seed, not ${NODE_SEED_BYTES}`);
+    seeds.set(id, seed);
+  }
+  return seeds;
+}
+
+function createNode(create: Create, nodeId: string, seeds: Seeds): Uint8Array {
   return concat(
     NODE_ENCODING_VERSION,
     text(create.lfVersion),
     0,
-    optional(seedOf(nodeId, seeds), (s) => s),
+    optional(seeds.get(nodeId), (s) => s),
     hexBytes(create.contractId),
     text(create.packageName),
     identifier(create.templateId),
@@ -140,8 +167,8 @@ function createNode(create: Create, nodeId: string, seeds: readonly DamlTransact
   );
 }
 
-function exerciseNode(exercise: Exercise, nodeId: string, nodes: Nodes, seeds: readonly DamlTransaction_NodeSeed[], reached: Set<string>): Uint8Array {
-  const seed = seedOf(nodeId, seeds);
+function exerciseNode(exercise: Exercise, nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<string>): Uint8Array {
+  const seed = seeds.get(nodeId);
   if (!seed) throw new TypeError(`exercise node ${nodeId} has no seed`);
   return concat(
     NODE_ENCODING_VERSION,
@@ -179,7 +206,7 @@ function fetchNode(fetch: Fetch): Uint8Array {
   );
 }
 
-function nodeHash(nodeId: string, nodes: Nodes, seeds: readonly DamlTransaction_NodeSeed[], reached: Set<string>): Uint8Array {
+function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<string>): Uint8Array {
   if (reached.has(nodeId)) throw new TypeError(`node ${nodeId} is reached twice`);
   reached.add(nodeId);
   const node = nodes.get(nodeId);
@@ -188,6 +215,7 @@ function nodeHash(nodeId: string, nodes: Nodes, seeds: readonly DamlTransaction_
   const type = node.versionedNode.v1.nodeType;
   switch (type.oneofKind) {
     case 'create':
+      if (!seeds.has(nodeId)) throw new TypeError(`create node ${nodeId} has no seed`);
       return sha256(createNode(type.create, nodeId, seeds));
     case 'exercise':
       return sha256(exerciseNode(type.exercise, nodeId, nodes, seeds, reached));
@@ -202,7 +230,7 @@ function nodeHash(nodeId: string, nodes: Nodes, seeds: readonly DamlTransaction_
 
 const inputContract = (c: Metadata_InputContract): Uint8Array => {
   if (c.contract.oneofKind !== 'v1') throw new TypeError('unsupported input contract version');
-  return concat(int64(c.createdAt), sha256(createNode(c.contract.v1, 'unused_node_id', [])));
+  return concat(int64(c.createdAt), sha256(createNode(c.contract.v1, 'unused_node_id', new Map())));
 };
 
 function metadataHash(m: Metadata | undefined): Uint8Array {
@@ -225,8 +253,10 @@ function metadataHash(m: Metadata | undefined): Uint8Array {
 function transactionHash(t: DamlTransaction | undefined): Uint8Array {
   if (!t) throw new TypeError('no transaction');
   const nodes = new Map(t.nodes.map((n) => [n.nodeId, n] as const));
+  if (nodes.size !== t.nodes.length) throw new TypeError('a node id appears twice');
+  const seeds = checkedSeeds(t.nodeSeeds, nodes);
   const reached = new Set<string>();
-  const encoded = concat(text(t.version), repeated(t.roots, (root) => nodeHash(root, nodes, t.nodeSeeds, reached)));
+  const encoded = concat(text(t.version), repeated(t.roots, (root) => nodeHash(root, nodes, seeds, reached)));
   return sha256(concat(PREPARED_TRANSACTION_PURPOSE, encoded));
 }
 

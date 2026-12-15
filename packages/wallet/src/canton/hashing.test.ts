@@ -1,7 +1,7 @@
 import { type DamlTransaction_Node, PreparedTransaction, type Value } from '@canton-network/core-ledger-proto';
 import { computeMultiHashForTopology, computeSha256CantonHash, hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
-import { bytesToHex } from '@noble/hashes/utils.js';
-import { cantonHash, fromBase64, hashPreparedTransactionV2, multiHashInput } from './hashing';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import { cantonHash, concat, fromBase64, hashPreparedTransactionV2, int32, multiHashInput } from './hashing';
 import { transactionView } from './transaction';
 
 const v = {
@@ -161,6 +161,77 @@ describe('hashing scheme V2, ported: the same bytes as @canton-network/core-tx-v
 
   test('a child that is not in the transaction is refused', () => {
     expect(() => hashPreparedTransactionV2(withNodes(['0'], [rollback('0', ['9'])]))).toThrow(/node 9 is not in the transaction/);
+  });
+});
+
+describe('BUG-1898: a node seed is 32 bytes, on the create and exercise nodes only', () => {
+  const lenText = (t: string): Uint8Array => concat(int32(utf8ToBytes(t).length), utf8ToBytes(t));
+  const lenHex = (hex: string): Uint8Array => concat(int32(hex.length / 2), Uint8Array.from(hex.match(/../g)!.map((b) => Number.parseInt(b, 16))));
+  const id = (t: { packageId: string; moduleName: string; entityName: string }): Uint8Array =>
+    concat(lenText(t.packageId), int32(t.moduleName.split('.').length), ...t.moduleName.split('.').map(lenText), int32(t.entityName.split('.').length), ...t.entityName.split('.').map(lenText));
+  const createOnly = (create: Extract<DamlTransaction_Node['versionedNode'], { oneofKind: 'v1' }>['v1']['nodeType'], seed: Uint8Array): PreparedTransaction => {
+    const tx = richTransaction();
+    tx.transaction = { version: '2.1', roots: ['0'], nodes: [node('0', create)], nodeSeeds: [{ nodeId: 0, seed }] };
+    return tx;
+  };
+
+  test('TC-SDK-1898-01: a benign transaction whose oversized seed carries a malicious one’s prefix hashes like it, and is refused', async () => {
+    const parties = ['user::1220aa'];
+    const benign = { packageId: 'cd'.repeat(32), moduleName: 'Cancore.Intent.Factory', entityName: 'IntentFactory' };
+    const drain = { packageId: 'ef'.repeat(32), moduleName: 'Evil.Drain', entityName: 'Drain' };
+    const benignArgument = v.record({ owner: v.party(parties[0]!) });
+    // The benign node's own fields after its seed, as bytes: every byte under 0x80, so they ride as a Text value.
+    const benignTail = concat(lenHex('00'.repeat(34)), lenText('cancore-intent'), id(benign), Uint8Array.of(12, 0), int32(1), 1, lenText('owner'), 6, lenText(parties[0]!));
+    expect(benignTail.every((b) => b < 0x80)).toBe(true);
+    const tailAsText = String.fromCharCode(...benignTail);
+    const realSeed = new Uint8Array(32).fill(7);
+    const real = createOnly({
+      oneofKind: 'create',
+      create: { lfVersion: '2.1', contractId: '0e'.repeat(34), packageName: 'evil', templateId: drain, argument: v.record({ note: v.text(tailAsText) }), signatories: parties, stakeholders: parties },
+    }, realSeed);
+    // The malicious node's bytes from its seed up to its Text value's content: the forger's seed.
+    const forgedSeed = concat(realSeed, lenHex('0e'.repeat(34)), lenText('evil'), id(drain), Uint8Array.of(12, 0), int32(1), 1, lenText('note'), 7, int32(benignTail.length));
+    const fake = createOnly({
+      oneofKind: 'create',
+      create: { lfVersion: '2.1', contractId: '00'.repeat(34), packageName: 'cancore-intent', templateId: benign, argument: benignArgument, signatories: parties, stakeholders: parties },
+    }, forgedSeed);
+
+    const realHash = await hashPreparedTransaction(real, 'hex');
+    // The encoding itself collides: the reference library, which checks no seed length, hashes both alike.
+    expect(await hashPreparedTransaction(fake, 'hex')).toBe(realHash);
+    expect(bytesToHex(hashPreparedTransactionV2(real))).toBe(realHash);
+    expect(() => hashPreparedTransactionV2(fake)).toThrow(`node 0 has a ${forgedSeed.length}-byte seed, not 32`);
+  });
+
+  test('TC-SDK-1898-02: an empty, a short and a long seed are refused, on a create and on an exercise', () => {
+    for (const length of [0, 31, 33, 64]) {
+      for (const nodeId of [0, 1]) {
+        const tx = richTransaction();
+        tx.transaction!.nodeSeeds = tx.transaction!.nodeSeeds.map((s) => (s.nodeId === nodeId ? { nodeId, seed: new Uint8Array(length) } : s));
+        expect(() => hashPreparedTransactionV2(tx)).toThrow(`node ${nodeId} has a ${length}-byte seed, not 32`);
+      }
+    }
+  });
+
+  test('TC-SDK-1898-03: two seeds for one node, a seed for a fetch, a rollback or an absent node, and a create without a seed are refused', () => {
+    const seeded = (extra: { nodeId: number; seed: Uint8Array }) => {
+      const tx = richTransaction();
+      tx.transaction!.nodeSeeds.push(extra);
+      return tx;
+    };
+    expect(() => hashPreparedTransactionV2(seeded({ nodeId: 1, seed: new Uint8Array(32) }))).toThrow('node 1 has two seeds');
+    expect(() => hashPreparedTransactionV2(seeded({ nodeId: 2, seed: new Uint8Array(32) }))).toThrow('node 2 takes no seed');
+    expect(() => hashPreparedTransactionV2(seeded({ nodeId: 3, seed: new Uint8Array(32) }))).toThrow('node 3 takes no seed');
+    expect(() => hashPreparedTransactionV2(seeded({ nodeId: 9, seed: new Uint8Array(32) }))).toThrow('node 9 takes no seed');
+    const unseededCreate = richTransaction();
+    unseededCreate.transaction!.nodeSeeds = unseededCreate.transaction!.nodeSeeds.filter((s) => s.nodeId !== 4);
+    expect(() => hashPreparedTransactionV2(unseededCreate)).toThrow('create node 4 has no seed');
+  });
+
+  test('TC-SDK-1898-04: two nodes under one id are refused before either is hashed', () => {
+    const tx = richTransaction();
+    tx.transaction!.nodes.push({ ...tx.transaction!.nodes[2]!, nodeId: '1' });
+    expect(() => hashPreparedTransactionV2(tx)).toThrow('a node id appears twice');
   });
 });
 
