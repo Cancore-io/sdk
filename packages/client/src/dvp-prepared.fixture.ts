@@ -4,15 +4,7 @@ import { PreparedTransaction, type Create, type DamlTransaction_Node, type Value
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { ALLOCATION_FACTORY_INTERFACE, DEFAULT_TRUSTED_PACKAGES } from './dvp-verify';
 // A transaction both hashings refuse (a node no root reaches, BUG-1903) gets a hash of zeros: the verifier refuses it on reading.
-const UNHASHABLE = Buffer.alloc(32).toString('base64');
-const portHash = (msg: PreparedTransaction): string => {
-  try {
-    return Buffer.from(hashPreparedTransactionV2(msg)).toString('base64');
-  } catch {
-    return UNHASHABLE;
-  }
-};
-const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(() => portHash(msg));
+const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(async () => Buffer.from(hashPreparedTransactionV2(msg)).toString('base64')).catch(() => Buffer.alloc(32).toString('base64'));
 
 /**
  * The ids the dev stand actually runs, read from its own records (dev DB `swap_legs.details`
