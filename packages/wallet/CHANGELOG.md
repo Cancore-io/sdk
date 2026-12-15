@@ -1,5 +1,18 @@
 # Changelog — `@cancore/wallet`
 
+## 0.4.15
+
+### Fixed — a given intent signing policy is never dropped (BUG-1905)
+
+- `signLegs(signer, legs, { intentPolicy })` with no `operation` holds every leg to the policy as given. It used
+  to drop the policy and sign each leg's bare hash.
+- `signLegs` and `execute` with an `intentPolicy` and an operation that is not an intent one (not in
+  `INTENT_OPERATIONS`, e.g. `intent.renew`) throw `UnexpectedLegError` before `confirm` and before any signature,
+  instead of signing the bare hashes.
+- Under a policy, a leg without its `preparedTransaction` throws `UnexpectedLegError`.
+- The policy's own `roots` are kept: an intent operation whose root the policy leaves out is refused, where the
+  operation's root used to replace them.
+
 ## 0.4.14
 
 ### Fixed — topology transactions of version 31 are read (CAN-3570, BUG-1886)

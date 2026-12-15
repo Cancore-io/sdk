@@ -1,7 +1,7 @@
 import { type DamlTransaction_Node, type Metadata_InputContract, PreparedTransaction, type RecordField, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { describe, expect, jest, test } from '@jest/globals';
-import { signLegs, signPreparedHashBase64, signPreparedTransaction, UnexpectedLegError, type HashSigner } from '../operations';
+import { createWalletOperations, signLegs, signPreparedHashBase64, signPreparedTransaction, UnexpectedLegError, type HashSigner, type OperationLeg, type WalletRequest } from '../operations';
 import { INTENT_PACKAGE_IDS, IntentTransactionRefusedError, type IntentRoot, type IntentSigningPolicy } from './intentPolicy';
 import { verifyPreparedTransaction } from './prepared';
 import { isRegistryFactory, REGISTRY_GUARDIANS, REGISTRY_PACKAGES, registryGuardiansOf, registryPackagesOf } from './registry';
@@ -553,5 +553,70 @@ describe("BUG-1685: intent.refund is signed only as the owner's SwapIntent_Withd
   test('TC-SDK-1685-10: an intent created under a cancore-intent version outside the pin stays withdrawable: the root runs pinned code', async () => {
     const leg = await refundLeg(withdraw(), [swapIntent({ packageId: INTENT_0_5_1 })]);
     await expect(signRefund(signer(), leg)).resolves.toHaveLength(1);
+  });
+});
+
+describe('BUG-1905: a given intent signing policy is never dropped', () => {
+  const openLeg = async (spec = honest('open', AMULET)): Promise<OperationLeg> => {
+    const { tx, hash } = await prepared(spec);
+    return { legId: 'open-0', kind: 'escrow', hash, preparedTransaction: tx };
+  };
+  const rogueRoot: ExerciseSpec = { kind: 'exercise', template: `${ROGUE_PKG}:Evil.Drain:Drain`, choice: 'Drain_Take', actors: [OWNER], signatories: [OWNER], packageName: 'evil' };
+
+  test('TC-SDK-1905-01: with a policy and no operation, every leg is held to the policy: an honest Open is signed, a root outside it is refused', async () => {
+    const key = signer();
+    const open = await openLeg();
+    await expect(signLegs(key, [open], { intentPolicy: policy(AMULET) })).resolves.toEqual([{ legId: 'open-0', signature: `sig:${open.hash}` }]);
+    const renew = await openLeg(honest('renewSettlementFactory', AMULET));
+    const rogue = await openLeg(rogueRoot);
+    key.signPreparedHash.mockClear();
+    expect(await refusal(() => signLegs(key, [renew], { intentPolicy: policy(AMULET, { roots: ['open'] }) }))).toMatch(/not an intent operation this wallet signs/);
+    expect(await refusal(() => signLegs(key, [open, rogue], { intentPolicy: policy(AMULET) }))).toMatch(/root is not a choice of an allowed cancore-intent package/);
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+  });
+
+  test('TC-SDK-1905-02: under a policy, a leg without its prepared transaction is refused, whether or not an operation is named', async () => {
+    const key = signer();
+    const { hash } = await openLeg();
+    const bare: OperationLeg = { legId: 'open-0', kind: 'escrow', hash };
+    for (const options of [{ intentPolicy: policy(AMULET) }, { operation: 'intent.open', intentPolicy: policy(AMULET) }]) {
+      await expect(signLegs(key, [bare], options)).rejects.toThrow(UnexpectedLegError);
+    }
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+    expect(key.signMessage).not.toHaveBeenCalled();
+  });
+
+  test.each(['intent.renew', 'tokens.send'])('TC-SDK-1905-03: a policy given with "%s", not an intent operation, refuses the legs instead of signing their bare hash', async (operation) => {
+    const key = signer();
+    const leg = await openLeg(rogueRoot);
+    await expect(signLegs(key, [{ ...leg, kind: 'transfer' }], { operation, intentPolicy: policy(AMULET) })).rejects.toThrow(/is not an intent operation/);
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+    expect(key.signMessage).not.toHaveBeenCalled();
+  });
+
+  test("TC-SDK-1905-04: the caller's roots are kept: an operation whose root they leave out is refused, one they allow is signed", async () => {
+    const key = signer();
+    const open = await openLeg();
+    await expect(signLegs(key, [open], { operation: 'intent.open', intentPolicy: policy(AMULET, { roots: ['withdraw'] }) })).rejects.toThrow(/the open root, which the intent signing policy does not allow/);
+    await expect(signLegs(key, [open], { operation: 'intent.open', intentPolicy: policy(AMULET, { roots: [] }) })).rejects.toThrow(UnexpectedLegError);
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+    await expect(signLegs(key, [open], { operation: 'intent.open', intentPolicy: policy(AMULET, { roots: ['open', 'withdraw'] }) })).resolves.toHaveLength(1);
+  });
+
+  test('TC-SDK-1905-05: execute with a policy refuses before confirm and submit when the operation is not an intent one or a root is left out', async () => {
+    const leg = await openLeg(rogueRoot);
+    const calls: string[] = [];
+    const request: WalletRequest = async <T>(endpoint: string) => {
+      calls.push(endpoint);
+      return { operationId: 'op-1905', legs: [{ ...leg, kind: 'transfer' }], meta: null } as T;
+    };
+    const confirm = jest.fn(async () => true);
+    const key = signer();
+    const ops = createWalletOperations(request);
+    await expect(ops.execute(key, 'intent.renew', {}, confirm, policy(AMULET))).rejects.toThrow(UnexpectedLegError);
+    await expect(ops.execute(key, 'intent.refund', {}, confirm, policy(AMULET, { roots: ['open'] }))).rejects.toThrow(UnexpectedLegError);
+    expect(calls).toEqual(['/wallet/operations/prepare', '/wallet/operations/prepare']);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
   });
 });

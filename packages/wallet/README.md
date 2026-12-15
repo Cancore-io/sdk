@@ -327,7 +327,10 @@ It refuses with `IntentTransactionRefusedError` (its `reason` is the sentence to
 `verifyPreparedTransaction` is the same check without signing, for a screen or for a Renew the
 wallet signs unattended. `execute(signer, type, params, confirm, intentPolicy)` and
 `signLegs(signer, legs, { operation, intentPolicy })` run it on every leg before `confirm` and
-before the first signature; `signPreparedHashBase64(signer, hash, 'intent.open')` throws.
+before the first signature; `signPreparedHashBase64(signer, hash, 'intent.open')` throws. A given
+`intentPolicy` is never dropped (BUG-1905): with no `operation` every leg is held to it as given; with an
+intent operation its root must be among the policy's `roots`, when those are set; with any other operation the
+legs are refused (`UnexpectedLegError`), and so is a leg without its `preparedTransaction`.
 
 ## `@cancore/wallet/canton` — what the rail checks a Canton transaction with
 
