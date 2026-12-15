@@ -619,4 +619,15 @@ describe('BUG-1905: a given intent signing policy is never dropped', () => {
     expect(confirm).not.toHaveBeenCalled();
     expect(key.signPreparedHash).not.toHaveBeenCalled();
   });
+
+  test('TC-SDK-1905-06: execute under a matching policy refuses a prepared leg outside it before confirm, so the user is not shown what will not be signed', async () => {
+    const leg = await openLeg(rogueRoot);
+    const request = jest.fn(async () => ({ operationId: 'op-1905', legs: [leg], meta: null })) as unknown as WalletRequest;
+    const confirm = jest.fn(async () => true);
+    const key = signer();
+    expect(await refusal(() => createWalletOperations(request).execute(key, 'intent.open', {}, confirm, policy(AMULET)))).toMatch(/root is not a choice of an allowed cancore-intent package/);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+  });
 });
