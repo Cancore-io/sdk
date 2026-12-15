@@ -131,10 +131,11 @@ function honest(o: Over = {}): CantonTransaction {
   const receipt: TransactionNode = { nodeId: '5', kind: 'create', contractId: '00ra', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Allocation:CnrxAllocationV2`, argument: v.record({}), signatories: [ADMIN, ME], stakeholders: [ADMIN, ME] };
   const allocateReceipt: TransactionNode = { ...allocate(o.receiptFactory ?? `${REG_PKG}:Cnrx.Allocation:CnrxAllocationRules`, [ADMIN, G]), nodeId: '2', actingParties: [ME], children: ['5'] };
   const extra = o.extra ?? [];
+  const nested = new Set(extra.flatMap((n) => (n.kind === 'exercise' ? n.children : [])));
   const root: ExerciseNode = {
     nodeId: '0', kind: 'exercise', contractId: intent.intentCid, packageName: 'cancore-intent', templateId: intent.templateId, choice: 'SwapIntent_SettleWithProof',
     chosenValue: v.record({ proof: damlProof({ ...proof, ...o.proof }), bundle: v.list([]), fillerEntryCid: v.cid(o.entry ?? '00en'), ...namedPin(o) }),
-    actingParties: [ME], signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME], consuming: true, children: ['1', '2', '3', ...extra.map((n) => n.nodeId)],
+    actingParties: [ME], signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME], consuming: true, children: ['1', '2', '3', ...extra.filter((n) => !nested.has(n.nodeId)).map((n) => n.nodeId)],
     ...o.root,
   };
   const nodes = [root, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
