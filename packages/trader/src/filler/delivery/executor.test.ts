@@ -1349,18 +1349,18 @@ describe('delivery finality through Executor', () => {
 });
 
 /**
- * The first read of a block's header by number fails as `rawBlock` fails on a node that answers `null` for a block it
- * does not have yet — a lagging node behind a load balancer (CAN-2776); every later read is real.
+ * The first read of a block's header by number goes wrong, every later read is real: `missing` fails as `rawBlock`
+ * fails on a node that answers `null` for a block it does not have yet (a lagging node behind a load balancer,
+ * CAN-2776); `other-fork` answers a header of another block at that height, as a node on another fork does.
  */
-function lagOnce(): { missed: () => number } {
+function lagOnce(fault: 'missing' | 'other-fork' = 'missing'): { missed: () => number } {
   const real = TransactionDriver.prototype.rawBlock;
   let missed = 0;
   jest.spyOn(TransactionDriver.prototype, 'rawBlock').mockImplementation(async function (this: TransactionDriver, at) {
-    if (missed === 0 && typeof at === 'bigint') {
-      missed += 1;
-      throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
-    }
-    return real.call(this, at);
+    if (missed > 0 || typeof at !== 'bigint') return real.call(this, at);
+    missed += 1;
+    if (fault === 'missing') throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
+    return { ...(await real.call(this, at)), hash: `0x${'ee'.repeat(32)}` };
   });
   return { missed: () => missed };
 }
@@ -1419,5 +1419,24 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
     expect(settled).toEqual([w.orderHash]);
     expect(w.fills()).toHaveLength(1);
     b.stop();
+  });
+
+  test('BUG-1900-03: a header of another fork at the fill block is refused: the next look stores the header whose hash the receipt names', async () => {
+    const w = await world();
+    const executor = w.executor();
+    await executor.start();
+    const result = await executor.deliver(w.orderHash, 0);
+    const lag = lagOnce('other-fork');
+    await w.tick(1_000);
+    expect(lag.missed()).toBe(1);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    await w.tick(1_000);
+    const included = await fillOf(w);
+    expect(included).toMatchObject({ state: 'included', txRef: result.txHash });
+    expect(included!.inclusion!.header.hash).toBe(included!.inclusion!.blockHash);
+    expect(included!.inclusion!.blockHash).toBe(w.dst.blockHash(BigInt(included!.inclusion!.blockNumber)));
+    await w.tick(3_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', inclusion: { header: { hash: included!.inclusion!.blockHash } } });
+    executor.stop();
   });
 });

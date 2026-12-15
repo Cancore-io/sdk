@@ -757,6 +757,8 @@ export class Executor {
     const attempt = tx.attempt;
     if (t.includedIn !== receipt.blockHash) {
       const header = await t.driver.rawBlock(receipt.blockNumber);
+      // A node on another fork answers the same number with another block: that header would not prove this receipt.
+      if (String(header.hash).toLowerCase() !== receipt.blockHash.toLowerCase()) throw new ChainReadError(chain, 'unavailable', `block ${receipt.blockNumber} is ${String(header.hash)}, the receipt names ${receipt.blockHash}`);
       const received = this.receivedOf(receipt, orderHash);
       await store.withOrder(orderHash, async (otx) => {
         // No fill record: the replica that sent it died between the nonce journal and the record (N-15).
@@ -866,9 +868,12 @@ export class Executor {
       if (++t.spentTicks < SPENT_TICKS) return false;
       const late = await lateReceipt(driver, txs);
       if (late) return this.included(t, late.tx, late.receipt, late.depth, txs);
+      // The count and the router are read in one block: a count from a fresh node beside a block from a lagging one would fail a fill that executed.
+      const at = await driver.client.pin('latest');
+      if ((await driver.transactionCount(at)) <= t.lease.nonce) return false;
       if (fill?.orderHash && fill.attempt !== undefined) {
         // Only this delivery key can fill the order: filled(orderHash) means one of its fills executed, whatever an endpoint's receipts say.
-        const executed = await this.executedFill(t, fill, txs);
+        const executed = await this.executedFill(t, fill, txs, at);
         if (executed !== 'not-filled') return executed;
       }
       logger.error('delivery: the nonce was spent by a transaction this replica did not record', { chain: driver.chain, nonce: t.lease.nonce.toString() });
@@ -908,9 +913,9 @@ export class Executor {
    * the nonce stays tracked (an endpoint lagging, a reorg under way) — never
    * failed. `'not-filled'` when the router holds no fill.
    */
-  private async executedFill(t: Tracker, fill: InFlightTransaction, txs: readonly InFlightTransaction[]): Promise<boolean | 'not-filled'> {
+  private async executedFill(t: Tracker, fill: InFlightTransaction, txs: readonly InFlightTransaction[], at: { blockHash: Hex }): Promise<boolean | 'not-filled'> {
     const readers = this.options.chains.get(t.driver.chain);
-    if (!readers || !(await readers.router.filled(fill.orderHash!))) return 'not-filled';
+    if (!readers || !(await readers.router.filled(fill.orderHash!, at))) return 'not-filled';
     t.spentTicks = 0;
     const head = await t.driver.client.head();
     const logs = await t.driver.client.request<Array<{ transactionHash?: string }>>('eth_getLogs', [

@@ -27,6 +27,7 @@ import { encodeFunctionCall, entryOf, type AbiEntry } from '../src/filler/chain/
 import { Executor, type DeliveryOptions, type ExecutorOptions } from '../src/filler/delivery/executor';
 import { TransactionDriver } from '../src/filler/delivery/transactions';
 import type { GasSpentEvent, StageEvent } from '../src/filler/events';
+import { toQuantity } from '../src/filler/chain/client';
 import type { EvmRpc } from '../src/filler/rpc';
 import type { Clock } from '../src/filler/runtime';
 import type { FillRecord, InFlightTransaction, NonceLease, TicketRecord } from '../src/filler/store';
@@ -121,7 +122,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
   // Every executor is stopped after its test, passed or not: no timer outlives the suite.
   const built: Executor[] = [];
   const track = (e: Executor) => (built.push(e), e);
-  async function scenario(options: { ttlS?: number; validUntil?: bigint; clockAt?: () => number; delivery?: DeliveryOptions; chain?: Partial<ChainConfig>; instanceId?: string; outputToken?: Hex; receiptSent?: boolean } = {}) {
+  async function scenario(options: { rpc?: EvmRpc; ttlS?: number; validUntil?: bigint; clockAt?: () => number; delivery?: DeliveryOptions; chain?: Partial<ChainConfig>; instanceId?: string; outputToken?: Hex; receiptSent?: boolean } = {}) {
     const now = await chainTime();
     const offset = Number(now) * 1000 - Date.now();
     const clock = options.clockAt ? { ...offsetClock(() => 0), now: options.clockAt } : offsetClock(() => offset);
@@ -165,7 +166,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     };
     await store.withOrder(orderHash, (tx) => tx.putTicket(record));
     const events = createRecordingEventSink();
-    const chains = new FillerChains({ [chain]: [rpc] }, { [chain]: policy(options.chain) }, logger);
+    const chains = new FillerChains({ [chain]: [options.rpc ?? rpc] }, { [chain]: policy(options.chain) }, logger);
     // TicketDesk.receipted: the delivery may fill only an attempt whose receipt went out (T-22).
     const receipted = async (hash: Hex, attempt: number) => {
       const r = await store.withOrder(hash, (tx) => tx.getTicket(attempt));
@@ -579,20 +580,37 @@ live('Executor against the stand router (make intent-genesis)', () => {
   });
 
   /**
-   * The first header read of a block by number fails as `rawBlock` fails when the node answers `null` for a block it
-   * does not have yet (a lagging node behind a load balancer, CAN-2776); every other read is anvil's own.
+   * The first header read of a block by number goes wrong, every other read is anvil's own: `missing` fails as
+   * `rawBlock` fails when the node answers `null` for a block it does not have yet (a lagging node behind a load
+   * balancer, CAN-2776); `other-fork` answers the header of another block at that height, as a node on another fork.
    */
-  const lagOnce = () => {
+  const lagOnce = (fault: 'missing' | 'other-fork' = 'missing') => {
     const real = TransactionDriver.prototype.rawBlock;
     let missed = 0;
     jest.spyOn(TransactionDriver.prototype, 'rawBlock').mockImplementation(async function (this: TransactionDriver, at) {
-      if (missed === 0 && typeof at === 'bigint') {
-        missed += 1;
-        throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
-      }
-      return real.call(this, at);
+      if (missed > 0 || typeof at !== 'bigint') return real.call(this, at);
+      missed += 1;
+      if (fault === 'missing') throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
+      return { ...(await real.call(this, at - 1n)), number: `0x${at.toString(16)}` };
     });
     return { missed: () => missed };
+  };
+
+  /**
+   * One URL in front of two anvil nodes, as a load balancer: the nonce count comes from the fresh one, the head
+   * and the receipts from one a block behind — until `caughtUp()`. Every value is anvil's own.
+   */
+  const behindBalancer = () => {
+    let behind = true;
+    const lb: EvmRpc = {
+      label: 'lb',
+      async request<T>(req: { method: string; params?: readonly unknown[] }): Promise<T> {
+        if (behind && req.method === 'eth_getTransactionReceipt') return null as T;
+        if (behind && req.method === 'eth_blockNumber') return toQuantity(BigInt(await rpc.request<string>(req)) - 1n) as T;
+        return rpc.request<T>(req);
+      },
+    };
+    return { lb, caughtUp: () => void (behind = false) };
   };
 
   test('BUG-1900-INT-01: the fill block missing on the node once: the next look keeps the header, receipt and received; the fill confirms with them on the real router', async () => {
@@ -651,5 +669,44 @@ live('Executor against the stand router (make intent-genesis)', () => {
     } finally {
       jest.restoreAllMocks();
     }
+  });
+
+  test('BUG-1900-INT-03: a header of another block at the fill height is refused; the next look keeps the header whose hash the receipt names, on the real router', async () => {
+    try {
+      const s = await scenario();
+      const lag = lagOnce('other-fork');
+      await s.executor.start();
+      const sent = await s.executor.deliver(s.orderHash, 0);
+      const included = await s.state('included');
+      expect(lag.missed()).toBe(1);
+      expect(included.txRef).toBe(sent.txHash);
+      expect(included.inclusion!.header.hash).toBe(included.inclusion!.blockHash);
+      await mine(2);
+      const fill = await s.state('confirmed');
+      expect(fill.inclusion!.header.hash).toBe(fill.inclusion!.receipt.blockHash);
+      expect(await s.filled()).toBe(true);
+      s.executor.stop();
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('BUG-1900-INT-04: behind a load balancer the nonce count runs a block ahead of the head and the receipts: a fill the real router holds is never failed, and confirms once the node catches up', async () => {
+    const { lb, caughtUp } = behindBalancer();
+    const s = await scenario({ rpc: lb });
+    await s.executor.start();
+    const sent = await s.executor.deliver(s.orderHash, 0);
+    expect(sent).toMatchObject({ status: 'sent' });
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [sent.txHash] })).toMatchObject({ status: '0x1' });
+    expect(await s.fill()).toMatchObject({ state: 'sent' });
+
+    caughtUp();
+    await mine(2);
+    const fill = await s.state('confirmed');
+    expect(fill).toMatchObject({ txRef: sent.txHash });
+    expect(await s.filled()).toBe(true);
+    expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    s.executor.stop();
   });
 });
