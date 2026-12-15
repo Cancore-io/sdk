@@ -333,7 +333,7 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
     ['on a contract the party signs', { actingParties: [ATTACKER], signatories: [ME, ATTACKER] }],
     ['the public fetch of a registry entry other than the party’s', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00other-entry', actingParties: [ME], signatories: [OPERATOR, ME] }],
     ['the fetch of the party’s own entry under a package not named cancore-intent', { packageName: 'evil', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00en', actingParties: [ME], signatories: [OPERATOR, ME] }],
-    ['a cancore-intent choice other than the entry’s fetch', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_Deactivate', actingParties: [ME], signatories: [OPERATOR, ME] }],
+    ['a cancore-intent choice on the party’s own entry other than its fetch', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_Deactivate', contractId: '00en', actingParties: [ME], signatories: [OPERATOR, ME] }],
   ])('BUG-1906: a choice %s outside the registry’s factories is refused', (_name, over) => {
     const proxy: TransactionNode = {
       nodeId: '40', kind: 'exercise', contractId: '00proxy', packageName: 'evil', templateId: `${'ee'.repeat(32)}:Evil:Proxy`, choice: 'Proxy_Run',
