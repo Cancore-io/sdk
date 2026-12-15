@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  * Modified by Cancore: rewritten synchronous on @noble/hashes; int64 encoded from its exact decimal;
  * an exercise node without a seed is an error; a node reached twice is an error; a node seed is checked
- * (32 bytes; one on every create and exercise node hashed, none on any other node).
+ * (32 bytes; one on every create and exercise node hashed, none on any other node); a contract id is lower-case hex.
  */
 /**
  * Canton's hashes the node recomputes before it signs (interactive submission
@@ -70,7 +70,8 @@ const text = (value = ''): Uint8Array => bytes(utf8ToBytes(value));
 const bool = (value: boolean): Uint8Array => Uint8Array.of(value ? 1 : 0);
 
 function hexBytes(value = ''): Uint8Array {
-  if (!/^([0-9a-fA-F]{2})*$/.test(value)) throw new TypeError('not a hex contract id');
+  // Lower case only: `0A…` and `0a…` would encode alike and hash alike while a view reads two contracts (BUG-1898).
+  if (!/^([0-9a-f]{2})*$/.test(value)) throw new TypeError('not a hex contract id');
   const out = new Uint8Array(value.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
   return bytes(out);

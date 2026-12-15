@@ -10,6 +10,9 @@
   one and a wallet signed the malicious one.
 - Also refused: two seeds for one node, a seed for a fetch, a rollback or an absent node, a create node without a
   seed, and two nodes under one node id. Transactions a Canton participant prepares meet every rule.
+- A contract id with an upper-case hex digit is refused, in a node, a value or an input contract: `0A…` and `0a…`
+  encoded to the same bytes, so two contracts a view tells apart shared one hash. Canton writes contract ids in lower
+  case.
 
 ## 0.4.14
 

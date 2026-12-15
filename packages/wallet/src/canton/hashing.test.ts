@@ -227,6 +227,30 @@ describe('BUG-1898: a node seed is 32 bytes, on the create and exercise nodes on
     expect(() => hashPreparedTransactionV2(unseededCreate)).toThrow('create node 4 has no seed');
   });
 
+  test('TC-SDK-1898-05: a contract id in upper case is refused, in a node, in a value and in an input contract, as Digital Asset’s hashing refuses it', async () => {
+    const upper = (edit: (tx: PreparedTransaction) => void): PreparedTransaction => {
+      const tx = richTransaction();
+      edit(tx);
+      return tx;
+    };
+    const inNode = upper((tx) => {
+      const create = tx.transaction!.nodes[4]!.versionedNode;
+      if (create.oneofKind === 'v1' && create.v1.nodeType.oneofKind === 'create') create.v1.nodeType.create.contractId = '0A'.repeat(34);
+    });
+    const inValue = upper((tx) => {
+      const create = tx.transaction!.nodes[4]!.versionedNode;
+      if (create.oneofKind === 'v1' && create.v1.nodeType.oneofKind === 'create') create.v1.nodeType.create.argument = v.record({ cid: v.cid('0A'.repeat(34)) });
+    });
+    const inInput = upper((tx) => {
+      const input = tx.metadata!.inputContracts[0]!.contract;
+      if (input.oneofKind === 'v1') input.v1.contractId = '0A'.repeat(34);
+    });
+    for (const tx of [inNode, inValue, inInput]) {
+      expect(() => hashPreparedTransactionV2(tx)).toThrow('not a hex contract id');
+      await expect(hashPreparedTransaction(tx, 'hex')).rejects.toThrow();
+    }
+  });
+
   test('TC-SDK-1898-04: two nodes under one id are refused before either is hashed', () => {
     const tx = richTransaction();
     tx.transaction!.nodes.push({ ...tx.transaction!.nodes[2]!, nodeId: '1' });
