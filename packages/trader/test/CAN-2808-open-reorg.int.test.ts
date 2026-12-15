@@ -355,22 +355,25 @@ live('CAN-2808: V-E2 against reorgs of the open on the stand router', () => {
     return { rpc: node, stop: () => child.kill() };
   }
 
-  test('TC-SDK-1907-INT-01 BUG-1907: RouterEventWatcher — a backup node one block behind the scanned range never answers it, the open is reported once a node that holds the block answers', async () => {
+  // anvil refuses a range above its head, as geth does; a node that answers such a range with the logs it has is the loss the unit test reproduces.
+  test('TC-SDK-1907-INT-01 BUG-1907: RouterEventWatcher — a backup node one block behind the scanned range is never asked for its logs, the open is reported once a node that holds the block answers', async () => {
     const intent = await openIntent();
-    const backup = await laggingNode(intent.block - 1n, 8547);
+    const lagging = await laggingNode(intent.block - 1n, 8547);
+    const backup = { ...recordingRpc(lagging.rpc), stop: lagging.stop };
     try {
       let primaryLogsDown = true;
       const primary: EvmRpc = {
         label: 'primary',
         request: <T>(request: EvmRpcRequest) => (request.method === 'eth_getLogs' && primaryLogsDown ? Promise.reject(new Error('primary: eth_getLogs timed out')) : rpc.request<T>(request)),
       };
-      const client = new ChainClient({ chain, endpoints: [primary, backup.rpc], maxHeadLagBlocks: 5, logger });
+      const client = new ChainClient({ chain, endpoints: [primary, backup], maxHeadLagBlocks: 5, logger });
       const updates: RouterEventUpdate[] = [];
       const watcher = new RouterEventWatcher({ client, router, confirmations: 1, fromBlock: intent.block, onUpdate: (u) => void updates.push(u), logger });
 
       await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'unavailable' });
       expect(updates).toEqual([]);
       expect(watcher.cursor).toBe(intent.block);
+      expect(backup.calls.filter((c) => c.method === 'eth_getLogs')).toEqual([]);
 
       primaryLogsDown = false;
       await watcher.poll();
@@ -392,8 +395,10 @@ live('CAN-2808: V-E2 against reorgs of the open on the stand router', () => {
         if (!reorged && request.method === 'eth_getBlockByNumber' && request.params?.[0] === lastChunkEnd) {
           reorged = true;
           await revert(beforeOpen);
+          // anvil builds the same block again from the same parent and transaction: an empty block first moves the open.
+          await mine(1);
           await openIntent(first.order);
-          await mine(11);
+          await mine(10);
         }
         return rpc.request<T>(request);
       },
