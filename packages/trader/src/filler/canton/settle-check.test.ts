@@ -104,7 +104,7 @@ const pinContract = (over: Record<string, DamlValue> = {}) => ({
 const OTHER_REG_PKG = 'bc'.repeat(32);
 const OTHER_ADMIN = 'other-admin::1220bb';
 /** A receipt allocation the settle runs on `templateId` with the party's authority (CAN-3352). */
-const allocate = (templateId: string, signatories: string[], interfaceId = `${'99'.repeat(32)}:Splice.Api.Token.AllocationInstructionV2:AllocationFactory`): TransactionNode => ({
+const allocate = (templateId: string, signatories: string[], interfaceId = `${'99'.repeat(32)}:Splice.Api.Token.AllocationInstructionV2:AllocationFactory`): ExerciseNode => ({
   nodeId: '30', kind: 'exercise', contractId: '00af', packageName: 'registry', templateId, interfaceId,
   choice: 'AllocationFactory_Allocate', chosenValue: v.record({}), actingParties: [ME, OPERATOR], signatories, stakeholders: signatories, consuming: false, children: [],
 });
@@ -329,6 +329,7 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
   test.each<[string, Partial<ExerciseNode>]>([
     ['acting as the party', { actingParties: [ME], signatories: [ATTACKER] }],
     ['on a contract the party signs', { actingParties: [ATTACKER], signatories: [ME, ATTACKER] }],
+    ['the public fetch of a registry entry other than the party’s', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00other-entry', actingParties: [ME], signatories: [OPERATOR, ME] }],
     ['a cancore-intent choice other than the entry’s fetch', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_Deactivate', actingParties: [ME], signatories: [OPERATOR, ME] }],
   ])('BUG-1906: a choice %s outside the registry’s factories is refused', (_name, over) => {
     const proxy: TransactionNode = {

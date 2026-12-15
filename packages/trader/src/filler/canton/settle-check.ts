@@ -134,7 +134,6 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
         refuse(`the settle consumes ${qualified(n.templateId)} ${n.contractId} of the party`);
       }
     }
-    checkPayeeReach(tx, root, payee);
 
     const pinned = expect.factories ?? CANTON_TRANSFER_FACTORIES;
     checkAllocationFactories(nodes, intent.asset.admin, pinned);
@@ -151,6 +150,7 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
     const guardian = registryGuardiansOf(pinned)[intent.asset.admin];
     if (guardian === undefined && isCnrxRegistry(registry)) refuse(`the pin names no guardian for the CNRX registry of ${intent.asset.admin}: nothing tells its holdings from a G' supply's`);
     checkBatchFactory(batch, intent.asset.admin, pinned);
+    checkPayeeReach(tx, root, payee, expect.entryCid);
     const credited = creditedTo(nodes, payee, intent, registry, guardian);
     if (credited !== payout) refuse(`the party is credited ${decimal(credited)}, not ${decimal(payout)}`);
   };
@@ -167,11 +167,11 @@ function checkBatchFactory(batch: ExerciseNode, admin: string, pinned: Readonly<
 
 /**
  * Where the party's authority goes below the settle (BUG-1906), whatever code the root runs: an action that acts as the
- * party or that it signs is its registry entry's public fetch, or a factory of the pinned registry — every
- * `AllocationFactory_Allocate` and the one `SettlementFactory_SettleBatch`, checked as such — whose own subtree is the
- * registry's code. A transfer of the payout away, or a contract the party would sign, is refused.
+ * party or that it signs is the public fetch of its own registry entry, or a factory of the pinned registry — every
+ * `AllocationFactory_Allocate` and the one `SettlementFactory_SettleBatch`, which the caller has checked as such before —
+ * whose own subtree is the registry's code. A transfer of the payout away, or a contract the party would sign, is refused.
  */
-function checkPayeeReach(tx: CantonTransaction, root: ExerciseNode, payee: string): void {
+function checkPayeeReach(tx: CantonTransaction, root: ExerciseNode, payee: string, entryCid: string): void {
   const pending = [...root.children];
   while (pending.length > 0) {
     const n = tx.nodes[pending.pop() as string] as TransactionNode;
@@ -179,7 +179,8 @@ function checkPayeeReach(tx: CantonTransaction, root: ExerciseNode, payee: strin
     if (n.kind !== 'exercise' || n.choice === ALLOCATE || n.choice === SETTLE_BATCH) continue;
     const name = `${qualified(n.templateId)}.${n.choice}`;
     const lendsPayeeAuthority = n.actingParties.includes(payee) || n.signatories.includes(payee);
-    if (lendsPayeeAuthority && !(n.packageName === INTENT_PACKAGE_NAME && PAYEE_INTENT_CHOICES.has(name))) refuse(`the party's authority reaches ${name}`);
+    const readsOwnEntry = n.packageName === INTENT_PACKAGE_NAME && PAYEE_INTENT_CHOICES.has(name) && n.contractId === entryCid;
+    if (lendsPayeeAuthority && !readsOwnEntry) refuse(`the party's authority reaches ${name} ${n.contractId}`);
     pending.push(...n.children);
   }
 }
