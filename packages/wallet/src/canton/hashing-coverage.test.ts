@@ -173,30 +173,33 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     await expect(library(wide(10_001))).rejects.toThrow('the limit is 10000');
   });
 
-  test.each<[string, (tx: PreparedTransaction) => void, string]>([
-    ['a node id that is not decimal', (tx) => { tx.transaction!.nodes[2]!.nodeId = '02'; }, '"02" is not a node id'],
-    ['a node id past int32', (tx) => { tx.transaction!.nodes[2]!.nodeId = '2147483648'; }, '"2147483648" is not a node id'],
-    ['an empty rollback', (tx) => { tx.transaction!.nodes[2]!.versionedNode = node('2', { oneofKind: 'rollback', rollback: { children: [] } }).versionedNode; }, 'rollback node 2 has no children'],
-    ['a missing template id', (tx) => { const t = v1(tx, '2'); if (t.oneofKind === 'fetch') t.fetch.templateId = undefined; }, 'an identifier is missing'],
-    ['missing submitter info', (tx) => { tx.metadata!.submitterInfo = undefined; }, 'the metadata has no submitter info'],
-    ['a preparation time past 9999', (tx) => { tx.metadata!.preparationTime = 253_402_300_800_000_000n; }, 'is outside the range of a Daml timestamp'],
-    ['a preparation time of 2^63 (negative as int64, before 0001)', (tx) => { tx.metadata!.preparationTime = 2n ** 63n; }, 'is outside the range of a Daml timestamp'],
-    ['an input contract created before 0001', (tx) => { tx.metadata!.inputContracts[0]!.createdAt = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp'],
-    ['a timestamp value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'timestamp', timestamp: '253402300800000000' } }; }, 'is outside the range of a Daml timestamp'],
-    ['a contract id of odd length, whose last digit no byte would carry', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = '0'.repeat(67); }, 'not a hex contract id'],
-    ['a date value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: 2_932_897 } }; }, 'is outside the range of a Daml date'],
-  ])('TC-SDK-1903-09: %s is refused, as the library refuses it', async (_what, edit, message) => {
+  test.each<[string, (tx: PreparedTransaction) => void, string, string]>([
+    ['a node id that is not decimal', (tx) => { tx.transaction!.nodes[2]!.nodeId = '02'; }, '"02" is not a node id', 'INVALID_NODE_ID'],
+    ['a node id past int32', (tx) => { tx.transaction!.nodes[2]!.nodeId = '2147483648'; }, '"2147483648" is not a node id', 'INVALID_NODE_ID'],
+    ['an empty rollback', (tx) => { tx.transaction!.nodes[2]!.versionedNode = node('2', { oneofKind: 'rollback', rollback: { children: [] } }).versionedNode; }, 'rollback node 2 has no children', 'MISSING_FIELD'],
+    ['a missing template id', (tx) => { const t = v1(tx, '2'); if (t.oneofKind === 'fetch') t.fetch.templateId = undefined; }, 'an identifier is missing', 'MISSING_FIELD'],
+    ['missing submitter info', (tx) => { tx.metadata!.submitterInfo = undefined; }, 'the metadata has no submitter info', 'MISSING_FIELD'],
+    ['a preparation time past 9999', (tx) => { tx.metadata!.preparationTime = 253_402_300_800_000_000n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
+    ['a preparation time of 2^63 (negative as int64, before 0001)', (tx) => { tx.metadata!.preparationTime = 2n ** 63n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
+    ['an input contract created before 0001', (tx) => { tx.metadata!.inputContracts[0]!.createdAt = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
+    ['a timestamp value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'timestamp', timestamp: '253402300800000000' } }; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
+    ['a contract id of odd length, whose last digit no byte would carry', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = '0'.repeat(67); }, 'not a hex contract id', 'INVALID_HEX'],
+    ['a date value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: 2_932_897 } }; }, 'is outside the range of a Daml date', 'INVALID_VALUE'],
+  ])('TC-SDK-1903-09: %s is refused, as the library refuses it', async (_what, edit, message, code) => {
     const tx = edited(edit);
     expect(() => hashPreparedTransactionV2(tx)).toThrow(message);
-    await expect(library(tx)).rejects.toThrow();
+    await expect(library(tx)).rejects.toMatchObject({ code });
   });
 
-  test('TC-SDK-1903-10: the edges of Daml’s time range hash as the library hashes them, and a contract id of megabytes is read without a stack overflow', async () => {
+  test('TC-SDK-1903-10: the edges of Daml’s time and date range and the largest node id hash as the library hashes them, and a contract id of megabytes is read without a stack overflow', async () => {
     const edges = edited((tx) => {
       tx.metadata!.preparationTime = 253_402_300_799_999_999n;
       tx.metadata!.inputContracts[0]!.createdAt = 2n ** 64n - 62_135_596_800_000_000n;
       const t = v1(tx, '1');
-      if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: -719_162 } };
+      if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'list', list: { elements: [{ sum: { oneofKind: 'date', date: -719_162 } }, { sum: { oneofKind: 'date', date: 2_932_896 } }] } } };
+      tx.transaction!.nodes[2]!.nodeId = '2147483647';
+      const e = v1(tx, '0');
+      if (e.oneofKind === 'exercise') e.exercise.children = ['1', '2147483647'];
     });
     expect(bytesToHex(hashPreparedTransactionV2(edges))).toBe(await library(edges));
     const huge = edited((tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'contractId', contractId: 'ab'.repeat(5_000_000) } }; });

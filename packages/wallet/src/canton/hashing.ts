@@ -299,7 +299,7 @@ function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<strin
 
 const inputContract = (c: Metadata_InputContract): Uint8Array => {
   if (c.contract.oneofKind !== 'v1') throw new TypeError('unsupported input contract version');
-  return concat(timestamp(c.createdAt), sha256(createNode(c.contract.v1, 'unused_node_id', new Map(), `input contract ${c.contract.v1.contractId}`)));
+  return concat(timestamp(c.createdAt), sha256(createNode(c.contract.v1, 'unused_node_id', new Map(), `input contract ${c.contract.v1.contractId.slice(0, 20)}`)));
 };
 
 function metadataHash(m: Metadata | undefined): Uint8Array {
