@@ -183,6 +183,7 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     ['a preparation time of 2^63 (negative as int64, before 0001)', (tx) => { tx.metadata!.preparationTime = 2n ** 63n; }, 'is outside the range of a Daml timestamp'],
     ['an input contract created before 0001', (tx) => { tx.metadata!.inputContracts[0]!.createdAt = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp'],
     ['a timestamp value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'timestamp', timestamp: '253402300800000000' } }; }, 'is outside the range of a Daml timestamp'],
+    ['a contract id of odd length, whose last digit no byte would carry', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = '0'.repeat(67); }, 'not a hex contract id'],
     ['a date value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: 2_932_897 } }; }, 'is outside the range of a Daml date'],
   ])('TC-SDK-1903-09: %s is refused, as the library refuses it', async (_what, edit, message) => {
     const tx = edited(edit);
