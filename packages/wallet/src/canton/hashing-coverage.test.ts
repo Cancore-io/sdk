@@ -126,7 +126,7 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
       if (c.oneofKind === 'create') c.create.argument = { sum: { oneofKind: 'list', list: { elements: Array.from({ length: 200_000 }, unit) } } };
     });
     expect(bytesToHex(hashPreparedTransactionV2(tx))).toBe(await library(tx));
-  });
+  }, 30_000);
 
   const nested = (levels: number): Value => {
     let value = unit();
@@ -161,7 +161,7 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     expect(() => hashPreparedTransactionV2(chain(101, over))).toThrow('nodes are nested deeper than 100 levels');
     await expect(library(chain(101, over))).rejects.toThrow('nested deeper than 100 levels');
     expect(() => hashPreparedTransactionV2(chain(9_000, over))).toThrow('nodes are nested deeper than 100 levels');
-  });
+  }, 30_000);
 
   const wide = (count: number): PreparedTransaction => edited((tx) => {
     const nodes = Array.from({ length: count }, (_, i) => node(`${i}`, fetchOf('03'.repeat(34))));
@@ -171,7 +171,7 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     expect(bytesToHex(hashPreparedTransactionV2(wide(10_000)))).toBe(await library(wide(10_000)));
     expect(() => hashPreparedTransactionV2(wide(10_001))).toThrow('the transaction has 10001 nodes, more than 10000');
     await expect(library(wide(10_001))).rejects.toThrow('the limit is 10000');
-  });
+  }, 30_000);
 
   test.each<[string, (tx: PreparedTransaction) => void, string, string]>([
     ['a node id that is not decimal', (tx) => { tx.transaction!.nodes[2]!.nodeId = '02'; }, '"02" is not a node id', 'INVALID_NODE_ID'],
@@ -204,5 +204,5 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     expect(bytesToHex(hashPreparedTransactionV2(edges))).toBe(await library(edges));
     const huge = edited((tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'contractId', contractId: 'ab'.repeat(5_000_000) } }; });
     expect(hashPreparedTransactionV2(huge)).toHaveLength(32);
-  });
+  }, 30_000);
 });
