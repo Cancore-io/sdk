@@ -288,6 +288,21 @@ describe('BUG-1907 no router event is lost or reported early', () => {
     expect(seen()).toEqual([]);
   });
 
+  test('a log below the requested range (an endpoint that ignores fromBlock) fails the read instead of being reported again', async () => {
+    const chain = new FakeChain(1n);
+    chain.emit(ROUTER, 'Filled', filled(A), 95n);
+    const { watcher, seen } = watch([chain], { confirmations: 0 });
+    await watcher.poll();
+    chain.mine(1n);
+    const original = chain.request.bind(chain);
+    chain.request = (async (request) => {
+      if (request.method !== 'eth_getLogs') return original(request);
+      return original({ method: 'eth_getLogs', params: [{ ...(request.params![0] as object), fromBlock: '0x0' }] });
+    }) as typeof chain.request;
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', message: expect.stringContaining('eth_getLogs 101..101 returned a log of block 95') });
+    expect(seen()).toEqual(['added Filled 0xaa @95']);
+  });
+
   test('a null entry in eth_getLogs fails over to an endpoint that answers logs, not a raw TypeError', async () => {
     const chain = new FakeChain(1n);
     chain.emit(ROUTER, 'Filled', filled(A), 95n);
