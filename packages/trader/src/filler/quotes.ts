@@ -419,7 +419,7 @@ export class QuoteDesk {
     if (!cantonSource && !isEvmChainId(route.src)) return 'malformed';
     // No quote without a key to act on the order: the fill key of an EVM
     // destination; for a Canton destination, the one of the (EVM) source, which settles.
-    // An EVM source needs its own fill key too: it sends `settle` there (BUG-1902).
+    // Any EVM source settles, so it needs its own fill key on an EVM destination too (BUG-1902).
     const keyed = [route.dst, route.src].filter(isEvmChainId);
     if (!this.options.cantonEnabled && (cantonSource || route.dst.startsWith('canton:'))) return 'no-fill-key';
     if (keyed.length === 0 || keyed.some((chain) => !this.options.fillSigners[chain])) return 'no-fill-key';

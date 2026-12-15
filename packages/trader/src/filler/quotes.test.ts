@@ -537,6 +537,7 @@ describe('quote.reconfirm → onReconfirm → quote.reconfirm.reply (T-20)', () 
     await h.desk.onReconfirm(delivery(reconfirm(h.clock, { order: order({ originChainId: '10', destination }) })));
     expect(h.seenReconfirms).toHaveLength(0);
     expect(h.protocol.sent[0]).toMatchObject({ type: 'quote.reconfirm.reply', accept: false });
+    expect(h.logger.entries).toContainEqual(expect.objectContaining({ message: 'quotes: reconfirm declined', fields: expect.objectContaining({ reason: 'no-fill-key' }) }));
   });
 
   test("another filler's order: no answer at all and the hook is not asked (FS-14)", async () => {
@@ -725,6 +726,7 @@ describe('through createFiller and a crafted filler-gateway', () => {
     expect(await store.quotes.listQuotes('rq-canton')).toEqual([]);
 
     // N-12: an EVM source with no router in the config is one the filler cannot verify or settle on — no quote.
+    // Every fill key needs a router, so since BUG-1902 such a source is skipped earlier, as no-fill-key.
     socket.receive(gateway.frame({ ...request(clock, { requestId: 'rq-137', route: { src: 'eip155:137', dst: 'eip155:1' } }), fillerId: FILLER }));
     await settle();
     expect(socket.sentFrames().filter((f) => f.type === 'quote')).toHaveLength(1);

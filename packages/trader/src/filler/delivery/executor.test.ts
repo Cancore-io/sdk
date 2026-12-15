@@ -107,7 +107,7 @@ async function world(options: WorldOptions = {}) {
     return r?.state === 'receipted' && r.sentAtMs !== undefined && r.receipt ? r : undefined;
   };
   const executor = (instanceId = 'r1', delivery: DeliveryOptions = { ...TIMING, ...options.delivery }, extra: Partial<ExecutorOptions> = {}) =>
-    new Executor({ store, chains, fillSigners: { [DST]: fillSigner }, fillerId: FILLER, receipted, instanceId, clock, logger, events, delivery, ...extra });
+    new Executor({ store, chains, fillSigners: { 'eip155:56': fillSigner, [DST]: fillSigner }, fillerId: FILLER, receipted, instanceId, clock, logger, events, delivery, ...extra });
 
   /** Moves the process clock and the chain together, a second at a time: one block per second, mining the mempool. */
   const tick = async (ms: number, mine = true) => {
