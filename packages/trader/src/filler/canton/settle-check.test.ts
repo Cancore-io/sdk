@@ -267,7 +267,8 @@ describe('intent.settle of a CNRX registry with a guardian G: G accounts for eve
   });
 
   test('TC-SDK-3132-07: a CNRX pin that names no guardian refuses the settle — fail-closed, even for G-marked holdings', () => {
-    refused(() => settleWith({ guardian: undefined })(prepared(), [honest()]), /the pin names no guardian for the CNRX registry of cancore::1220aa/);
+    // The receipt runs on a factory that needs no guardian, so the refusal is the pin's missing G, not the allocation check's.
+    refused(() => settleWith({ guardian: undefined })(prepared(), [honest({ receiptFactory: `${REG_PKG}:Other.Rules:Rules` })]), /the pin names no guardian for the CNRX registry of cancore::1220aa/);
   });
 
   test('TC-SDK-3132-08: a registry that is not cnrx-registry needs no guardian and credits a holding whatever its mark', () => {
