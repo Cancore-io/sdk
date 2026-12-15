@@ -1,4 +1,4 @@
-import { type Create, type DamlTransaction_Node, PreparedTransaction, type Value } from '@canton-network/core-ledger-proto';
+import { type Create, type DamlTransaction_Node, Metadata, PreparedTransaction, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { concat, decodePreparedTransaction, hashPreparedTransactionV2 } from './hashing';
@@ -72,6 +72,15 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     expect(() => decodePreparedTransaction(b64(tampered))).toThrow(/99/);
     await expect(hashPreparedTransaction(b64(tampered), 'hex')).rejects.toThrow('unknown field 99');
     expect(() => decodePreparedTransaction(b64(bytes))).not.toThrow();
+    // The same field inside the metadata: read leniently there, then written back with the message.
+    const honest = transaction();
+    const metadata = Metadata.fromBinary(concat(Metadata.toBinary(honest.metadata!), Uint8Array.of(0x98, 0x06, 0x01)));
+    expect(() => decodePreparedTransaction(b64(PreparedTransaction.toBinary({ ...honest, metadata })))).toThrow(/99/);
+  });
+
+  test('TC-SDK-1903-02: a global key mapping, which no LF 2.1 transaction has and scheme V2 does not hash, is refused', () => {
+    const tx = edited((t) => { t.metadata!.globalKeyMapping = [{ key: key.key, value: { sum: { oneofKind: 'contractId', contractId: '01'.repeat(34) } } }]; });
+    expect(() => hashPreparedTransactionV2(tx)).toThrow('metadata: a global key mapping is not covered by hashing scheme V2');
   });
 
   test.each<[string, (tx: PreparedTransaction) => void]>([
@@ -135,23 +144,61 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     await expect(library(withArgument(nested(102)))).rejects.toThrow('nested deeper than 101 levels');
   });
 
-  const rollbackChain = (levels: number): PreparedTransaction => edited((tx) => {
-    const nodes = Array.from({ length: levels - 1 }, (_, i) => node(`${i}`, { oneofKind: 'rollback', rollback: { children: [`${i + 1}`] } }));
-    tx.transaction = { version: '2.1', roots: ['0'], nodes: [...nodes, node(`${levels - 1}`, fetchOf('03'.repeat(34)))], nodeSeeds: [] };
+  const rollbackOver = (i: number): NodeType => ({ oneofKind: 'rollback', rollback: { children: [`${i + 1}`] } });
+  const exerciseOver = (i: number): NodeType => {
+    const t = v1(transaction(), '0');
+    if (t.oneofKind !== 'exercise') throw new Error('not an exercise');
+    return { oneofKind: 'exercise', exercise: { ...t.exercise, children: [`${i + 1}`] } };
+  };
+  /** `levels` levels of nodes: a chain of rollbacks or exercises over one fetch. */
+  const chain = (levels: number, over: (i: number) => NodeType): PreparedTransaction => edited((tx) => {
+    const nodes = Array.from({ length: levels - 1 }, (_, i) => node(`${i}`, over(i)));
+    const nodeSeeds = over === exerciseOver ? nodes.map((_, i) => ({ nodeId: i, seed: new Uint8Array(32).fill(i % 256) })) : [];
+    tx.transaction = { version: '2.1', roots: ['0'], nodes: [...nodes, node(`${levels - 1}`, fetchOf('03'.repeat(34)))], nodeSeeds };
   });
-  test('TC-SDK-1903-07: nodes 100 levels deep hash as the library hashes them; 101 levels and 20 000 levels are refused, not a stack overflow', async () => {
-    expect(bytesToHex(hashPreparedTransactionV2(rollbackChain(100)))).toBe(await library(rollbackChain(100)));
-    expect(() => hashPreparedTransactionV2(rollbackChain(101))).toThrow('nodes are nested deeper than 100 levels');
-    await expect(library(rollbackChain(101))).rejects.toThrow('nested deeper than 100 levels');
-    expect(() => hashPreparedTransactionV2(rollbackChain(20_000))).toThrow(/more than 10000|nested deeper than 100 levels/);
+  test.each([['rollbacks', rollbackOver], ['exercises', exerciseOver]] as const)('TC-SDK-1903-07: %s 100 levels deep hash as the library hashes them; 101 levels and 9 000 levels are refused, not a stack overflow', async (_kind, over) => {
+    expect(bytesToHex(hashPreparedTransactionV2(chain(100, over)))).toBe(await library(chain(100, over)));
+    expect(() => hashPreparedTransactionV2(chain(101, over))).toThrow('nodes are nested deeper than 100 levels');
+    await expect(library(chain(101, over))).rejects.toThrow('nested deeper than 100 levels');
+    expect(() => hashPreparedTransactionV2(chain(9_000, over))).toThrow('nodes are nested deeper than 100 levels');
   });
 
-  test('TC-SDK-1903-08: more than 10 000 nodes are refused before any is hashed, as the library refuses them', async () => {
-    const wide = edited((tx) => {
-      const nodes = Array.from({ length: 10_001 }, (_, i) => node(`${i}`, fetchOf('03'.repeat(34))));
-      tx.transaction = { version: '2.1', roots: nodes.map((n) => n.nodeId), nodes, nodeSeeds: [] };
+  const wide = (count: number): PreparedTransaction => edited((tx) => {
+    const nodes = Array.from({ length: count }, (_, i) => node(`${i}`, fetchOf('03'.repeat(34))));
+    tx.transaction = { version: '2.1', roots: nodes.map((n) => n.nodeId), nodes, nodeSeeds: [] };
+  });
+  test('TC-SDK-1903-08: 10 000 nodes hash as the library hashes them; 10 001 are refused before any is hashed, as the library refuses them', async () => {
+    expect(bytesToHex(hashPreparedTransactionV2(wide(10_000)))).toBe(await library(wide(10_000)));
+    expect(() => hashPreparedTransactionV2(wide(10_001))).toThrow('the transaction has 10001 nodes, more than 10000');
+    await expect(library(wide(10_001))).rejects.toThrow('the limit is 10000');
+  });
+
+  test.each<[string, (tx: PreparedTransaction) => void, string]>([
+    ['a node id that is not decimal', (tx) => { tx.transaction!.nodes[2]!.nodeId = '02'; }, '"02" is not a node id'],
+    ['a node id past int32', (tx) => { tx.transaction!.nodes[2]!.nodeId = '2147483648'; }, '"2147483648" is not a node id'],
+    ['an empty rollback', (tx) => { tx.transaction!.nodes[2]!.versionedNode = node('2', { oneofKind: 'rollback', rollback: { children: [] } }).versionedNode; }, 'rollback node 2 has no children'],
+    ['a missing template id', (tx) => { const t = v1(tx, '2'); if (t.oneofKind === 'fetch') t.fetch.templateId = undefined; }, 'an identifier is missing'],
+    ['missing submitter info', (tx) => { tx.metadata!.submitterInfo = undefined; }, 'the metadata has no submitter info'],
+    ['a preparation time past 9999', (tx) => { tx.metadata!.preparationTime = 253_402_300_800_000_000n; }, 'is outside the range of a Daml timestamp'],
+    ['a preparation time of 2^63 (negative as int64, before 0001)', (tx) => { tx.metadata!.preparationTime = 2n ** 63n; }, 'is outside the range of a Daml timestamp'],
+    ['an input contract created before 0001', (tx) => { tx.metadata!.inputContracts[0]!.createdAt = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp'],
+    ['a timestamp value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'timestamp', timestamp: '253402300800000000' } }; }, 'is outside the range of a Daml timestamp'],
+    ['a date value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: 2_932_897 } }; }, 'is outside the range of a Daml date'],
+  ])('TC-SDK-1903-09: %s is refused, as the library refuses it', async (_what, edit, message) => {
+    const tx = edited(edit);
+    expect(() => hashPreparedTransactionV2(tx)).toThrow(message);
+    await expect(library(tx)).rejects.toThrow();
+  });
+
+  test('TC-SDK-1903-10: the edges of Daml’s time range hash as the library hashes them, and a contract id of megabytes is read without a stack overflow', async () => {
+    const edges = edited((tx) => {
+      tx.metadata!.preparationTime = 253_402_300_799_999_999n;
+      tx.metadata!.inputContracts[0]!.createdAt = 2n ** 64n - 62_135_596_800_000_000n;
+      const t = v1(tx, '1');
+      if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: -719_162 } };
     });
-    expect(() => hashPreparedTransactionV2(wide)).toThrow('the transaction has 10001 nodes, more than 10000');
-    await expect(library(wide)).rejects.toThrow('the limit is 10000');
+    expect(bytesToHex(hashPreparedTransactionV2(edges))).toBe(await library(edges));
+    const huge = edited((tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'contractId', contractId: 'ab'.repeat(5_000_000) } }; });
+    expect(hashPreparedTransactionV2(huge)).toHaveLength(32);
   });
 });

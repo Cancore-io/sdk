@@ -6,8 +6,9 @@
  * Modified by Cancore: rewritten synchronous on @noble/hashes; int64 encoded from its exact decimal;
  * an exercise node without a seed is an error; a node reached twice is an error; a node seed is checked
  * (32 bytes; one on every create and exercise node hashed, none on any other node); a contract id is lower-case hex;
- * unknown protobuf fields, fields scheme V2 does not cover, an LF version other than 2.1 and a node no root reaches are
- * errors; nodes and nesting are bounded as in @canton-network/core-tx-hashing 1.3.
+ * unknown protobuf fields, fields scheme V2 does not cover, an LF version other than 2.1, a node no root reaches, a node
+ * id that is not decimal, an empty rollback, a missing template id or submitter info and a time outside Daml's range
+ * are errors; nodes and nesting are bounded as in @canton-network/core-tx-hashing 1.3.
  */
 /**
  * Canton's hashes the node recomputes before it signs (interactive submission
@@ -16,11 +17,12 @@
  * needs neither.
  *
  * The V2 encoding follows `@canton-network/core-tx-visualizer` 1.13 (see the
- * notice above), with four deliberate differences: an `int64` value is encoded from its exact decimal (the
+ * notice above), with these deliberate differences: an `int64` value is encoded from its exact decimal (the
  * library parses it through a double), an exercise node without a seed is
  * an error instead of an undefined read, and a node reached twice (a shared
  * child or a cycle) is an error instead of a walk exponential in its depth, and the node seeds are checked
- * before any node is hashed (BUG-1898). The tests hold this port to the
+ * before any node is hashed (BUG-1898). Whatever `@canton-network/core-tx-hashing` 1.3 refuses under V2 is refused
+ * here too (BUG-1903): what the hash would not cover could change after signing. The tests hold this port to the
  * library on the shapes both handle.
  */
 import {
@@ -51,6 +53,12 @@ const LF_VERSION = '2.1';
 const MAX_NODES = 10_000;
 const MAX_NODE_DEPTH = 100;
 const MAX_VALUE_DEPTH = 101;
+const MAX_NODE_ID = 2 ** 31 - 1;
+/** Daml's time range, 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999Z, in microseconds and in days. */
+const TIMESTAMP_MIN = -62_135_596_800_000_000n;
+const TIMESTAMP_MAX = 253_402_300_799_999_999n;
+const DATE_MIN = -719_162;
+const DATE_MAX = 2_932_896;
 
 export function concat(...parts: Array<Uint8Array | number>): Uint8Array {
   return concatAll(parts);
@@ -80,15 +88,35 @@ function int64(value: bigint | string | number | undefined): Uint8Array {
   return out;
 }
 
+/** Metadata times are uint64 on the wire, signed microseconds in fact: read as int64, as the library reads them. */
+function timestamp(micros: bigint | string): Uint8Array {
+  const value = BigInt.asIntN(64, BigInt(micros));
+  if (value < TIMESTAMP_MIN || value > TIMESTAMP_MAX) throw new TypeError(`time ${value} is outside the range of a Daml timestamp`);
+  return int64(value);
+}
+
+function date(days: number): Uint8Array {
+  if (!(days >= DATE_MIN && days <= DATE_MAX)) throw new TypeError(`date ${days} is outside the range of a Daml date`);
+  return int32(days);
+}
+
 const bytes = (value: Uint8Array): Uint8Array => concat(int32(value.length), value);
 const text = (value = ''): Uint8Array => bytes(utf8ToBytes(value));
 const bool = (value: boolean): Uint8Array => Uint8Array.of(value ? 1 : 0);
 
+const nibble = (code: number): number => (code >= 48 && code <= 57 ? code - 48 : code >= 97 && code <= 102 ? code - 87 : -1);
+
 function hexBytes(value = ''): Uint8Array {
   // Lower case only: `0A…` and `0a…` would encode alike and hash alike while a view reads two contracts (BUG-1898).
-  if (!/^([0-9a-f]{2})*$/.test(value)) throw new TypeError('not a hex contract id');
+  // Parsed by hand: a regex over a contract id of megabytes overflows the stack.
+  if (value.length % 2 !== 0) throw new TypeError('not a hex contract id');
   const out = new Uint8Array(value.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16);
+  for (let i = 0; i < out.length; i++) {
+    const high = nibble(value.charCodeAt(2 * i));
+    const low = nibble(value.charCodeAt(2 * i + 1));
+    if (high < 0 || low < 0) throw new TypeError('not a hex contract id');
+    out[i] = (high << 4) | low;
+  }
   return bytes(out);
 }
 
@@ -97,8 +125,10 @@ const optional = <T>(value: T | undefined | null, encode: (v: T) => Uint8Array):
 const repeated = <T>(values: readonly T[] | undefined, encode: (v: T) => Uint8Array): Uint8Array =>
   concatAll([int32(values?.length ?? 0), ...(values ?? []).map(encode)]);
 
-const identifier = (id: Identifier | undefined): Uint8Array =>
-  concat(text(id?.packageId), repeated((id?.moduleName ?? '').split('.'), text), repeated((id?.entityName ?? '').split('.'), text));
+function identifier(id: Identifier | undefined): Uint8Array {
+  if (!id) throw new TypeError('an identifier is missing');
+  return concat(text(id.packageId), repeated(id.moduleName.split('.'), text), repeated(id.entityName.split('.'), text));
+}
 
 function value(v: Value | undefined, depth = 1): Uint8Array {
   if (depth > MAX_VALUE_DEPTH) throw new TypeError(`a value is nested deeper than ${MAX_VALUE_DEPTH} levels`);
@@ -114,9 +144,9 @@ function value(v: Value | undefined, depth = 1): Uint8Array {
     case 'numeric':
       return concat(3, text(sum.numeric));
     case 'timestamp':
-      return concat(4, int64(sum.timestamp));
+      return concat(4, timestamp(sum.timestamp));
     case 'date':
-      return concat(5, int32(sum.date));
+      return concat(5, date(sum.date));
     case 'party':
       return concat(6, text(sum.party));
     case 'text':
@@ -182,9 +212,9 @@ function checkNoKey(node: Exercise | Fetch, where: string): void {
   if (node.byKey) throw notCovered('byKey', where);
 }
 
-function createNode(create: Create, nodeId: string, seeds: Seeds): Uint8Array {
-  checkLfVersion(create.lfVersion, `node ${nodeId}`);
-  if (create.key !== undefined) throw notCovered('a contract key', `node ${nodeId}`);
+function createNode(create: Create, nodeId: string, seeds: Seeds, where = `node ${nodeId}`): Uint8Array {
+  checkLfVersion(create.lfVersion, where);
+  if (create.key !== undefined) throw notCovered('a contract key', where);
   return concat(
     NODE_ENCODING_VERSION,
     text(create.lfVersion),
@@ -260,6 +290,7 @@ function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<strin
     case 'fetch':
       return sha256(fetchNode(type.fetch, nodeId));
     case 'rollback':
+      if (type.rollback.children.length === 0) throw new TypeError(`rollback node ${nodeId} has no children`);
       return sha256(concat(NODE_ENCODING_VERSION, 3, repeated(type.rollback.children, (child) => nodeHash(child, nodes, seeds, reached, depth + 1))));
     default:
       throw new TypeError(`node ${nodeId}: unsupported node type`);
@@ -268,22 +299,25 @@ function nodeHash(nodeId: string, nodes: Nodes, seeds: Seeds, reached: Set<strin
 
 const inputContract = (c: Metadata_InputContract): Uint8Array => {
   if (c.contract.oneofKind !== 'v1') throw new TypeError('unsupported input contract version');
-  return concat(int64(c.createdAt), sha256(createNode(c.contract.v1, 'unused_node_id', new Map())));
+  return concat(timestamp(c.createdAt), sha256(createNode(c.contract.v1, 'unused_node_id', new Map(), `input contract ${c.contract.v1.contractId}`)));
 };
 
 function metadataHash(m: Metadata | undefined): Uint8Array {
   if (!m) throw new TypeError('no metadata');
   if (m.maxRecordTime !== undefined) throw notCovered('maxRecordTime', 'metadata');
+  if (!m.submitterInfo) throw new TypeError('the metadata has no submitter info');
+  // LF 2.1 has no contract keys, so a key mapping is foreign to a V2 transaction; the hash would not cover it.
+  if (m.globalKeyMapping.length > 0) throw notCovered('a global key mapping', 'metadata');
   const encoded = concat(
     1,
-    repeated(m.submitterInfo?.actAs, text),
-    text(m.submitterInfo?.commandId),
+    repeated(m.submitterInfo.actAs, text),
+    text(m.submitterInfo.commandId),
     text(m.transactionUuid),
     int32(m.mediatorGroup),
     text(m.synchronizerId),
-    optional(m.minLedgerEffectiveTime, int64),
-    optional(m.maxLedgerEffectiveTime, int64),
-    int64(m.preparationTime),
+    optional(m.minLedgerEffectiveTime, timestamp),
+    optional(m.maxLedgerEffectiveTime, timestamp),
+    timestamp(m.preparationTime),
     repeated(m.inputContracts, inputContract),
   );
   return sha256(concat(PREPARED_TRANSACTION_PURPOSE, encoded));
@@ -294,6 +328,8 @@ function transactionHash(t: DamlTransaction | undefined): Uint8Array {
   checkLfVersion(t.version, 'transaction');
   if (t.roots.length === 0) throw new TypeError('the transaction has no roots');
   if (t.nodes.length > MAX_NODES) throw new TypeError(`the transaction has ${t.nodes.length} nodes, more than ${MAX_NODES}`);
+  const odd = t.nodes.find((n) => !/^(0|[1-9][0-9]{0,9})$/.test(n.nodeId) || Number(n.nodeId) > MAX_NODE_ID);
+  if (odd) throw new TypeError(`${JSON.stringify(odd.nodeId.slice(0, 20))} is not a node id`);
   const nodes = new Map(t.nodes.map((n) => [n.nodeId, n] as const));
   if (nodes.size !== t.nodes.length) throw new TypeError('a node id appears twice');
   const seeds = checkedSeeds(t.nodeSeeds, nodes);

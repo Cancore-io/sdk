@@ -926,7 +926,7 @@ describe('the preapproval step of onboard() is signed only as a proposal of the 
   test('anything more than the one create', async () => {
     await refused([await proposal({ signatories: [BOT, MALLORY] })], /the proposal is not signed by this account alone/);
     await refused([await proposal({ extraField: { controller: { sum: { oneofKind: 'party', party: MALLORY } } } })], /the proposal is not of the shape this SDK knows/);
-    await refused([await proposal({ extraNode: createNode('1', holding('e0'.repeat(34), BOT, CC, '1')) })], /carries nodes outside its command|is not reachable from any root/);
+    await refused([await proposal({ extraNode: createNode('1', holding('e0'.repeat(34), BOT, CC, '1')) })], /is not reachable from any root/);
     await refused([await proposal(), await proposal()], /expected the one transaction that proposes the preapproval/);
     await refused([await proposal({ kind: 'transfer' })], /expected the one transaction that proposes the preapproval/);
     await refused([await proposal({ actAs: MALLORY })], /acts as mallory::1220ff/);
@@ -1154,13 +1154,13 @@ describe('every node of an honest DvP transaction, not only the ones the cases a
         for (const [i, original] of (await nodesOf(leg)).entries()) {
           const stray = await remade(leg, (d) => {
             const copy = structuredClone(original);
-            copy.nodeId = `stray-${i}`;
+            copy.nodeId = String(900 + i);
             // A create keeps no id of its own twice: that is refused before the tree is walked.
             const run = copy.versionedNode.oneofKind === 'v1' ? copy.versionedNode.v1.nodeType : undefined;
             if (run?.oneofKind === 'create') run.create.contractId = `5e${String(i).padStart(66, '0')}`;
             d.transaction!.nodes.push(copy);
           });
-          await refused(verifyDvpPrepared(operation, legs.map((l, j) => (j === at ? stray : l)), t), /carries nodes outside its command|is not reachable from any root/);
+          await refused(verifyDvpPrepared(operation, legs.map((l, j) => (j === at ? stray : l)), t), /is not reachable from any root/);
           strays++;
         }
       }
