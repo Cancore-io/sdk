@@ -265,4 +265,11 @@ describe('the plain view of a decoded transaction', () => {
     tx.transaction!.nodes.push({ ...tx.transaction!.nodes[1]! });
     expect(() => transactionView(tx)).toThrow(/appears twice/);
   });
+
+  test('BUG-1958: two disclosed contracts under one contract id are refused', () => {
+    const tx = richTransaction();
+    const disclosed = tx.metadata!.inputContracts[0]!;
+    tx.metadata!.inputContracts.push(structuredClone(disclosed));
+    expect(() => transactionView(tx)).toThrow(/two disclosed contracts under one contract id/);
+  });
 });

@@ -125,6 +125,9 @@ export function transactionView(prepared: PreparedTransaction): CantonTransactio
     if (Object.hasOwn(nodes, n.nodeId)) throw new TypeError(`node ${n.nodeId} appears twice`);
     nodes[n.nodeId] = node(n);
   }
+  // One contract id, one contract: the checks read a disclosed contract by its id, and Canton keeps the last of two under one id.
+  const disclosedIds = m.inputContracts.map((c) => (c.contract.oneofKind === 'v1' ? c.contract.v1.contractId : ''));
+  if (new Set(disclosedIds).size !== disclosedIds.length) throw new TypeError('two disclosed contracts under one contract id');
   return {
     commandId: m.submitterInfo?.commandId ?? '',
     actAs: [...(m.submitterInfo?.actAs ?? [])],
