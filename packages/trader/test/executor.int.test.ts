@@ -597,16 +597,22 @@ live('Executor against the stand router (make intent-genesis)', () => {
   };
 
   /**
-   * One URL in front of two anvil nodes, as a load balancer: the nonce count comes from the fresh one, the head
-   * and the receipts from one a block behind — until `caughtUp()`. Every value is anvil's own.
+   * One URL in front of two anvil nodes, as a load balancer: the nonce count comes from the fresh one, the receipts
+   * from one a block behind, and the head from the one behind — always (`behind`), or only for the head read that
+   * follows a nonce count asked of one block (`after-pinned-count`) — until `caughtUp()`. Every value is anvil's own.
    */
-  const behindBalancer = () => {
+  const behindBalancer = (heads: 'behind' | 'after-pinned-count' = 'behind') => {
     let behind = true;
+    let lagNextHead = false;
     const lb: EvmRpc = {
       label: 'lb',
       async request<T>(req: { method: string; params?: readonly unknown[] }): Promise<T> {
         if (behind && req.method === 'eth_getTransactionReceipt') return null as T;
-        if (behind && req.method === 'eth_blockNumber') return toQuantity(BigInt(await rpc.request<string>(req)) - 1n) as T;
+        if (req.method === 'eth_getTransactionCount' && typeof req.params?.[1] === 'object') lagNextHead = true;
+        if (behind && req.method === 'eth_blockNumber' && (heads === 'behind' || lagNextHead)) {
+          lagNextHead = false;
+          return toQuantity(BigInt(await rpc.request<string>(req)) - 1n) as T;
+        }
         return rpc.request<T>(req);
       },
     };
@@ -698,7 +704,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
     const sent = await s.executor.deliver(s.orderHash, 0);
     expect(sent).toMatchObject({ status: 'sent' });
     await new Promise((resolve) => setTimeout(resolve, 2_000));
-    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [sent.txHash] })).toMatchObject({ status: '0x1' });
+    const mined = await rpc.request<{ status: string; blockNumber: string }>({ method: 'eth_getTransactionReceipt', params: [sent.txHash] });
+    expect(mined).toMatchObject({ status: '0x1', blockNumber: await rpc.request<string>({ method: 'eth_blockNumber', params: [] }) });
     expect(await s.fill()).toMatchObject({ state: 'sent' });
 
     caughtUp();
@@ -706,6 +713,24 @@ live('Executor against the stand router (make intent-genesis)', () => {
     const fill = await s.state('confirmed');
     expect(fill).toMatchObject({ txRef: sent.txHash });
     expect(await s.filled()).toBe(true);
+    expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    s.executor.stop();
+  });
+
+  test('BUG-1900-INT-05: behind a load balancer whose next head read after a pinned nonce count lands on the lagging node: the router is read in the block of that count, so a fill it holds is never failed', async () => {
+    const { lb, caughtUp } = behindBalancer('after-pinned-count');
+    const s = await scenario({ rpc: lb });
+    await s.executor.start();
+    const sent = await s.executor.deliver(s.orderHash, 0);
+    expect(sent).toMatchObject({ status: 'sent' });
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [sent.txHash] })).toMatchObject({ status: '0x1' });
+    expect(await s.fill()).toMatchObject({ state: 'sent' });
+    expect(logger.entries.some((e) => e.message === 'delivery: the router holds the fill, its receipt is not visible yet' && e.fields?.orderHash === s.orderHash)).toBe(true);
+
+    caughtUp();
+    await mine(2);
+    expect(await s.state('confirmed')).toMatchObject({ txRef: sent.txHash });
     expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
     s.executor.stop();
   });

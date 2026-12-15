@@ -870,7 +870,10 @@ export class Executor {
       if (late) return this.included(t, late.tx, late.receipt, late.depth, txs);
       // The count and the router are read in one block: a count from a fresh node beside a block from a lagging one would fail a fill that executed.
       const at = await driver.client.pin('latest');
-      if ((await driver.transactionCount(at)) <= t.lease.nonce) return false;
+      if ((await driver.transactionCount(at)) <= t.lease.nonce) {
+        logger.warn('delivery: the nonce looks spent, not yet in the block read', { chain: driver.chain, nonce: t.lease.nonce.toString(), block: at.blockHash });
+        return false;
+      }
       if (fill?.orderHash && fill.attempt !== undefined) {
         // Only this delivery key can fill the order: filled(orderHash) means one of its fills executed, whatever an endpoint's receipts say.
         const executed = await this.executedFill(t, fill, txs, at);
@@ -911,7 +914,7 @@ export class Executor {
    * holds a fill for the order, its `Filled` log names the transaction: that
    * receipt goes through the inclusion path; without a log or a receipt yet
    * the nonce stays tracked (an endpoint lagging, a reorg under way) — never
-   * failed. `'not-filled'` when the router holds no fill.
+   * failed. `'not-filled'` when the router holds no fill in block `at`, where the spent count was read.
    */
   private async executedFill(t: Tracker, fill: InFlightTransaction, txs: readonly InFlightTransaction[], at: { blockHash: Hex }): Promise<boolean | 'not-filled'> {
     const readers = this.options.chains.get(t.driver.chain);
