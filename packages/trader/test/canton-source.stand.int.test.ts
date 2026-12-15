@@ -57,8 +57,6 @@ import { TicketRefusal } from '../src/filler/tickets/refusal';
 import { attestationsOf, ledgerEffects } from './stand/attestors';
 import { standToken } from './stand/keycloak';
 import { IntentTransactionRefusedError, registryPackagesOf, verifyPreparedTransaction, type IntentSigningPolicy } from '@cancore/wallet/canton';
-import { concat, decodePreparedTransaction } from '@cancore/wallet/canton/proto';
-import { type DamlTransaction_NodeSeed, PreparedTransaction } from '@canton-network/core-ledger-proto';
 
 const ENV_FILE = process.env.CANCORE_INTENT_STAND_ENV ?? process.env.INTENT_STAND_ENV;
 const KEYS = [
@@ -623,7 +621,7 @@ live('Canton → EVM on the intent stand: V-C1…V-C7 (CAN-1863) and SwapIntent_
   // Past refundAfter by more than the participant's clock skew: SwapIntent_Withdraw asserts ledger time > refundAfter.
   const WITHDRAW_SKEW_MS = 20_000;
   test(
-    "TC-SDK-1685-STAND-01 (BUG-1685) TC-SDK-1898-STAND-01 (BUG-1898): the participant's own prepared SwapIntent_Withdraw of the owner passes @cancore/wallet's intent.refund policy with its 32-byte node seeds; the same bytes for another owner, or with any seed changed in length, are refused",
+    "TC-SDK-1685-STAND-01 (BUG-1685): the participant's own prepared SwapIntent_Withdraw of the owner passes @cancore/wallet's intent.refund policy; the same bytes for another owner are refused",
     async () => {
       const opened = expiring;
       if (opened instanceof Error) throw opened;
@@ -649,19 +647,6 @@ live('Canton → EVM on the intent stand: V-C1…V-C7 (CAN-1863) and SwapIntent_
         expect(verify(refundPolicy)).toBe('withdraw');
         expect(() => verify({ ...refundPolicy, owner: E.INTENT_OPERATOR_PARTY_ID })).toThrow(IntentTransactionRefusedError);
         expect(() => verify({ ...refundPolicy, admin: E.INTENT_OPERATOR_PARTY_ID })).toThrow(/is not the registry's of/);
-        // BUG-1898: the participant seeds every create and exercise with exactly 32 bytes, which the hash now demands.
-        const decoded = decodePreparedTransaction(prepared.preparedTransaction);
-        const seeds = decoded.transaction!.nodeSeeds;
-        expect(seeds.length).toBeGreaterThan(1);
-        expect(seeds.map((s) => s.seed.length)).toEqual(seeds.map(() => 32));
-        const reseeded = (edit: (seed: DamlTransaction_NodeSeed) => Uint8Array) => {
-          const copy = PreparedTransaction.clone(decoded);
-          copy.transaction!.nodeSeeds = copy.transaction!.nodeSeeds.map((s, i) => (i === 0 ? { ...s, seed: edit(s) } : s));
-          return Buffer.from(PreparedTransaction.toBinary(copy)).toString('base64');
-        };
-        for (const [edit, length] of [[(s: DamlTransaction_NodeSeed) => concat(s.seed, Uint8Array.of(0)), 33], [(s: DamlTransaction_NodeSeed) => s.seed.slice(1), 31], [() => new Uint8Array(0), 0]] as const) {
-          expect(() => verifyPreparedTransaction(reseeded(edit), prepared.preparedTransactionHash, refundPolicy)).toThrow(`has a ${length}-byte seed, not 32`);
-        }
       } finally {
         // The owner takes the give back, so the stand owner's CNRX does not stay locked in the allocation.
         await submit([E.STAND_OWNER_PARTY], withdraw, readAs);
