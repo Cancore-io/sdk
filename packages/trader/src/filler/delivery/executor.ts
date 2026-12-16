@@ -61,6 +61,7 @@ import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, T
 import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
 import type { FillRefusal } from './refusal';
 import { awaitValidFrom } from './validFrom';
+import { trackClaimElsewhere } from './claim';
 
 // ---------------------------------------------------------------------------
 // Options
@@ -440,7 +441,7 @@ export class Executor {
     // A fill already recorded is driven from its nonce, never sent again (N-15).
     const existing = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
     if (existing && existing.state !== 'pending') return { status: 'tracking', ...(existing.txRef ? { txHash: existing.txRef as Hex } : {}) };
-    if (existing && existing.owner !== instanceId && (existing.leaseUntilMs ?? 0) > (await store.now())) return { status: 'tracking', detail: 'another replica is sending it' };
+    if (existing && existing.owner !== instanceId && (existing.leaseUntilMs ?? 0) > (await store.now())) return trackClaimElsewhere(this.options, orderHash, attempt, this.redeliver(orderHash, attempt), 'another replica is sending it');
 
     const validUntilMs = Number(issued.ticket.validUntil) * 1000;
     const guard = () => clock.now() + readers.config.sendGuardSec * 1000 > validUntilMs;
@@ -450,9 +451,7 @@ export class Executor {
       driver,
       validFrom: issued.ticket.validFrom,
       pollMs: this.delivery.pollIntervalMs,
-      wake: () => {
-        if (!this.stopped) void this.deliver(orderHash, attempt);
-      },
+      wake: this.redeliver(orderHash, attempt),
       onChainLag: (detail) => this.options.logger.warn('delivery: not sent yet, the latest block is short of validFrom', { orderHash, attempt, detail }),
     });
     if (notYetValid) return notYetValid;
@@ -484,10 +483,10 @@ export class Executor {
       await tx.putFill({ orderHash, attempt, chain, txRef: '', amount: amount.toString(), state: 'pending', owner: instanceId, leaseUntilMs: now + this.delivery.nonceLeaseTtlMs, updatedAtMs: now });
       return true;
     });
-    if (!claimed) return { status: 'tracking' };
+    if (!claimed) return trackClaimElsewhere(this.options, orderHash, attempt, this.redeliver(orderHash, attempt));
 
     const allowance = await this.ensureAllowance(driver, readers, token, amount, guard, () => this.holdClaim(orderHash, attempt));
-    if (allowance === 'lost') return { status: 'tracking', detail: 'another replica took the attempt over' };
+    if (allowance === 'lost') return trackClaimElsewhere(this.options, orderHash, attempt, this.redeliver(orderHash, attempt), 'another replica took the attempt over');
     if (allowance !== true) return allowance === 'retry' ? this.retry(orderHash, attempt, validUntilMs, readers, 'allowance not ready') : this.refuse(orderHash, attempt, 'allowance', allowance, true);
 
     const call: TransactionCall = {
@@ -508,7 +507,7 @@ export class Executor {
     let lease: NonceLease;
     let tx: InFlightTransaction;
     try {
-      if (!(await this.holdClaim(orderHash, attempt))) return { status: 'tracking', detail: 'another replica took the attempt over' };
+      if (!(await this.holdClaim(orderHash, attempt))) return trackClaimElsewhere(this.options, orderHash, attempt, this.redeliver(orderHash, attempt), 'another replica took the attempt over');
       ({ lease, tx } = await this.acquire(driver, async (taken) => ({ lease: taken, tx: await this.sendRecorded(driver, taken, call, gasLimit, await driver.marketFees(), orderHash, attempt) })));
     } catch (error) {
       if (error instanceof FeeCeilingError) return this.refuse(orderHash, attempt, 'fee-ceiling', error.message, true);
@@ -558,6 +557,7 @@ export class Executor {
     return sent;
   }
 
+  private readonly redeliver = (orderHash: Hex, attempt: number) => () => { if (!this.stopped) void this.deliver(orderHash, attempt); };
   /**
    * Extends this replica's claim on a `pending` attempt; false when the claim
    * is no longer this replica's (another one took it over after it expired).

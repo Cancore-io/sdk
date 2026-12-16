@@ -240,6 +240,22 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
   });
 
+  test('TC-SDK-BUG-1911-04: another replica claims between the read and the claim → looked at again when its lease ends, taken over', async () => {
+    const h = harness({ script: ['closed-at-prepare'] });
+    await h.seed(h.ticket);
+    const withOrder = h.store.withOrder.bind(h.store);
+    let calls = 0;
+    h.store.withOrder = (async (hash: Hex, fn: Parameters<typeof withOrder>[1]) => {
+      if (++calls === 2) await withOrder(hash, (tx) => tx.putFill(dead(START + 10_000)));
+      return withOrder(hash, fn);
+    }) as typeof h.store.withOrder;
+    await expect(h.run()).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('another replica') });
+    expect(h.calls).toHaveLength(0);
+    await h.advance(10_001);
+    expect(h.calls).toHaveLength(1);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
+  });
+
   test('TC-SDK-1867-47: its lease expired and no time is left → sent, not pending forever', async () => {
     const h = harness({ validUntilSec: START / 1000 + 10, script: [] });
     await h.seed(h.ticket);

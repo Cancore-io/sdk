@@ -935,6 +935,53 @@ describe('review sdk#65', () => {
   });
 });
 
+describe('BUG-1911: a pending claim of a replica that died before its nonce is taken over', () => {
+  const deadClaim = (w: Awaited<ReturnType<typeof world>>, leaseUntilMs: number) =>
+    w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '100', state: 'pending', owner: 'r2', leaseUntilMs, updatedAtMs: w.clock.now() }));
+
+  test('TC-SDK-BUG-1911-01: its lease still runs → tracked, looked at again when it ends, and the fill goes out', async () => {
+    const w = await world();
+    await deadClaim(w, w.clock.now() + 5_000);
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(1);
+    expect(await fillOf(w)).toMatchObject({ state: expect.stringMatching(/^(sent|included|confirmed)$/) });
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-02: another replica claims between the read and the claim → looked at again when its lease ends', async () => {
+    const w = await world();
+    const listOpen = w.store.nonces.listOpen.bind(w.store.nonces);
+    let raced = false;
+    w.store.nonces.listOpen = async (...args: Parameters<typeof listOpen>) => {
+      if (!raced) {
+        raced = true;
+        await deadClaim(w, w.clock.now() + 5_000);
+      }
+      return listOpen(...args);
+    };
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-03: a stopped executor takes nothing over once the lease ends', async () => {
+    const w = await world();
+    await deadClaim(w, w.clock.now() + 5_000);
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    executor.stop();
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(0);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+  });
+});
+
 describe('CAN-2894: executedFill canonicality', () => {
   const otherHash = `0x${'ab'.repeat(32)}` as Hex;
   const staleBlockHash = `0x${'cd'.repeat(32)}` as Hex;
