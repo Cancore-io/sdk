@@ -16,7 +16,9 @@ import {
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { hashOrder, hashTicket, type FillerChains } from '../chain';
+import { FillerStoppedError } from '../errors';
 import type { FillerEvent } from '../events';
+import type { EvmRpc, EvmRpcRequest } from '../rpc';
 import { cantonFingerprint } from '../canton/legs';
 import { createFiller, type CantonConfig, type Filler, type FillerConfig, type TicketOfferDecision } from '../filler';
 import type { CantonLedger } from '../ledger';
@@ -1110,5 +1112,83 @@ describe('no fill without a receipt (T-22): receipted() is the only gate', () =>
       tx.putTicket({ orderHash, attempt: 0, state, updatedAtMs: 0, ...(handedOver ? { sentAtMs: 1 } : {}), ...(handedOver === 'unsent' ? { unsent: true as const } : {}), receipt: { type: 'ticket.receipt', id: 'r' } as never }),
     );
     expect((await desk.receipted(orderHash, 0)) !== undefined).toBe(mayFill);
+  });
+});
+
+// BUG-1915: after stop() no sweep, retry, approve, fill or ticket POST of the filler runs, and start() never resurrects it.
+describe('BUG-1915: the lifecycle of createFiller()', () => {
+  test('BUG-1915 stop() during the finality probe: start() rejects FillerStoppedError and starts no sweep or session', async () => {
+    const clock = new FakeClock();
+    const w = world(clock);
+    let releaseProbe!: () => void;
+    const probe = new Promise<void>((resolve) => (releaseProbe = resolve));
+    const dst: EvmRpc = {
+      request: async <T,>(request: EvmRpcRequest): Promise<T> => {
+        if (request.method === 'eth_getBlockByNumber' && request.params?.[0] === 'finalized') await probe;
+        return w.dst.request<T>(request);
+      },
+    };
+    const ws = createFakeWebSocketFactory();
+    const filler = createFiller({
+      gatewayUrl: 'wss://filler-gateway.example/v1',
+      fillerId: FILLER,
+      gatewaySigner: createTestGatewaySigner(GATEWAY_KEY, clock).address,
+      ticketSigners: [ticketSigner.address],
+      quoteSigner: quote,
+      fillSigners: { 'eip155:56': fill, 'eip155:1': fill },
+      rpc: { 'eip155:56': [w.src], 'eip155:1': [dst] },
+      chains: { 'eip155:56': { router: SRC_ROUTER, ...POLICY }, 'eip155:1': { router: DST_ROUTER, ...POLICY, openConfirmations: 'finalized' } },
+      tickets: { deltaIssueMs: 3_000 },
+      store: new InMemoryFillerStore(clock),
+      webSocket: ws.factory,
+      fetch: createFakeFetch().fetch,
+      clock,
+      instanceId: 'replica-1',
+    });
+    filler.onQuoteRequest(async () => null);
+    filler.onReconfirm(async () => false);
+    filler.onTicketOffer(async () => 'accept');
+
+    const started = filler.start();
+    await settle();
+    await filler.stop();
+    releaseProbe();
+
+    await expect(started).rejects.toBeInstanceOf(FillerStoppedError);
+    await expect(filler.start()).rejects.toBeInstanceOf(FillerStoppedError);
+    await settle();
+    expect(ws.sockets).toHaveLength(0);
+    expect(clock.pending).toBe(0);
+  });
+
+  test('BUG-1915 start() called again returns the same promise and adds no second sweep loop', async () => {
+    const h = await harness();
+    const timers = h.clock.pending;
+    await h.filler.start();
+    await h.filler.start();
+    expect(h.clock.pending).toBe(timers);
+    await h.filler.stop();
+  });
+
+  test('BUG-1915 stop() while the Settler and delivery sweeps run leaves no timer behind', async () => {
+    const h = await harness();
+    h.clock.advance(60_000);
+    const stopped = h.filler.stop();
+    await stopped;
+    await settle();
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('BUG-1915 a refused ticket POST is not sent again after stop()', async () => {
+    const h = await harness();
+    h.answer.intent = () => ({ status: 500, body: h.gateway.frame({ type: 'error', fillerId: FILLER, code: 'INTERNAL', message: 'refused' }) });
+    h.socket.receive(h.gateway.frame(h.offerFrame()));
+    await settle();
+    expect(h.sent('ticket.intent')).toHaveLength(1);
+    await h.filler.stop();
+    h.clock.advance(5_000);
+    await settle();
+    expect(h.sent('ticket.intent')).toHaveLength(1);
+    expect(h.clock.pending).toBe(0);
   });
 });

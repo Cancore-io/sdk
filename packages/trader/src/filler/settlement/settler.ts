@@ -132,6 +132,7 @@ export class Settler {
   private readonly attested = new Set<string>();
   private readonly refundAfters = new Map<Hex, bigint>();
   private timer: Cancel | undefined;
+  private started = false;
   private stopped = false;
 
   constructor(private readonly options: SettlerOptions) {
@@ -149,8 +150,11 @@ export class Settler {
 
   /** Sweeps now and then every `pullIntervalMs`. */
   start(): void {
+    if (this.started && !this.stopped) return;
+    this.started = true;
     this.stopped = false;
     const loop = () => {
+      if (this.stopped) return;
       this.timer = this.options.clock.schedule(this.settings.pullIntervalMs, () => {
         if (this.stopped) return;
         void this.sweep().finally(loop);

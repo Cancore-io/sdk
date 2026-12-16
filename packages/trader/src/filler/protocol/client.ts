@@ -142,6 +142,7 @@ export class FillerProtocolClient implements SessionListener {
    */
   start(): Promise<void> {
     const session = this.requireSession();
+    if (this.stopped) return Promise.reject(new FillerStoppedError());
     return new Promise<void>((resolve, reject) => {
       this.started = { resolve, reject };
       session.start();

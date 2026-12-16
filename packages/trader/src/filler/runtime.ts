@@ -32,6 +32,29 @@ export const systemClock: Clock = {
   },
 };
 
+/** `clock` whose `cancelAll()` cancels every callback still pending: a stopped component leaves no timer behind. */
+export function trackedClock(clock: Clock): Clock & { cancelAll(): void } {
+  const pending = new Set<Cancel>();
+  return {
+    now: () => clock.now(),
+    schedule(delayMs, callback) {
+      const cancel = clock.schedule(delayMs, () => {
+        pending.delete(cancel);
+        callback();
+      });
+      pending.add(cancel);
+      return () => {
+        pending.delete(cancel);
+        cancel();
+      };
+    },
+    cancelAll() {
+      for (const cancel of pending) cancel();
+      pending.clear();
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Logger
 // ---------------------------------------------------------------------------

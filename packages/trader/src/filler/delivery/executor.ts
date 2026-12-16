@@ -50,7 +50,7 @@ import { erc20Allowance } from '../chain/erc20';
 import { fillDepth, type ChainReaders, type FillerChains } from '../chain';
 import type { EvmChainId } from '../chains';
 import type { EventSink, FillerEvent, FillerStage } from '../events';
-import type { Cancel, Clock, Logger } from '../runtime';
+import { trackedClock, type Cancel, type Clock, type Logger } from '../runtime';
 import type { CantonOperations } from '../canton/operations';
 import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
@@ -196,10 +196,13 @@ export class Executor {
   private settleLostListener: SettleLostListener | undefined;
   private started = false;
   private stopped = false;
+  /** The retry and wake-up timers of deliveries, cancelled by `stop()`. */
+  private readonly timers: ReturnType<typeof trackedClock>;
   private readonly canton: CantonDelivery | undefined;
   private readonly gas: GasReporter;
 
   constructor(private readonly options: ExecutorOptions) {
+    this.timers = trackedClock(options.clock);
     this.gas = new GasReporter({ events: options.events, alert: (event) => this.emit(event), logger: options.logger, clock: options.clock });
     const d = options.delivery ?? {};
     this.delivery = {
@@ -222,7 +225,7 @@ export class Executor {
           instanceId: options.instanceId,
           leaseMs: this.delivery.nonceLeaseTtlMs,
           retryMs: this.delivery.pollIntervalMs,
-          clock: options.clock,
+          clock: this.timers,
           logger: options.logger,
           events: options.events,
           ...(options.onFilled ? { onFilled: options.onFilled } : {}),
@@ -286,6 +289,7 @@ export class Executor {
     this.started = true;
     this.stopped = false;
     const sweep = () => {
+      if (this.stopped) return;
       this.sweep = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => {
         if (this.stopped) return;
         void this.claim().then(() => this.topUpConfigured()).finally(sweep);
@@ -300,6 +304,7 @@ export class Executor {
     this.stopped = true;
     this.canton?.stop();
     this.sweep?.();
+    this.timers.cancelAll();
     for (const tracker of this.trackers.values()) tracker.cancel?.();
     this.trackers.clear();
   }
@@ -405,6 +410,7 @@ export class Executor {
    * a fill already under way is driven, never sent again.
    */
   deliver(orderHash: Hex, attempt: number): Promise<DeliveryResult> {
+    if (this.stopped) return Promise.resolve({ status: 'waiting', detail: 'delivery stopped' });
     const k = `${orderHash.toLowerCase()}:${attempt}`;
     const running = this.busy.get(k);
     if (running) return running;
@@ -446,7 +452,7 @@ export class Executor {
     const guard = () => clock.now() + readers.config.sendGuardSec * 1000 > validUntilMs;
     if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`);
     const notYetValid = await awaitValidFrom({
-      clock,
+      clock: this.timers,
       driver,
       validFrom: issued.ticket.validFrom,
       pollMs: this.delivery.pollIntervalMs,
@@ -598,6 +604,8 @@ export class Executor {
       } catch {
         return 'retry';
       }
+      // Stopped: neither an approve nor the fill goes out; the claim is released for any replica.
+      if (this.stopped) return 'retry';
       if (allowance >= amount) return true;
       if (guard()) return `allowance ${allowance} < ${amount} and no time left to approve`;
       try {
@@ -1059,13 +1067,13 @@ export class Executor {
     });
     const at = clock.now() + this.delivery.pollIntervalMs;
     if (at + readers.config.sendGuardSec * 1000 > validUntilMs) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
-    if (!this.stopped) clock.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));
+    if (!this.stopped) this.timers.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));
     this.options.logger.warn('delivery: not sent yet, retrying', { orderHash, attempt, detail });
     return { status: 'waiting', detail };
   }
 
   private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => this.options.clock.schedule(ms, resolve));
+    return new Promise((resolve) => this.timers.schedule(ms, resolve));
   }
 
   private stage(stage: FillerStage, orderHash: Hex | undefined, attempt: number | undefined, detail: Readonly<Record<string, string | number | boolean>>): void {

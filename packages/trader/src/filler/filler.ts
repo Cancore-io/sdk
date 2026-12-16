@@ -10,7 +10,7 @@ import { isEvmChainId, type EvmChainId } from './chains';
 import { FillerChains, type ChainConfig } from './chain';
 import { TicketVerifier, type EscrowVerification } from './tickets/checks';
 import { DEFAULT_OFFER_REPLY_MARGIN_MS, TicketDesk, type TicketOfferHook } from './tickets/desk';
-import { FillerConfigError, NotImplementedError } from './errors';
+import { FillerConfigError, FillerStoppedError, NotImplementedError } from './errors';
 import { Executor, type DeliveryOptions } from './delivery/executor';
 import { DEFAULT_SETTLEMENT, Settler, type SettleCheck, type SettlementOptions } from './settlement/settler';
 import { FillerProtocolClient, DEFAULT_REST_POLL_INTERVAL_MS } from './protocol/client';
@@ -575,6 +575,7 @@ export function createFiller(config: FillerConfig): Filler {
   let reconfirmHook: ReconfirmHook | undefined;
   let ticketHook: TicketOfferHook | undefined;
   let starting: Promise<void> | undefined;
+  let stopped = false;
   new QuoteDesk({
     cantonEnabled: Boolean(config.canton),
     fillerId: config.fillerId,
@@ -664,16 +665,28 @@ export function createFiller(config: FillerConfig): Filler {
       if (!reconfirmHook) throw new FillerConfigError('onReconfirm', 'register the hook before start()');
       if (!ticketHook) throw new FillerConfigError('onTicketOffer', 'register the hook before start()');
       if (!context.fetch) throw new FillerConfigError('fetch', 'no global fetch; pass an HttpFetch for the REST fallback');
-      await probeFinalityTags(chains);
-      // Delivery does not wait for filler-gateway: receipted attempts and in-flight nonces resume from the store at once.
-      void delivery.start().catch((error: unknown) => logger.error('delivery: resume failed', { error: String(error) }));
-      settler.start();
-      starting ??= protocol.start();
+      starting ??= (async () => {
+        if (stopped) throw new FillerStoppedError();
+        try {
+          await probeFinalityTags(chains);
+        } catch (error) {
+          // A failed probe starts nothing, so start() may be called again.
+          starting = undefined;
+          throw error;
+        }
+        if (stopped) throw new FillerStoppedError();
+        // Delivery does not wait for filler-gateway: receipted attempts and in-flight nonces resume from the store at once.
+        void delivery.start().catch((error: unknown) => logger.error('delivery: resume failed', { error: String(error) }));
+        settler.start();
+        await protocol.start();
+      })();
       return starting;
     },
     async stop() {
+      stopped = true;
       settler.stop();
       delivery.stop();
+      tickets.stop();
       await protocol.stop();
     },
     canton,
