@@ -170,5 +170,7 @@ export const amuletInstruction = (honest: Create): Create => {
     templateId: template('Splice.AmuletTransferInstruction', 'AmuletTransferInstruction', PKG.amulet),
     argument: v.record({ transfer: transfer ?? v.record({}) }),
     signatories: [DEV.dso, ...honest.signatories.filter((p) => p !== DEV.dso)],
+    // No registry operator: CC's instruction is the DSO's, the sender's and the receiver's.
+    stakeholders: [DEV.dso, ...honest.stakeholders.filter((p) => p !== DEV.dso && p !== DEV.utilityOperator)],
   };
 };
