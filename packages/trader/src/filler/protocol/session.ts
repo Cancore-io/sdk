@@ -425,7 +425,7 @@ export class GatewaySession {
   }
 
   private onError(error: unknown): void {
-    // The adapter reports the close next; closing here covers an adapter that does not.
+    // The adapter may report the close next, or never; closeSocket settles the session either way.
     this.options.logger.warn('filler-gateway: socket error', { error: this.redact(socketErrorText(error)) });
     this.closeSocket(CLOSE_SOCKET_ERROR, 'socket error');
   }
@@ -473,7 +473,7 @@ export class GatewaySession {
     try {
       socket.close(code, reason);
     } catch (error) {
-      this.options.logger.warn('filler-gateway: close failed', { error: String(error) });
+      this.options.logger.warn('filler-gateway: close failed', { error: this.redact(error) });
     }
     if (ending) this.clearTimers();
     else this.onClose(code, reason);

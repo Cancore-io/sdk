@@ -684,7 +684,8 @@ describe('heartbeat and reconnect', () => {
     h.clock.advance(60_000);
     await settle();
     expect(h.ws.sockets).toHaveLength(2);
-    expect(h.events.events.filter((e) => (e as { stage?: string }).stage === 'disconnected')).toHaveLength(1);
+    const disconnects = h.events.events.filter((e) => e.type === 'stage' && e.stage === 'disconnected');
+    expect(disconnects).toEqual([expect.objectContaining({ detail: expect.objectContaining({ code: CLOSE_HEARTBEAT }) })]);
     h.client.stop();
   });
 
