@@ -1610,6 +1610,26 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     executor.stop();
   });
 
+  test('BUG-1908-14: our own unjournaled fill whose fillConfirmations depth takes longer than the lookback is confirmed once deep, never failed', async () => {
+    const w = await world({ chain: { fillConfirmations: 6_000 } });
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...GAS, ...fillCall(w, w.ticket), gasLimit: 150_000n });
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    executor.watch(driver, lease);
+    await w.tick(8_000, false);
+    w.dst.mine(5_001n); // FILLED_LOOKBACK blocks past the first read, the fill still 997 blocks short of its depth
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).not.toMatchObject({ state: 'failed' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    w.dst.mine(1_000n);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    executor.stop();
+  });
+
   test('BUG-1908-12: the fill of another delivery key fails our attempt only once it is fillConfirmations deep; until then the nonce stays tracked', async () => {
     const w = await world({ chain: { fillConfirmations: 3 } });
     w.dst.token(TOKEN).setBalance(other.address, 1_000n).approve(other.address, DST_ROUTER, 1_000n);

@@ -51,7 +51,7 @@ describe('BUG-1908: locateFill reads the Filled logs from below the block the fi
     return { driver, ranges };
   }
 
-  test('BUG-1908-09: from FILLED_LOOKBACK below the first read up to `at`, 2 000 blocks a read; still read FILLED_LOOKBACK blocks after it, past that lost without a read', async () => {
+  test('BUG-1908-09: from FILLED_LOOKBACK below the first read up to `at`, 2 000 blocks a read, never past FILLED_LOOKBACK above it; with no log of its own past that, lost', async () => {
     const track: { filledBy?: bigint } = {};
     const first = node(10_000n);
     expect(await locateFill(first.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen' });
@@ -60,9 +60,9 @@ describe('BUG-1908: locateFill reads the Filled logs from below the block the fi
     const last = node(15_000n);
     expect(await locateFill(last.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen' });
     expect(last.ranges).toEqual([[5_000n, 6_999n], [7_000n, 8_999n], [9_000n, 10_999n], [11_000n, 12_999n], [13_000n, 14_999n], [15_000n, 15_000n]]);
-    const past = node(15_001n);
+    const past = node(15_001n, { logs: [{ ...filled(tx(1), { attempt: 0 }), blockNumber: '0x2328' }] });
     expect(await locateFill(past.driver, ROUTER, own, AT, track)).toEqual({ kind: 'lost', why: 'the router holds a fill whose Filled log is past the lookback', detail: { filledBy: '10000' } });
-    expect(past.ranges).toEqual([]);
+    expect(past.ranges).toEqual(last.ranges);
     const young = node(100n);
     await locateFill(young.driver, ROUTER, own, AT, {});
     expect(young.ranges).toEqual([[0n, 100n]]);
@@ -76,5 +76,15 @@ describe('BUG-1908: locateFill reads the Filled logs from below the block the fi
     expect(await located({ logs: theirs, receipt: receiptOf(tx(1), 1), canonical: false })).toMatchObject({ kind: 'unseen', why: 'the fill receipt is not canonical yet' });
     expect(await located({ logs: theirs })).toMatchObject({ kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet', detail: { txHash: tx(1) } });
     expect(await located({ logs: [filled(tx(2))], receipt: receiptOf(tx(2), 1) })).toMatchObject({ kind: 'own', txHash: tx(2), depth: 1_001n });
+    expect(await located({ logs: [filled(tx(2))], receipt: receiptOf(tx(2), 1), canonical: false })).toMatchObject({ kind: 'unseen', why: 'the fill receipt is not canonical yet' });
+  });
+
+  test('BUG-1908-13: once the Filled of our own attempt shows, the fill is never lost, however far past the lookback its depth takes', async () => {
+    const track = { filledBy: 10_000n };
+    const late = node(40_000n, { logs: [filled(tx(2))], receipt: receiptOf(tx(2), 1) });
+    expect(await locateFill(late.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'own', txHash: tx(2), depth: 31_001n });
+    expect(late.ranges.at(-1)).toEqual([15_000n, 15_000n]);
+    const unseen = node(40_000n, { logs: [filled(tx(2))] });
+    expect(await locateFill(unseen.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen', detail: { txHash: tx(2) } });
   });
 });

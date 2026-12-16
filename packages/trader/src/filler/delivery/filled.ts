@@ -71,22 +71,24 @@ export type LocatedFill =
   | { kind: 'own'; txHash: Hex; receipt: TransactionReceipt; depth: bigint }
   /** Another attempt, delivery key or filler filled, in a canonical block `depth` deep: `own` never fills. */
   | ({ kind: 'other'; receipt: TransactionReceipt; depth: bigint } & Logged)
-  /** No `Filled` showed in the `FILLED_LOOKBACK` blocks after the fill was first read: none of `own`. */
+  /** No `Filled` of `own` showed in the `FILLED_LOOKBACK` blocks after the fill was first read: none of `own`. */
   | ({ kind: 'lost' } & Logged)
   /** The log or its receipt is not visible yet, or not canonical: look again next tick. */
   | ({ kind: 'unseen' } & Logged);
 
 /**
  * The router held a fill for `own.orderHash` in block `at`; `track.filledBy` keeps the block it was first read in. The
- * logs are read from `FILLED_LOOKBACK` blocks below that block up to `at`, so a log that lags the state stays in reach
- * for as long as it is waited for.
+ * logs are read from `FILLED_LOOKBACK` blocks below that block up to `at`, at most `FILLED_LOOKBACK` above it, so a log
+ * that lags the state stays in reach for as long as it is waited for. Once the log of `own` shows, the fill is never
+ * given up: its receipt and depth are waited for however long they take (a `safe` depth can lag past the lookback).
  */
 export async function locateFill(driver: Pick<TransactionDriver, 'client' | 'receipt' | 'isCanonical'>, router: Hex, own: OwnFill, at: { blockHash: Hex }, track: { filledBy?: bigint }): Promise<LocatedFill> {
   const to = await driver.client.resolve(at);
   const filledBy = (track.filledBy ??= to);
+  const until = filledBy + FILLED_LOOKBACK;
+  const seen = filledSeen(await filledLogs(driver.client, router, own.orderHash, filledBy > FILLED_LOOKBACK ? filledBy - FILLED_LOOKBACK : 0n, to < until ? to : until), own);
   // shortcut: a fill of `own` mined more than FILLED_LOOKBACK blocks before it was first read is taken for none of it, redo with a lower bound from the attempt's first send if replicas stay down that long.
-  if (to - filledBy > FILLED_LOOKBACK) return { kind: 'lost', why: 'the router holds a fill whose Filled log is past the lookback', detail: { filledBy: filledBy.toString() } };
-  const seen = filledSeen(await filledLogs(driver.client, router, own.orderHash, filledBy > FILLED_LOOKBACK ? filledBy - FILLED_LOOKBACK : 0n, to), own);
+  if (!seen?.own && to > until) return { kind: 'lost', why: 'the router holds a fill whose Filled log is past the lookback', detail: { filledBy: filledBy.toString() } };
   const receipt = seen && (await driver.receipt(seen.txHash));
   if (!seen || !receipt) return { kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet', detail: { txHash: seen?.txHash } };
   if (!(await driver.isCanonical(receipt))) return { kind: 'unseen', why: 'the fill receipt is not canonical yet', detail: { txHash: seen.txHash, block: receipt.blockNumber.toString() } };
