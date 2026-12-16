@@ -47,10 +47,31 @@ export function base64UrlToBuffer(b64url: string): Bytes {
   return bytes;
 }
 
-/** WebAuthn extension outputs are typed as `BufferSource` (ArrayBuffer | ArrayBufferView). */
+/**
+ * WebAuthn extension outputs are typed as `BufferSource` (ArrayBuffer | ArrayBufferView).
+ * `ArrayBuffer.isView` and the `Uint8Array` constructor read internal slots, so a buffer from
+ * another realm (an iframe, jsdom, `vm`) converts whole, where `instanceof ArrayBuffer` is false.
+ */
 export function toUint8Array(source: BufferSource): Bytes {
-  if (source instanceof ArrayBuffer) return new Uint8Array(source);
-  return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  if (ArrayBuffer.isView(source)) {
+    if (isArrayBuffer(source.buffer)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  } else if (isArrayBuffer(source)) {
+    return new Uint8Array(source);
+  }
+  // A number or an array-like would make zero bytes here (`new Uint8Array(32)`), enough to pass every PRF length check.
+  throw new TypeError('Expected an ArrayBuffer or an ArrayBuffer view');
+}
+
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
+
+/** The `byteLength` getter checks the internal slot: it throws for anything but an ArrayBuffer of any realm. */
+function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  try {
+    arrayBufferByteLength.call(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
