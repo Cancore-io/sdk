@@ -280,10 +280,10 @@ function createdIn(nodes: Nodes): Map<string, Create> {
 }
 
 /**
- * What the signer may do in the tree, the same for every kind of transaction it signs: no party outside `allowed` (an empty
- * party is a stranger) among the signers, stakeholders, actors, choice observers or argument of a node that changes the ledger,
- * every exercise and fetch on a contract disclosed or created here under the signers and template its node names, a choice
- * it acts in only by `signerActs`, and a contract it signs only when it is its own holding or one `mayCreate` accepts.
+ * What the signer may do in the tree, the same for every kind of transaction it signs: no party outside `allowed` (an empty party is
+ * a stranger) among a node's actors, choice observers or argument, or its signers and stakeholders unless it is a read the account
+ * does not act in; every exercise and fetch on a contract disclosed or created here under the signers and template its node names, a
+ * choice it acts in only by `signerActs`, and a contract it signs only when it is its own holding or one `mayCreate` accepts.
  */
 export function signerBounds(
   nodes: Nodes, inputs: Map<string, Create>, created: Map<string, Create>, party: string, admins: string[], entryCid: string,
@@ -486,7 +486,7 @@ function checkWithdrawnLeg(leg: TransferLeg | undefined, terms: DvpTerms): strin
   return `a leg from ${leg.sender} to ${leg.receiver} is not part of this trade`;
 }
 
-const sameInterface = (a: { moduleName: string; entityName: string } | undefined, b: { moduleName: string; entityName: string }) =>
+export const sameInterface = (a: { moduleName: string; entityName: string } | undefined, b: { moduleName: string; entityName: string }) =>
   !!a && a.moduleName === b.moduleName && a.entityName === b.entityName;
 
 /**
@@ -646,7 +646,7 @@ export const sameTemplate = (contract: Create, exercise: { packageName: string; 
   contract.packageName === exercise.packageName && !!contract.templateId && !!exercise.templateId &&
   contract.templateId.moduleName === exercise.templateId.moduleName && contract.templateId.entityName === exercise.templateId.entityName;
 
-const sameId = (a: { packageId: string; moduleName: string; entityName: string } | undefined, b: { packageId: string; moduleName: string; entityName: string } | undefined) =>
+export const sameId = (a: { packageId: string; moduleName: string; entityName: string } | undefined, b: { packageId: string; moduleName: string; entityName: string } | undefined) =>
   !!a && !!b && a.packageId === b.packageId && a.moduleName === b.moduleName && a.entityName === b.entityName;
 
 /** A node's package is trusted only by name AND id. */
