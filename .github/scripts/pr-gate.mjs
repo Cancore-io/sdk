@@ -1,3 +1,5 @@
+// sdk is public and cannot invoke the private Cancore-io/CAEF composite action,
+// so this standalone gate intentionally mirrors Cancore-io/CAEF/scripts/ci/pr-gate-target.mjs.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 
@@ -6,6 +8,7 @@ const CHECKBOX_RE = /^[ \t>]*[-*+][ \t]+\[([ x])\][ \t]+(.+)$/i;
 const KEY_RE = /^\s*([^:\s][^:]*)/;
 const WAIVER_RE = /^(.*?)\s\\?~\s*waived:(?:[^\S\n\r]*[\n\r])*([^\n\r]+)$/i;
 const RP_KEY = "reportportal launch uploaded";
+const BOT_AUTHORS = new Set(["renovate[bot]", "dependabot[bot]"]);
 
 export function parseArgs(argv) {
   const flags = { project: "sdk" };
@@ -31,6 +34,12 @@ export function stripFences(text) {
   return out;
 }
 
+function stripTemplateNoise(body) {
+  return stripFences(body)
+    .replace(/^[ \t>]*[-*+][ \t]+\[[ xX]\].*$/gm, "")
+    .replace(/^[ \t>]*#.*$/gm, "");
+}
+
 function normalizeKey(raw) {
   const m = KEY_RE.exec(raw);
   return m ? m[1].replace(/`/g, "").replace(/\s+/g, " ").trim().toLowerCase() : null;
@@ -50,8 +59,10 @@ export function parseCheckboxes(text) {
 }
 
 function checkChecklist(body, template) {
-  if (!template) return [];
-  const required = parseCheckboxes(template).map((b) => b.key);
+  const required = template ? parseCheckboxes(template).map((b) => b.key) : [];
+  if (required.length === 0) {
+    return [{ rule: "template", message: "base PR template is missing or has no checkboxes", hint: "restore .github/pull_request_template.md on the base branch" }];
+  }
   const boxes = parseCheckboxes(body);
   const violations = [];
   for (const key of required) {
@@ -92,17 +103,20 @@ export async function fetchPrFiles({ repo, prNumber, token, fetchFn = fetch }) {
 }
 
 export async function verifyRpLaunch({ origin, project, id, headSha, token, fetchFn = fetch }) {
-  let res;
+  let res, data;
   try {
     res = await fetchFn(`${origin}/api/v1/${project}/launch/${id}`, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
       signal: AbortSignal.timeout(10000),
     });
+    if (!res.ok) {
+      const hint = res.status >= 500 ? "transient ReportPortal 5xx error; re-run the pr-gate check" : "verify launch ID, project, and RP_API_TOKEN";
+      return [{ rule: "rp-api", message: `ReportPortal launch ${id} returned HTTP ${res.status}`, hint }];
+    }
+    data = await res.json();
   } catch (err) {
-    return [{ rule: "rp-api", message: `ReportPortal request failed: ${err.message}`, hint: "verify ReportPortal availability and launch ID" }];
+    return [{ rule: "rp-api", message: `ReportPortal request failed: ${err.message}`, hint: "transient network or timeout error; re-run the pr-gate check" }];
   }
-  if (!res.ok) return [{ rule: "rp-api", message: `ReportPortal launch ${id} returned HTTP ${res.status}`, hint: "verify launch ID and project" }];
-  const data = await res.json();
   const out = [];
   if (String(data?.status ?? "").toUpperCase() !== "PASSED") {
     out.push({ rule: "rp-status", message: `ReportPortal launch ${id} status is ${data?.status ?? "unknown"}, expected PASSED`, hint: "upload a passing ReportPortal launch" });
@@ -118,9 +132,12 @@ export async function verifyRpLaunch({ origin, project, id, headSha, token, fetc
 }
 
 export async function evaluatePr(facts) {
+  if (BOT_AUTHORS.has((facts.author ?? "").toLowerCase())) {
+    return { violations: [], warnings: [], note: `Skipped pr-gate for automated dependency PR by \`${facts.author}\`.` };
+  }
   const violations = [];
   const warnings = [];
-  if (!TICKET_RE.test(`${facts.title}\n${facts.body}\n${facts.branch}`)) {
+  if (!TICKET_RE.test(`${facts.title}\n${stripTemplateNoise(facts.body)}\n${facts.branch}`)) {
     violations.push({ rule: "ticket-ref", message: "missing CAN-xxx or BUG-xxx ticket reference", hint: "include CAN-xxxx or BUG-xxxx in the PR title, body, or branch" });
   }
   violations.push(...checkChecklist(facts.body, facts.template));
@@ -144,9 +161,9 @@ export async function evaluatePr(facts) {
   return { violations, warnings };
 }
 
-export function renderSummary(violations, warnings = []) {
+export function renderSummary(violations, warnings = [], note = "") {
   const warnBlock = warnings.length ? ["", ...warnings.map((w) => `> **Warning:** ${w}`)] : [];
-  if (violations.length === 0) return ["## PR Gate", "", "All checks passed.", ...warnBlock, ""].join("\n");
+  if (violations.length === 0) return ["## PR Gate", "", note || "All checks passed.", ...warnBlock, ""].join("\n");
   const esc = (s) => String(s).replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
   const rows = violations.map((v) => `| \`${v.rule}\` | ${esc(v.message)} | ${esc(v.hint)} |`);
   return ["## PR Gate", "", `Violations: ${violations.length}.`, ...warnBlock, "", "| Rule | Message | Hint |", "|---|---|---|", ...rows, ""].join("\n");
@@ -157,12 +174,9 @@ function git(args) {
 }
 
 function readTemplateFromBase(base) {
-  try {
-    return git(["show", `${base}:.github/pull_request_template.md`]);
-  } catch {
-    // Absence of a template in base means no template-derived checklist keys are required.
-    return null;
-  }
+  const content = git(["show", `${base}:.github/pull_request_template.md`]);
+  if (parseCheckboxes(content).length === 0) throw new Error("base .github/pull_request_template.md has 0 checkboxes");
+  return content;
 }
 
 export async function main(argv, env = process.env, fetchFn = fetch) {
@@ -180,7 +194,8 @@ export async function main(argv, env = process.env, fetchFn = fetch) {
     process.stderr.write(`pr-gate: ${err.message}\n`);
     return 2;
   }
-  const { violations, warnings } = await evaluatePr({
+  const { violations, warnings, note } = await evaluatePr({
+    author: pr.user?.login ?? "",
     title: pr.title ?? "",
     body: pr.body ?? "",
     branch: pr.head?.ref ?? "",
@@ -191,7 +206,7 @@ export async function main(argv, env = process.env, fetchFn = fetch) {
     rpToken: (env.RP_API_TOKEN ?? "").trim(),
     fetchFn,
   });
-  const summary = renderSummary(violations, warnings);
+  const summary = renderSummary(violations, warnings, note);
   process.stdout.write(summary);
   if (flags.summary) appendFileSync(flags.summary, summary);
   return violations.length > 0 ? 1 : 0;

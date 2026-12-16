@@ -304,4 +304,126 @@ describe("pr-gate", () => {
     assert.doesNotMatch(prGateTestYml, /pull_request_target/);
     assert.doesNotMatch(prGateTestYml, /secrets\./);
   });
+
+  it("@negative ignores CAN-xxxx inside actual PR template checkbox lines when checking ticket-ref (F-2)", async () => {
+    const actualTemplate = readFileSync(new URL("../pull_request_template.md", import.meta.url), "utf8");
+    const checkedTemplate = actualTemplate
+      .replace("Ticket: `CAN-XXXX`", "Ticket: none")
+      .replaceAll("- [ ] ", "- [x] ")
+      .replace("https://reportportal-dev.cancore.app/ui/#sdk/launches/all/<id>", "https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42");
+    const { violations } = await evaluatePr({
+      title: "chore: update something",
+      body: checkedTemplate,
+      branch: "feature/no-ticket",
+      headSha: SHA,
+      project: "sdk",
+      files: ["src/index.ts"],
+      template: actualTemplate,
+    });
+    assert.ok(violations.some((v) => v.rule === "ticket-ref"));
+  });
+
+  it("@negative fails closed when base template is missing or has 0 checkboxes (F-4)", async () => {
+    const missing = await evaluatePr({
+      title: "CAN-4013",
+      body: VALID_BODY,
+      branch: "agent/CAN-4013",
+      headSha: SHA,
+      project: "sdk",
+      files: ["README.md"],
+      template: null,
+    });
+    assert.ok(missing.violations.some((v) => v.rule === "template"));
+
+    const empty = await evaluatePr({
+      title: "CAN-4013",
+      body: VALID_BODY,
+      branch: "agent/CAN-4013",
+      headSha: SHA,
+      project: "sdk",
+      files: ["README.md"],
+      template: "## Empty template\nNo checkboxes here.\n",
+    });
+    assert.ok(empty.violations.some((v) => v.rule === "template"));
+  });
+
+  it("@negative handles 5xx and res.json() failures with transient re-run hint (F-5)", async () => {
+    const baseFacts = {
+      title: "CAN-4013",
+      body: VALID_BODY,
+      branch: "agent/CAN-4013",
+      headSha: SHA,
+      project: "sdk",
+      files: ["src/index.ts"],
+      template: TEMPLATE,
+      rpToken: "tok",
+    };
+
+    const r503 = await evaluatePr({ ...baseFacts, fetchFn: mockFetch(503, {}) });
+    assert.match(r503.violations[0].hint, /transient.*re-run/i);
+
+    const badJson = await evaluatePr({
+      ...baseFacts,
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token"); } }),
+    });
+    assert.equal(badJson.violations[0].rule, "rp-api");
+    assert.match(badJson.violations[0].hint, /transient.*re-run/i);
+  });
+
+  it("@negative rejects RP URL inside HTML comment or code fence and non-.md files in docs-only check (F-6/F-7)", async () => {
+    const commentBody = [
+      "CAN-4013",
+      "- [x] Comments: why-only in English",
+      "- [x] Unit tests & coverage: >= 90%",
+      "- [x] ReportPortal launch uploaded: <!-- https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42 -->",
+    ].join("\n");
+    const commentRes = await evaluatePr({
+      title: "CAN-4013",
+      body: commentBody,
+      branch: "agent/CAN-4013",
+      headSha: SHA,
+      project: "sdk",
+      files: ["docs/foo.ts"],
+      template: TEMPLATE,
+    });
+    assert.ok(commentRes.violations.some((v) => v.rule === "rp-url"));
+
+    const fenceBody = [
+      "CAN-4013",
+      "- [x] Comments: why-only in English",
+      "- [x] Unit tests & coverage: >= 90%",
+      "- [x] ReportPortal launch uploaded: see below",
+      "```",
+      "https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42",
+      "```",
+    ].join("\n");
+    const fenceRes = await evaluatePr({
+      title: "CAN-4013",
+      body: fenceBody,
+      branch: "agent/CAN-4013",
+      headSha: SHA,
+      project: "sdk",
+      files: ["notes.txt"],
+      template: TEMPLATE,
+    });
+    assert.ok(fenceRes.violations.some((v) => v.rule === "rp-url"));
+  });
+
+  it("@happy skips gate for renovate[bot] and dependabot[bot] with explicit summary note", async () => {
+    for (const author of ["renovate[bot]", "dependabot[bot]"]) {
+      const res = await evaluatePr({
+        author,
+        title: "chore(deps): bump foo",
+        body: "",
+        branch: "renovate/foo",
+        headSha: SHA,
+        project: "sdk",
+        files: ["package.json"],
+        template: TEMPLATE,
+      });
+      assert.deepEqual(res.violations, []);
+      assert.match(res.note, new RegExp(`Skipped pr-gate.*${author.replace("[", "\\[")}`));
+      assert.match(renderSummary(res.violations, res.warnings, res.note), /Skipped pr-gate/);
+    }
+  });
 });
