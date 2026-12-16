@@ -368,7 +368,8 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
     const adminOwn = (id: string, moduleName: string, entityName: string, outsider: string) =>
       ({ ...createOf(id, 'splice-amulet', PKG.amulet, moduleName, entityName, v.record({ dso: v.party(DEV.dso) }), [DEV.dso]), stakeholders: [DEV.dso, outsider] });
     const factory = adminOwn('f1'.repeat(34), 'Splice.ExternalPartyAmuletRules', 'ExternalPartyAmuletRules', DEV.utilityOperator);
-    const allocation = adminOwn('f2'.repeat(34), 'Splice.AmuletAllocation', 'AmuletAllocation', DEV.utilityOperator);
+    const REGISTRAR = 'registrar::1220ab';
+    const allocation = adminOwn('f2'.repeat(34), 'Splice.AmuletAllocation', 'AmuletAllocation', REGISTRAR);
     const unused = adminOwn('f3'.repeat(34), 'Splice.AmuletAllocation', 'AmuletAllocation', THIEF);
     const run = (on: typeof factory, choiceId: string, interfaceId: { packageId: string; moduleName: string; entityName: string }, chosenValue: Value, consuming: boolean) => node('x', {
       oneofKind: 'exercise',
@@ -379,7 +380,7 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
     });
     const allocationInterface = { ...ALLOCATION_INTERFACE, packageId: 'a1'.repeat(32) };
     const allocate = (on: typeof factory) => run(on, 'AllocationFactory_Allocate', ALLOCATION_FACTORY_INTERFACE, v.record({ operator: v.party(DEV.utilityOperator) }), false);
-    const execute = (on: typeof factory) => run(on, 'Allocation_ExecuteTransfer', allocationInterface, v.record({ operator: v.party(DEV.utilityOperator) }), true);
+    const execute = (on: typeof factory) => run(on, 'Allocation_ExecuteTransfer', allocationInterface, v.record({ registrar: v.party(REGISTRAR) }), true);
     const pay = run(unused, 'Pay', allocationInterface, v.record({ to: v.party(THIEF) }), true);
     const naming = (factoryCid: string | null, allocations: Record<string, string> = {}) => ({
       argument: (a: Record<string, Value>) => { if (factoryCid) a.acceptFactoryCid = some(cid(factoryCid)); },
