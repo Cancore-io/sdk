@@ -99,8 +99,8 @@ const isAttempt = (value: unknown): value is number => typeof value === 'number'
 const TERMINAL: ReadonlySet<TicketState> = new Set(['expired', 'filled']);
 const key = (orderHash: string, attempt: number) => `${orderHash.toLowerCase()}:${attempt}`;
 
-/** `again`: a message sent before (or its fate unknown) goes out under a fresh envelope — see `reseal`. */
-type Outgoing = { action: 'intent' | 'receipt' | 'decline'; message: TicketAction['message']; deadlineMs: number; again?: boolean };
+/** `again`: a message sent before (or its fate unknown) goes out under a fresh envelope — see `reseal`. `retryUntilMs`: a receipt is worked again past `deadlineMs` up to `validUntil`, where the step declines it `TICKET_TTL_TOO_SHORT` instead (T-29). */
+type Outgoing = { action: 'intent' | 'receipt' | 'decline'; message: TicketAction['message']; deadlineMs: number; again?: boolean; retryUntilMs?: number };
 
 const SENT_FROM: Readonly<Record<Outgoing['action'], readonly TicketState[]>> = { intent: ['intent-sent', 'intent-acked'], receipt: ['receipted'], decline: ['declined'] };
 /** `out` is the unsent message of the attempt's current state: an answer for a state the attempt left (another replica moved it) touches nothing (T-22). */
@@ -413,7 +413,7 @@ export class TicketDesk {
     if (!record.receipt) return;
     const deadlineMs = this.receiptDeadline(record);
     if (this.options.clock.now() <= deadlineMs) {
-      await this.send(orderHash, record.attempt, { action: 'receipt', message: record.receipt, deadlineMs, again }, 'ticket.receipted');
+      await this.send(orderHash, record.attempt, { action: 'receipt', message: record.receipt, deadlineMs, retryUntilMs: validUntilMs(record.issued), again }, 'ticket.receipted');
       return;
     }
     await this.decline(orderHash, record.attempt, ['receipted'], 'TICKET_TTL_TOO_SHORT', 'send-guard: the receipt could not leave in time', (r) => r.sentAtMs === undefined);
@@ -454,10 +454,10 @@ export class TicketDesk {
 
   /**
    * Sends the stored message of the current state and records that it went.
-   * Past its deadline, or refused for good (`isFinalTicketRefusal`), it is
-   * marked `unsent` and never sent again; otherwise refused by filler-gateway
-   * or the network, it is tried again after `SEND_RETRY_MS` — or, rate
-   * limited, not before the `retryAfterMs` filler-gateway named.
+   * Past its deadline, too close to it for one more try, or refused for good
+   * (`isFinalTicketRefusal`), it is marked `unsent` and never sent again;
+   * otherwise refused by filler-gateway or the network, it is tried again after
+   * `SEND_RETRY_MS` — or, rate limited, not before the `retryAfterMs` filler-gateway named.
    */
   private async send(orderHash: Hex, attempt: number, first: Outgoing, stage: FillerStage): Promise<void> {
     if (this.options.clock.now() > first.deadlineMs) {
@@ -474,8 +474,8 @@ export class TicketDesk {
       this.options.logger.warn(final ? 'tickets: refused by filler-gateway, not sent again' : 'tickets: not delivered to filler-gateway', { orderHash, attempt, action: out.action, error: String(error) });
       if (final) return void (await this.markSent(orderHash, attempt, out, true));
       const retryMs = Math.max(SEND_RETRY_MS, error instanceof GatewayError ? (error.retryAfterMs ?? 0) : 0);
-      if (this.options.clock.now() + retryMs <= out.deadlineMs) this.options.clock.schedule(retryMs, () => void this.work(orderHash, attempt));
-      return;
+      if (this.options.clock.now() + retryMs > (out.retryUntilMs ?? out.deadlineMs)) return void (await this.markSent(orderHash, attempt, out, true));
+      return void this.options.clock.schedule(retryMs, () => void this.work(orderHash, attempt));
     }
     if (!(await this.markSent(orderHash, attempt, out, false))) return;
     this.stage(stage, orderHash, attempt, out.action === 'decline' ? { reason: String((out.message as TicketDecline).reason) } : {});
