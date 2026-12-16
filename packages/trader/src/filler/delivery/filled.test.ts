@@ -40,11 +40,11 @@ describe('BUG-1908: locateFill reads the Filled logs from below the block the fi
   const ROUTER: Hex = `0x${'0e'.repeat(20)}`;
   const AT = { blockHash: `0x${'ff'.repeat(32)}` as Hex };
   const receiptOf = (txHash: Hex, status: 0 | 1): TransactionReceipt => ({ hash: txHash, status, blockNumber: 9_000n, blockHash: `0x${'01'.repeat(32)}`, gasUsed: 1n, effectiveGasPrice: 1n, logs: [] }) as unknown as TransactionReceipt;
-  /** A node whose head and block `at` are `to`, answering `logs` to every range and `receipt` for any hash; the ranges asked are kept. */
+  /** A node whose head and block `at` are `to`, answering `logs` to every range and `receipt` for any hash; the ranges asked are kept as `from-to`. */
   function node(to: bigint, options: { logs?: Record<string, unknown>[]; receipt?: TransactionReceipt; canonical?: boolean } = {}) {
-    const ranges: Array<[bigint, bigint]> = [];
+    const ranges: string[] = [];
     const driver = {
-      client: { resolve: async () => to, head: async () => to, logs: async (_filter: unknown, from: bigint, upTo: bigint) => (ranges.push([from, upTo]), { logs: options.logs ?? [], header: {} }) },
+      client: { resolve: async () => to, head: async () => to, logs: async (_filter: unknown, from: bigint, upTo: bigint) => (ranges.push(`${from}-${upTo}`), { logs: options.logs ?? [], header: {} }) },
       receipt: async () => options.receipt,
       isCanonical: async () => options.canonical ?? true,
     } as unknown as Parameters<typeof locateFill>[0];
@@ -56,16 +56,16 @@ describe('BUG-1908: locateFill reads the Filled logs from below the block the fi
     const first = node(10_000n);
     expect(await locateFill(first.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen' });
     expect(track.filledBy).toBe(10_000n);
-    expect(first.ranges).toEqual([[5_000n, 6_999n], [7_000n, 8_999n], [9_000n, 10_000n]]);
+    expect(first.ranges).toEqual(['5000-6999', '7000-8999', '9000-10000']);
     const last = node(15_000n);
     expect(await locateFill(last.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen' });
-    expect(last.ranges).toEqual([[5_000n, 6_999n], [7_000n, 8_999n], [9_000n, 10_999n], [11_000n, 12_999n], [13_000n, 14_999n], [15_000n, 15_000n]]);
+    expect(last.ranges).toEqual(['5000-6999', '7000-8999', '9000-10999', '11000-12999', '13000-14999', '15000-15000']);
     const past = node(15_001n, { logs: [{ ...filled(tx(1), { attempt: 0 }), blockNumber: '0x2328' }] });
     expect(await locateFill(past.driver, ROUTER, own, AT, track)).toEqual({ kind: 'lost', why: 'the router holds a fill whose Filled log is past the lookback', detail: { filledBy: '10000' } });
     expect(past.ranges).toEqual(last.ranges);
     const young = node(100n);
     await locateFill(young.driver, ROUTER, own, AT, {});
-    expect(young.ranges).toEqual([[0n, 100n]]);
+    expect(young.ranges).toEqual(['0-100']);
   });
 
   test('BUG-1908-10: a Filled of another attempt counts only with a canonical, successful receipt; our own goes on with its receipt and depth', async () => {
@@ -83,7 +83,7 @@ describe('BUG-1908: locateFill reads the Filled logs from below the block the fi
     const track = { filledBy: 10_000n };
     const late = node(40_000n, { logs: [filled(tx(2))], receipt: receiptOf(tx(2), 1) });
     expect(await locateFill(late.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'own', txHash: tx(2), depth: 31_001n });
-    expect(late.ranges.at(-1)).toEqual([15_000n, 15_000n]);
+    expect(late.ranges.at(-1)).toBe('15000-15000');
     const unseen = node(40_000n, { logs: [filled(tx(2))] });
     expect(await locateFill(unseen.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen', detail: { txHash: tx(2) } });
   });
