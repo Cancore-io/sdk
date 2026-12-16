@@ -963,22 +963,72 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
       return listOpen(...args);
     };
     const executor = w.executor('r1');
-    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    const lost = await executor.deliver(w.orderHash, 0);
+    expect(lost).toMatchObject({ status: 'tracking' });
+    expect(lost.detail).toBeUndefined(); // the claim CAS, not the read before it
     expect(w.fills()).toHaveLength(0);
     await w.tick(6_000);
     expect(w.fills()).toHaveLength(1);
     executor.stop();
   });
 
-  test('TC-SDK-BUG-1911-03: a stopped executor takes nothing over once the lease ends', async () => {
+  test('TC-SDK-BUG-1911-03: stop() cancels the takeover timer; nothing is taken over once the lease ends', async () => {
     const w = await world();
     await deadClaim(w, w.clock.now() + 5_000);
+    const schedule = w.clock.schedule.bind(w.clock);
+    const cancelled: boolean[] = [];
+    w.clock.schedule = (delayMs, callback) => {
+      const i = cancelled.push(false) - 1;
+      const cancel = schedule(delayMs, callback);
+      return () => ((cancelled[i] = true), cancel());
+    };
     const executor = w.executor('r1');
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    expect(cancelled).toEqual([false]);
     executor.stop();
+    expect(cancelled).toEqual([true]);
     await w.tick(6_000);
     expect(w.fills()).toHaveLength(0);
     expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+  });
+
+  /** Another replica's claim written over this one's while this one is still working on the attempt. */
+  const stolen = (w: Awaited<ReturnType<typeof world>>) => deadClaim(w, w.clock.now() + 5_000);
+
+  test('TC-SDK-BUG-1911-05: the claim is lost while the approve waits, the new owner dies → taken over when its lease ends', async () => {
+    const w = await world({ allowance: 0n });
+    w.dst.minTip = 10n ** 12n; // the approve is stuck
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 });
+    const delivering = executor.deliver(w.orderHash, 0);
+    await w.tick(1_000);
+    await stolen(w);
+    w.dst.minTip = 0n;
+    await w.tick(2_000);
+    expect(await delivering).toMatchObject({ status: 'tracking', detail: 'another replica took the attempt over' });
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(5_000);
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-06: the claim is lost right before the nonce, the new owner dies → taken over when its lease ends', async () => {
+    const w = await world();
+    const request = w.dst.request.bind(w.dst);
+    let estimated = false;
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+      const answer = await request<T>(req);
+      if (req.method === 'eth_estimateGas' && !estimated) {
+        estimated = true;
+        await stolen(w);
+      }
+      return answer;
+    };
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica took the attempt over' });
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
   });
 });
 

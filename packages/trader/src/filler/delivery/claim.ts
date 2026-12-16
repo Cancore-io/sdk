@@ -1,24 +1,53 @@
 import type { Hex } from '@cancore/contracts';
-import type { Clock } from '../runtime';
+import type { Cancel, Clock } from '../runtime';
 import type { FillerStore } from '../store';
 import type { DeliveryResult } from './executor';
 
+interface ClaimOptions {
+  store: FillerStore;
+  instanceId: string;
+  clock: Clock;
+}
+
 /**
- * The attempt is another replica's `pending` claim: `again` runs once its lease is out, so a replica that died
- * before its fill reached a nonce is taken over — the nonce sweep never sees such a claim (BUG-1911).
+ * Extends this replica's claim on a `pending` attempt; false when the claim
+ * is no longer this replica's (another one took it over after it expired).
  */
-export async function trackClaimElsewhere(
-  options: { store: FillerStore; instanceId: string; clock: Clock },
-  orderHash: Hex,
-  attempt: number,
-  again: () => void,
-  detail?: string,
-): Promise<DeliveryResult> {
-  const { store, instanceId, clock } = options;
-  const fill = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
-  if (fill?.state === 'pending' && fill.owner !== instanceId) {
+export async function holdClaim({ store, instanceId }: ClaimOptions, leaseMs: number, orderHash: Hex, attempt: number): Promise<boolean> {
+  return store.withOrder(orderHash, async (tx) => {
+    const fill = await tx.getFill(attempt);
+    if (fill?.state !== 'pending' || fill.owner !== instanceId) return false;
     const now = await store.now();
-    clock.schedule(Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1, again);
+    await tx.putFill({ ...fill, leaseUntilMs: now + leaseMs, updatedAtMs: now });
+    return true;
+  });
+}
+
+/**
+ * Another replica's `pending` claim is looked at again once its lease is out, so a replica that died before its
+ * fill reached a nonce is taken over — the nonce sweep never sees such a claim (BUG-1911). One timer per attempt.
+ */
+export class ClaimTakeover {
+  private readonly timers = new Map<string, Cancel>();
+
+  constructor(private readonly redeliver: (orderHash: Hex, attempt: number) => void) {}
+
+  async track({ store, instanceId, clock }: ClaimOptions, orderHash: Hex, attempt: number, detail?: string): Promise<DeliveryResult> {
+    const fill = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
+    if (fill?.state === 'pending' && fill.owner !== instanceId) {
+      const now = await store.now();
+      const key = `${orderHash}:${attempt}`;
+      this.timers.get(key)?.();
+      this.timers.set(key, clock.schedule(Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1, () => {
+        this.timers.delete(key);
+        this.redeliver(orderHash, attempt);
+      }));
+    }
+    return { status: 'tracking', ...(detail ? { detail } : {}) };
   }
-  return { status: 'tracking', ...(detail ? { detail } : {}) };
+
+  stop(): void {
+    for (const cancel of this.timers.values()) cancel();
+    this.timers.clear();
+  }
 }
