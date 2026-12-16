@@ -93,7 +93,7 @@ async function runtime() {
     gatewaySigner: gateway.address,
     ticketSigners: [ticketSigner.address],
     quoteSigner: quote,
-    fillSigners: { 'eip155:1': fill },
+    fillSigners: { 'eip155:56': fill, 'eip155:1': fill },
     rpc: { 'eip155:56': [w.src], 'eip155:1': [w.dst] },
     chains: { 'eip155:56': { router: SRC_ROUTER, ...POLICY }, 'eip155:1': { router: DST_ROUTER, ...POLICY } },
     tickets: { deltaIssueMs: 3_000 },

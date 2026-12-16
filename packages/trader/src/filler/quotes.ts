@@ -419,20 +419,22 @@ export class QuoteDesk {
     if (!cantonSource && !isEvmChainId(route.src)) return 'malformed';
     // No quote without a key to act on the order: the fill key of an EVM
     // destination; for a Canton destination, the one of the (EVM) source, which settles.
-    const chain = isEvmChainId(route.dst) ? route.dst : isEvmChainId(route.src) ? route.src : undefined;
+    // Any EVM source settles, so it needs its own fill key on an EVM destination too (BUG-1902).
+    const keyed = [route.dst, route.src].filter(isEvmChainId);
     if (!this.options.cantonEnabled && (cantonSource || route.dst.startsWith('canton:'))) return 'no-fill-key';
-    if (!chain || !this.options.fillSigners[chain]) return 'no-fill-key';
+    if (keyed.length === 0 || keyed.some((chain) => !this.options.fillSigners[chain])) return 'no-fill-key';
     // T-12: a Canton source pays by the ledger formula, never the EVM one.
     const payoutOf = cantonSource ? cantonFillerPayout : evmFillerPayout;
     return { total, windowCloseAt, quoteTtlMs, payoutOf };
   }
 
-  /** The fill key's address for an opened EVM-source order: by `destination` (`bytes32(chainId)` for EVM, §3.7). */
+  /** The fill key's address for an opened EVM-source order: by `destination` (`bytes32(chainId)` for EVM, §3.7); undefined without a fill key on an EVM source, which settles. */
   private fillerForOrder(origin: bigint, destination: unknown): Hex | undefined {
     const canton = typeof destination === 'string' && cantonNetworkOfDestination(destination as Hex);
     if (!this.options.cantonEnabled && (origin >= CANTON_ORIGIN_FLOOR || canton)) return undefined;
     const dst = typeof destination === 'string' && /^0x[0-9a-fA-F]{64}$/.test(destination) ? BigInt(destination) : undefined;
     const chain: EvmChainId = !canton && dst !== undefined && dst > 0n && dst < CANTON_ORIGIN_FLOOR ? `eip155:${dst}` : `eip155:${origin}`;
+    if (origin > 0n && origin < CANTON_ORIGIN_FLOOR && !this.options.fillSigners[`eip155:${origin}`]) return undefined;
     return this.options.fillSigners[chain]?.address.toLowerCase() as Hex | undefined;
   }
 
