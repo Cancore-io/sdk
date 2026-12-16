@@ -98,9 +98,10 @@ standSuite('BUG-1913: a hung REST login against the real filler-gateway', GATEWA
     const second = await fresh;
     http.release(0);
     const first = await abandoned;
-    expect(first.token).not.toBe(second.token);
+    // Tokens are compared, never printed: a failure message would carry a live bearer.
+    expect(first.token === second.token).toBe(false);
 
-    expect((await rest.validToken()).token).toBe(second.token);
+    expect((await rest.validToken()).token === second.token).toBe(true);
     http.state.hold = false;
     expect((await rest.getRoutes()).frame.type).toBe('routes.state');
   }, 60_000);
