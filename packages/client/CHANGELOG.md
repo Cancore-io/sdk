@@ -1,9 +1,18 @@
 # Changelog — `@cancore/client`
 
-## Unreleased
+## 0.13.4
 
 ### Fixed
 
+- The account signs no prepared transaction in which a node runs under other signatories, stakeholders or template than
+  the contract it names, or names a contract the transaction neither discloses nor creates: the ledger holds a node to
+  the signers its node names, so a node that claims other signers than its disclosed contract is refused. Fetches and
+  contracts created in the same transaction are held the same way, for allocate, withdraw, send, fee, self-send,
+  consolidate, accept and the HTLC accept. A read that changes nothing (a fetch, or a non-consuming choice with only such
+  reads below it) in which the account does not act may run on a contract of a party outside the trade, a registry's
+  credential issuer say; its actors, choice observers and argument are held to the trade as on any node. The HTLC accept
+  widens its parties only by the factory it names and the proposal's allocations, each only when a node runs the token
+  standard's choice on it (BUG-1899).
 - `openHtlc` and `grossAmount` throw a `RangeError` before anything is prepared on an amount the Numeric 10
   DTO number cannot carry exactly (`'Numeric 10 amount loses precision on the wire'`, e.g.
   `'10000000.0000000001'`) or that is not a Numeric 10 decimal at all (`'Invalid Numeric 10 amount'`:

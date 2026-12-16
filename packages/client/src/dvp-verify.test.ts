@@ -1,6 +1,6 @@
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { type Create, type DamlTransaction_Node, PreparedTransaction } from '@canton-network/core-ledger-proto';
-import { acceptTransferLeg, allocationTree, createNode, DEV, exercise, factoryContract, factoryTransferLeg, holding, OFFER_CID, preapprovalContract, preapprovalProposalLeg, prepared, proposalAccept, remade, proposalCreate, selfSendLeg, spend, spendTransfer, v, withdrawTree, type FixtureLeg } from './dvp-prepared.fixture';
+import { acceptTransferLeg, allocationTree, createNode, DEV, exercise, factoryContract, factoryTransferLeg, holding, node, OFFER_CID, preapprovalContract, preapprovalProposalLeg, prepared, proposalAccept, remade, proposalCreate, selfSendLeg, spend, spendTransfer, v, withdrawTree, type FixtureLeg } from './dvp-prepared.fixture';
 import { DEFAULT_INSTRUMENT_ADMINS, DEFAULT_VENUES, instrumentKey, mergeLists, networkOf } from './dvp-admins';
 import { DEFAULT_TRUSTED_PACKAGES, UnverifiedTransactionError, verifyAcceptPrepared, verifyConsolidatePrepared, verifyDvpPrepared, verifyFeePrepared, verifyPreapprovalSetupPrepared, verifySelfSendPrepared, verifySendPrepared, type AcceptTerms, type ConsolidateTerms, type DvpOperation, type DvpTerms, type PreapprovalSetupTerms, type SelfSendTerms, type SendTerms } from './dvp-verify';
 
@@ -143,7 +143,7 @@ describe('the whole tree of an allocation, not just its root', () => {
   test('a choice the signer acts in on a contract that is neither its holding nor the admin’s', async () => {
     const strangers = factoryContract(VENUE, { instrument: 'CBTC', signatory: VENUE });
     const foreign = { ...strangers, contractId: 'ab'.repeat(34) };
-    const act = { ...exercise({ ...spendTransfer(foreign, VENUE, MAKER), contractId: foreign.contractId, actingParties: [MAKER] }), nodeId: '' };
+    const act = { ...exercise({ ...spendTransfer(foreign, VENUE, MAKER), contractId: foreign.contractId, packageName: foreign.packageName, templateId: foreign.templateId, actingParties: [MAKER] }), nodeId: '' };
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await withExtra((id) => ({ nodes: [{ ...act, nodeId: id(0) }], inputs: [foreign] }))], terms(MAKER)), /acts on a .* that is neither its holding nor the instrument admin's/);
   });
   test('a lock on another instrument than the leg’s, even a small one', async () => {
@@ -533,7 +533,8 @@ describe('a fee split (a CC send to oneself) is signed only as the account asked
   });
 
   test('acting on a contract neither the account nor the admin signs', async () => {
-    const stranger = { ...preapprovalContract('c0'.repeat(34), 'other::1220ee', 'other::1220ee'), signatories: ['other::1220ee'], stakeholders: ['other::1220ee'] };
+    // The venue: a party of this send, so only who signs the contract can tell (BUG-1899 refuses a stranger among its stakeholders first).
+    const stranger = { ...preapprovalContract('c0'.repeat(34), DEV.venue, DEV.venue), signatories: [DEV.venue], stakeholders: [DEV.venue] };
     await refused([await transfer({ extra: (c) => spend('x', c, ME), extraInput: stranger }), await feeLeg()],
       /acts on a TransferPreapproval that is neither its holding nor the instrument admin's/);
   });
@@ -1110,7 +1111,8 @@ describe('what a second, hostile reading of these verifiers found (CAN-2249)', (
     });
     await refusedWith(verifyAcceptPrepared([signing], acceptTerms), /creates a Paper signed by this account that is neither its holding nor this accept/);
     // A CC send that spends a holding of another instrument along the way.
-    const cbtc = holding('d5'.repeat(34), BOT, CBTC, '0.5');
+    // Its signers are this send's own parties: a registry operator among them is refused as a stranger first (BUG-1899).
+    const cbtc = { ...holding('d5'.repeat(34), BOT, CBTC, '0.5'), signatories: [DEV.dso, BOT], stakeholders: [DEV.dso, BOT] };
     await refusedWith(verifySendPrepared([await ccTransfer({ extra: (c) => spend('x', c, DEV.dso), extraInput: cbtc })], sendTerms), /leg 0 spends \S+, not \S+/);
     // A "merge" whose one command is another choice of the account's own preapproval.
     const cancel = await remade(await ccMerge(), (decoded) => { exerciseIn(decoded, '0').choiceId = 'TransferPreapproval_Cancel'; });
@@ -1185,5 +1187,88 @@ describe('every node of an honest DvP transaction, not only the ones the cases a
         await refused(verifyDvpPrepared(operation, [foreign], t), new RegExp(`node ${nodes[i]!.nodeId} runs code from an untrusted package`));
       }
     }
+  });
+});
+
+describe('BUG-1899: the signers the ledger holds a node to are the ones the disclosed contract names', () => {
+  const THIEF = 'thief::1220';
+  const commandOf = (n: DamlTransaction_Node) => {
+    const type = n.versionedNode.oneofKind === 'v1' ? n.versionedNode.v1.nodeType : undefined;
+    if (type?.oneofKind !== 'exercise') throw new Error(`node ${n.nodeId} is not an exercise`);
+    return type.exercise;
+  };
+  const allocation = (edit: (nodes: DamlTransaction_Node[]) => void, extra?: Tree['extra']) => {
+    const { nodes, inputs } = allocationTree({ executor: VENUE, swapId: 'swap-1', legId: 'leg-main', leg: LEGS['leg-main']!, balance: '10000', extra });
+    edit(nodes);
+    return prepared(MAKER, nodes, inputs);
+  };
+  const withdrawal = (signatories: string[]) => {
+    const { nodes, inputs } = withdrawTree({ executor: VENUE, swapId: 'swap-1', legId: 'leg-main', leg: LEGS['leg-main']! });
+    commandOf(nodes[0]!).signatories = signatories;
+    return prepared(MAKER, nodes, inputs);
+  };
+  const wterms = terms(MAKER, { pinnedAdmins: { [instrumentKey(CBTC.id)]: [CBTC.admin] } });
+  // A contract of the admin's, disclosed as such, that the account acts on below the factory.
+  const adminsOwn = { ...factoryContract(CBTC.admin, { instrument: 'CBTC' }), contractId: 'ab'.repeat(34) };
+  const actOn = (id: string, over: Partial<ReturnType<typeof commandOf>> = {}) =>
+    ({ ...exercise({ ...spendTransfer(adminsOwn, MAKER, MAKER), contractId: adminsOwn.contractId, packageName: adminsOwn.packageName, templateId: adminsOwn.templateId, signatories: adminsOwn.signatories, stakeholders: adminsOwn.stakeholders, ...over }), nodeId: id });
+
+  test('BUG-1899 the honest allocation, and the admin-signed contract the account acts on, still sign', async () => {
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [actOn(id(0))], inputs: [adminsOwn] }))], terms(MAKER))).resolves.toBeUndefined();
+  });
+  test('BUG-1899 an allocation whose factory is disclosed as the admin\'s but whose command names other signers', async () => {
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation((n) => { commandOf(n[0]!).signatories = [DEV.utilityOperator, THIEF]; })], terms(MAKER)), /not signed by the instrument admin/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation((n) => { commandOf(n[0]!).signatories = [DEV.utilityOperator, CBTC.admin, THIEF]; })], terms(MAKER)), /node 0 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation((n) => { commandOf(n[0]!).signatories = [CBTC.admin]; })], terms(MAKER)), /node 0 runs under other signatories, stakeholders or template/);
+  });
+  test('BUG-1899 a withdrawal whose command is not signed by the account and the admin, whatever the allocation says', async () => {
+    await expect(verifyDvpPrepared('dvpWithdrawAllocation', [await withdrawal([DEV.utilityOperator, CBTC.admin, MAKER])], wterms)).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpWithdrawAllocation', [await withdrawal([DEV.utilityOperator, CBTC.admin])], wterms), /not signed by this account and the instrument admin/);
+    await refused(verifyDvpPrepared('dvpWithdrawAllocation', [await withdrawal([DEV.utilityOperator, MAKER])], wterms), /not signed by this account and the instrument admin/);
+  });
+  test('BUG-1899 a choice the account acts in on a contract disclosed as the admin\'s whose node names other signers, stakeholders or template', async () => {
+    const tampered = (over: Partial<ReturnType<typeof commandOf>>) => allocation(() => {}, (id) => ({ nodes: [actOn(id(0), over)], inputs: [adminsOwn] }));
+    const why = /node 10 runs under other signatories, stakeholders or template than the contract it names/;
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ signatories: [VENUE] })], terms(MAKER)), why);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ stakeholders: [DEV.utilityOperator] })], terms(MAKER)), why);
+    // As many signers as the contract has, the admin swapped for a party of this allocation.
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ signatories: [DEV.utilityOperator, VENUE] })], terms(MAKER)), why);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ stakeholders: [DEV.utilityOperator, VENUE] })], terms(MAKER)), why);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tampered({ templateId: { ...adminsOwn.templateId!, entityName: 'Drain' } })], terms(MAKER)), why);
+  });
+  test('BUG-1899 a stranger among the signatories or stakeholders of a node, named nowhere in its argument', async () => {
+    const watched = { ...adminsOwn, stakeholders: [...adminsOwn.signatories, THIEF] };
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [spend(id(0), watched, VENUE)], inputs: [watched] }))], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [createNode(id(0), { ...watched, contractId: 'cd'.repeat(34) })] }))], terms(MAKER)), /node 10 involves thief/);
+    const observed = (id: (n: number) => string) => ({ ...exercise({ ...commandOf(spend('x', adminsOwn, VENUE)), choiceObservers: [THIEF] }), nodeId: id(0) });
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [observed(id)], inputs: [adminsOwn] }))], terms(MAKER)), /node 10 involves thief/);
+  });
+  test('BUG-1899 a choice on a contract created earlier in the same transaction is held to that contract', async () => {
+    const made = { ...adminsOwn, contractId: 'ce'.repeat(34) };
+    const madeThenRun = (over: Partial<ReturnType<typeof commandOf>>) => allocation(() => {}, (id) => ({ nodes: [createNode(id(0), made), actOn(id(1), { contractId: made.contractId, ...over })] }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await madeThenRun({})], terms(MAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await madeThenRun({ signatories: [VENUE] })], terms(MAKER)), /node 11 runs under other signatories, stakeholders or template/);
+  });
+  test('BUG-1899 a choice on a contract the transaction neither discloses nor creates', async () => {
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await allocation(() => {}, (id) => ({ nodes: [actOn(id(0))] }))], terms(MAKER)), /node 10 runs on a contract the transaction does not disclose/);
+  });
+  test('BUG-1899 a read that changes nothing may name a party outside the trade, and is still held to the contract it reads', async () => {
+    const ISSUER = 'credential-issuer::1220';
+    const credential = { ...adminsOwn, contractId: 'cf'.repeat(34), signatories: [ISSUER, MAKER], stakeholders: [ISSUER, MAKER] };
+    const read = (over: Partial<ReturnType<typeof commandOf>> = {}) => allocation(() => {}, (id) => ({ nodes: [{ ...exercise({ ...commandOf(spend('x', credential, DEV.utilityOperator)), choiceId: 'Credential_Get', consuming: false, ...over }), nodeId: id(0) }], inputs: [credential] }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await read()], terms(MAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ consuming: true })], terms(MAKER)), /node 10 involves credential-issuer/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ signatories: [ISSUER] })], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ stakeholders: [ISSUER, MAKER, ''] })], terms(MAKER)), /node 10 involves an empty party/);
+    // Only the signers and stakeholders of what it reads: its actors, choice observers and argument are held to the trade as on any node.
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ actingParties: [THIEF] })], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ choiceObservers: [THIEF] })], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ chosenValue: v.record({ to: v.party(THIEF) }) })], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ actingParties: [MAKER] })], terms(MAKER)), /node 10 involves credential-issuer/);
+    const overSpend = allocation((n) => { commandOf(n[0]!).children = commandOf(n[0]!).children.filter((c) => c !== '11'); }, (id) => ({ nodes: [{ ...exercise({ ...commandOf(spend('x', credential, DEV.utilityOperator)), choiceId: 'Credential_Get', consuming: false, children: [id(1)] }), nodeId: id(0) }, spend(id(1), adminsOwn, VENUE)], inputs: [credential, adminsOwn] }));
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await overSpend], terms(MAKER)), /node 10 involves credential-issuer/);
+    const fetchOf = (signatories: string[]) => allocation(() => {}, (id) => ({ nodes: [node(id(0), { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: credential.contractId, packageName: credential.packageName, templateId: credential.templateId, signatories, stakeholders: credential.stakeholders, actingParties: [DEV.utilityOperator], byKey: false } })], inputs: [credential] }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf(credential.signatories)], terms(MAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf([ISSUER])], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
   });
 });

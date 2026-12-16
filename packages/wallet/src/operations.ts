@@ -299,20 +299,29 @@ export function assertOperationLegs(legs: OperationLeg[], operation?: string): v
 }
 
 /**
- * The policy an intent operation's legs are signed under, held to that operation's root, or a
- * refusal when the operation is an intent one and no policy was given.
+ * The policy the legs are signed under: an intent operation's, held to that operation's root within the
+ * caller's roots; the caller's own when no operation is named. A given policy is never dropped (BUG-1905):
+ * an operation that is not an intent one is refused under it, and an intent operation without one.
  */
 function intentPolicyFor(operation: string | undefined, policy: IntentSigningPolicy | undefined): IntentSigningPolicy | undefined {
-  if (operation === undefined || !isIntentOperation(operation)) return undefined;
-  if (!policy) throw new UnexpectedLegError(`"${operation}" is signed only under an intent signing policy`);
-  const root = INTENT_OPERATIONS[operation];
-  return { ...policy, roots: root ? [root] : [] };
+  const root = operation !== undefined && isIntentOperation(operation) ? INTENT_OPERATIONS[operation] : undefined;
+  if (!policy) {
+    if (root) throw new UnexpectedLegError(`"${operation}" is signed only under an intent signing policy`);
+    return undefined;
+  }
+  if (operation === undefined) return policy;
+  if (!root) throw new UnexpectedLegError(`"${operation}" is not an intent operation, and an intent signing policy signs nothing else`);
+  if (policy.roots && !policy.roots.includes(root)) throw new UnexpectedLegError(`"${operation}" is the ${root} root, which the intent signing policy does not allow`);
+  return { ...policy, roots: [root] };
 }
 
 /** Every intent leg verified before the first signature or the confirm screen: a set with one refused leg is refused whole. */
 function verifyIntentLegs(legs: OperationLeg[], policy: IntentSigningPolicy | undefined): void {
   if (!policy) return;
-  for (const leg of legs) verifyPreparedTransaction(leg.preparedTransaction ?? '', leg.hash, policy);
+  for (const leg of legs) {
+    if (typeof leg.preparedTransaction !== 'string') throw new UnexpectedLegError('A leg signed under an intent signing policy came without its prepared transaction');
+    verifyPreparedTransaction(leg.preparedTransaction, leg.hash, policy);
+  }
 }
 
 export interface SignLegsOptions {
@@ -333,7 +342,10 @@ export interface SignLegsOptions {
    * operation may prepare — see {@link assertOperationLegs}. `execute` does.
    */
   operation?: string;
-  /** Required when `operation` is an intent operation ({@link INTENT_OPERATIONS}): what its prepared transactions must hold to. */
+  /**
+   * What every leg's prepared transaction must hold to. Required when `operation` is an intent operation
+   * ({@link INTENT_OPERATIONS}); given with any other `operation`, the legs are refused.
+   */
   intentPolicy?: IntentSigningPolicy;
 }
 
@@ -391,7 +403,8 @@ export interface WalletOperations {
    * and this is exactly the call it always was.
    *
    * An intent operation needs `intentPolicy` (CAN-3340): its legs are verified
-   * against it before `confirm` is asked.
+   * against it before `confirm` is asked. A policy given with any other `type`, or
+   * whose `roots` leave out the operation's, is refused before the prepare.
    */
   execute<TResult = unknown>(
     signer: HashSigner,
@@ -472,10 +485,11 @@ export function createWalletOperations(request: WalletRequest, polling?: Outcome
       confirm?: OperationConfirm,
       intentPolicy?: IntentSigningPolicy,
     ): Promise<TResult> {
+      const policy = intentPolicyFor(type, intentPolicy);
       const prepared = await prepare(type, params);
       // Before the screen: a user is not asked to confirm what will not be signed.
       assertOperationLegs(prepared.legs, type);
-      verifyIntentLegs(prepared.legs, intentPolicyFor(type, intentPolicy));
+      verifyIntentLegs(prepared.legs, policy);
       if (confirm && !(await confirm(prepared.legs, prepared.meta))) {
         throw new OperationDeclinedError();
       }

@@ -5,7 +5,7 @@
  */
 import type { Value } from '@canton-network/core-ledger-proto';
 import { DEFAULT_ESCROWS, DEFAULT_FEE_RECIPIENTS } from './dvp-admins';
-import { DEFAULT_TRUSTED_PACKAGES, UnverifiedTransactionError } from './dvp-verify';
+import { ALLOCATION_FACTORY_INTERFACE, ALLOCATION_INTERFACE, DEFAULT_TRUSTED_PACKAGES, UnverifiedTransactionError } from './dvp-verify';
 import { createNode, createOf, DEV, factoryTransferLeg, holding, node, PKG, spend, v } from './dvp-prepared.fixture';
 import {
   acceptCounterLeg, amuletInstruction, ESCROW, EXECUTOR, FEE_PARTY, HASH_LOCK, HTLC_PACKAGE, initRequestLeg, iso, some,
@@ -316,5 +316,85 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
       },
     });
     await refused([await accept({}, { extraChildren: [poke], extraInputs: [foreign] })], /node 2 runs on a Drain that is neither the HTLC package's nor the instrument admin's/);
+  });
+
+  test('BUG-1899: a node on an admin\'s or HTLC contract is held to the signers and code its own node names', async () => {
+    const run = (on: ReturnType<typeof createOf>, over: Partial<{ packageId: string; signatories: string[]; entityName: string }> = {}) => node('x', {
+      oneofKind: 'exercise',
+      exercise: {
+        lfVersion: '2.1', contractId: on.contractId, packageName: on.packageName, templateId: { ...on.templateId!, packageId: over.packageId ?? on.templateId!.packageId, entityName: over.entityName ?? on.templateId!.entityName },
+        signatories: over.signatories ?? on.signatories, stakeholders: on.stakeholders, actingParties: [ESCROW], choiceId: 'Poke', chosenValue: v.record({}),
+        consuming: false, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
+      },
+    });
+    const dsos = createOf('e5'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]);
+    await refused([await accept({}, { extraChildren: [run(dsos, { signatories: [MALLORY] })], extraInputs: [dsos] })],
+      /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    await refused([await accept({}, { extraChildren: [run(dsos, { entityName: 'Drain' })], extraInputs: [dsos] })],
+      /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    const htlc = createOf('e6'.repeat(34), HTLC_PACKAGE.name, HTLC_PACKAGE.id, 'HTLC.HTLC', 'HTLC', v.record({}), [ESCROW]);
+    await refused([await accept({}, { extraChildren: [run(htlc, { packageId: UNTRUSTED_ID })], extraInputs: [htlc] })],
+      /node 2 runs on a HTLC that is neither the HTLC package's nor the instrument admin's/);
+  });
+
+  test('BUG-1899: a fetch is held to its own node, and only the accept\'s factory and allocations widen its parties', async () => {
+    const dsos = createOf('e7'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]);
+    const read = (over: { signatories?: string[]; entityName?: string } = {}) => node('x', {
+      oneofKind: 'fetch',
+      fetch: { lfVersion: '2.1', contractId: dsos.contractId, packageName: dsos.packageName, templateId: { ...dsos.templateId!, entityName: over.entityName ?? dsos.templateId!.entityName }, signatories: over.signatories ?? dsos.signatories, stakeholders: dsos.stakeholders, actingParties: [ESCROW], byKey: false },
+    });
+    await refused([await accept({}, { extraChildren: [read({ signatories: [MALLORY] })], extraInputs: [dsos] })], /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    await refused([await accept({}, { extraChildren: [read({ entityName: 'Drain' })], extraInputs: [dsos] })], /node 2 runs on a AmuletRules that is neither the HTLC package's nor the instrument admin's/);
+    const THIEF = 'thief::1220';
+    const runOn = (on: typeof dsos, chosenValue: Value) => node('x', {
+      oneofKind: 'exercise',
+      exercise: {
+        lfVersion: '2.1', contractId: on.contractId, packageName: dsos.packageName, templateId: dsos.templateId, signatories: on.signatories, stakeholders: on.stakeholders,
+        actingParties: [ESCROW], choiceId: 'Pay', chosenValue, consuming: true, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
+      },
+    });
+    const pay = runOn(dsos, v.record({ to: v.party(THIEF) }));
+    const unused = { ...createOf('e8'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]), stakeholders: [DEV.dso, THIEF] };
+    await refused([await accept({}, { extraChildren: [pay], extraInputs: [dsos, unused] })], /node 2 involves thief/);
+    const touch = node('x', { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: unused.contractId, packageName: unused.packageName, templateId: unused.templateId, signatories: unused.signatories, stakeholders: unused.stakeholders, actingParties: [ESCROW], byKey: false } });
+    await refused([await accept({}, { extraChildren: [touch, pay], extraInputs: [dsos, unused] })], /node 3 involves thief/);
+    await refused([await accept({}, { extraChildren: [runOn(unused, v.record({})), pay], extraInputs: [dsos, unused] })], /node 2 involves thief/);
+    await refused([await accept({}, { extraChildren: [createNode('x', { ...unused, contractId: 'e9'.repeat(34) }), pay], extraInputs: [dsos] })], /node 2 involves thief/);
+  });
+
+  test('BUG-1899: the factory and the allocations widen the accept\'s parties only when the standard\'s choice runs on them', async () => {
+    const THIEF = 'thief::1220';
+    const cid = (id: string): Value => ({ sum: { oneofKind: 'contractId', contractId: id } });
+    const adminOwn = (id: string, moduleName: string, entityName: string, outsider: string) =>
+      ({ ...createOf(id, 'splice-amulet', PKG.amulet, moduleName, entityName, v.record({ dso: v.party(DEV.dso) }), [DEV.dso]), stakeholders: [DEV.dso, outsider] });
+    const factory = adminOwn('f1'.repeat(34), 'Splice.ExternalPartyAmuletRules', 'ExternalPartyAmuletRules', DEV.utilityOperator);
+    const REGISTRAR = 'registrar::1220ab';
+    const allocation = adminOwn('f2'.repeat(34), 'Splice.AmuletAllocation', 'AmuletAllocation', REGISTRAR);
+    const unused = adminOwn('f3'.repeat(34), 'Splice.AmuletAllocation', 'AmuletAllocation', THIEF);
+    const run = (on: typeof factory, choiceId: string, interfaceId: { packageId: string; moduleName: string; entityName: string }, chosenValue: Value, consuming: boolean) => node('x', {
+      oneofKind: 'exercise',
+      exercise: {
+        lfVersion: '2.1', contractId: on.contractId, packageName: on.packageName, templateId: on.templateId, signatories: on.signatories, stakeholders: on.stakeholders,
+        actingParties: [ESCROW], choiceId, interfaceId, chosenValue, consuming, children: [], choiceObservers: [], byKey: false, externalCallResults: [],
+      },
+    });
+    const allocationInterface = { ...ALLOCATION_INTERFACE, packageId: 'a1'.repeat(32) };
+    const allocate = (on: typeof factory) => run(on, 'AllocationFactory_Allocate', ALLOCATION_FACTORY_INTERFACE, v.record({ operator: v.party(DEV.utilityOperator) }), false);
+    const execute = (on: typeof factory) => run(on, 'Allocation_ExecuteTransfer', allocationInterface, v.record({ registrar: v.party(REGISTRAR) }), true);
+    const pay = run(unused, 'Pay', allocationInterface, v.record({ to: v.party(THIEF) }), true);
+    const naming = (factoryCid: string | null, allocations: Record<string, string> = {}) => ({
+      argument: (a: Record<string, Value>) => { if (factoryCid) a.acceptFactoryCid = some(cid(factoryCid)); },
+      params: (p: Record<string, Value>) => { for (const [label, id] of Object.entries(allocations)) p[label] = some(cid(id)); },
+    });
+    const honest = { extraChildren: [allocate(factory), execute(allocation)], extraInputs: [factory, allocation] };
+    await expect(verifyHtlcAcceptCounterPrepared([await accept({}, { ...honest, ...naming(factory.contractId, { allocationCid: allocation.contractId }) })], terms)).resolves.toBeUndefined();
+    await refused([await accept({}, honest)], /node 2 involves /);
+    await refused([await accept({}, { ...honest, ...naming(null, { allocationCid: allocation.contractId }) })], /node 2 involves /);
+    await refused([await accept({}, { ...honest, ...naming(factory.contractId) })], /node 3 involves /);
+    for (const named of [naming(unused.contractId), naming(null, { allocationCid: unused.contractId }), naming(null, { feeAllocationCid: unused.contractId })]) {
+      await refused([await accept({}, { ...named, extraChildren: [pay], extraInputs: [unused] })], /node 2 involves thief/);
+    }
+    const unpinned = run(unused, 'AllocationFactory_Allocate', { ...ALLOCATION_FACTORY_INTERFACE, packageId: 'b2'.repeat(32) }, v.record({}), false);
+    await refused([await accept({}, { ...naming(unused.contractId), extraChildren: [pay, unpinned], extraInputs: [unused] })], /node 2 involves thief/);
   });
 });

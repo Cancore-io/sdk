@@ -133,7 +133,7 @@ async function harness(options: Options = {}) {
     gatewaySigner: gateway.address,
     ticketSigners: [ticketSigner.address],
     quoteSigner: options.messageSigner ?? quote,
-    fillSigners: { 'eip155:1': options.fillSigner ?? fill },
+    fillSigners: { 'eip155:56': options.fillSigner ?? fill, 'eip155:1': options.fillSigner ?? fill },
     rpc: { 'eip155:56': [w.src], 'eip155:1': [w.dst] },
     chains: { 'eip155:56': { router: SRC_ROUTER, ...POLICY }, 'eip155:1': { router: DST_ROUTER, ...POLICY } },
     tickets: { deltaIssueMs: 3_000 },
@@ -213,6 +213,18 @@ async function consent(h: Harness, over: Record<string, unknown> = {}) {
   await settle();
   return { offer, intent: h.sent('ticket.intent').at(-1) };
 }
+
+test('BUG-1902 createFiller declines consent for an EVM source without a fill key, before the hook', async () => {
+  const h = await harness();
+  try {
+    await consent(h, { order: { ...h.w.order, originChainId: '137' } });
+    expect(h.hookCalls).toEqual([]);
+    expect(h.sent('ticket.intent')).toEqual([]);
+    expect(h.sent('ticket.decline')).toEqual([expect.objectContaining({ detail: 'no fill key or payee of this filler for the order' })]);
+  } finally {
+    await h.filler.stop();
+  }
+});
 
 test('BUG-1625 createFiller declines Canton consent without Canton operations', async () => {
   const h = await harness();
@@ -1010,7 +1022,7 @@ describe('a receipt whose answer was lost is sent again under a fresh envelope (
     const desk = new TicketDesk({
       store, protocol, verifier: {} as TicketVerifier,
       chains: { get: () => ({ config: { sendGuardSec: 30 } }) } as unknown as FillerChains,
-      fillSigners: { 'eip155:1': fill }, fillerId: FILLER, messageSigner: quote, clock, logger: createRecordingLogger(), events: createRecordingEventSink(),
+      fillSigners: { 'eip155:56': fill, 'eip155:1': fill }, fillerId: FILLER, messageSigner: quote, clock, logger: createRecordingLogger(), events: createRecordingEventSink(),
       nextId: () => `id-${++n}`, onTicketOffer: () => undefined, offerReplyMarginMs: 250,
     });
     const validUntil = String(w.nowS + 300n);
@@ -1083,7 +1095,7 @@ describe('no fill without a receipt (T-22): receipted() is the only gate', () =>
       protocol: new FillerProtocolClient({ store, clock, logger, events, restPollIntervalMs: 2_000, seal: createSealer({ fillerId: FILLER, messageSigner: quote, clock }) }),
       verifier: {} as TicketVerifier,
       chains: {} as FillerChains,
-      fillSigners: { 'eip155:1': fill },
+      fillSigners: { 'eip155:56': fill, 'eip155:1': fill },
       fillerId: FILLER,
       messageSigner: quote,
       clock,
