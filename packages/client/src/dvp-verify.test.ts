@@ -1255,6 +1255,13 @@ describe('BUG-1899: the signers the ledger holds a node to are the ones the disc
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ consuming: true })], terms(MAKER)), /node 10 involves credential-issuer/);
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ signatories: [ISSUER] })], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ stakeholders: [ISSUER, MAKER, ''] })], terms(MAKER)), /node 10 involves an empty party/);
+    // Only the signers and stakeholders of what it reads: its actors, choice observers and argument are held to the trade as on any node.
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ actingParties: [THIEF] })], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ choiceObservers: [THIEF] })], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ chosenValue: v.record({ to: v.party(THIEF) }) })], terms(MAKER)), /node 10 involves thief/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await read({ actingParties: [MAKER] })], terms(MAKER)), /node 10 involves credential-issuer/);
+    const overSpend = allocation(() => {}, (id) => ({ nodes: [{ ...exercise({ ...commandOf(spend('x', credential, DEV.utilityOperator)), choiceId: 'Credential_Get', consuming: false, children: [id(1)] }), nodeId: id(0) }, spend(id(1), adminsOwn, VENUE)], inputs: [credential, adminsOwn] }));
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await overSpend], terms(MAKER)), /node 10 involves credential-issuer/);
     const fetchOf = (signatories: string[]) => allocation(() => {}, (id) => ({ nodes: [node(id(0), { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: credential.contractId, packageName: credential.packageName, templateId: credential.templateId, signatories, stakeholders: credential.stakeholders, actingParties: [DEV.utilityOperator], byKey: false } })], inputs: [credential] }));
     await expect(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf(credential.signatories)], terms(MAKER))).resolves.toBeUndefined();
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf([ISSUER])], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);

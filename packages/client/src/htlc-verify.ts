@@ -233,10 +233,11 @@ function checkAcceptTree(
   for (const node of nodes.values()) checkAcceptNoAccountSpend(node, opened, what, terms, refuse);
   const htlc = checkCreatedHtlcContract(created, params, what, terms, refuse);
 
-  // The parties of the proposal, and those of the admin's own contracts the accept re-escrows through.
-  // Only contracts a node runs on: one disclosed and never touched is the API's word alone.
-  const used = new Set([...nodes.values()].map((n) => contractOf(nodeType(n)!)));
-  const adminContracts = [...[...inputs].filter(([cid]) => used.has(cid)).map(([, c]) => c), ...created.values()].filter((c) => c.signatories.some((p) => terms.admins.includes(p)));
+  // The parties of the proposal, and those of the admin's own contracts the accept re-escrows through: the factory it names
+  // and the proposal's allocations. Any other contract, disclosed or created, is the API's word alone and widens nothing.
+  const root = opened.root?.oneofKind === 'exercise' ? fieldsOf(opened.root.exercise.chosenValue) : undefined;
+  const anchors = [root?.get('acceptFactoryCid'), params.get('allocationCid'), params.get('feeAllocationCid')].map((cid) => inputs.get(contractIdIn(cid) ?? ''));
+  const adminContracts = anchors.filter((c): c is Create => !!c && c.signatories.some((p) => terms.admins.includes(p)));
   const allowed = new Set([
     terms.party, ...terms.admins, ...[...params.values()].flatMap((v) => partiesOf(v)),
     ...adminContracts.flatMap((c) => [...c.signatories, ...c.stakeholders]),
@@ -279,6 +280,9 @@ function checkCreatedHtlcContract(created: Map<string, Create>, params: Map<stri
   if (differs) refuse(`the HTLC it creates differs from the proposal in ${differs}`);
   return htlc;
 }
+
+const contractIdIn = (value: Value | undefined): string | undefined =>
+  value?.sum.oneofKind === 'optional' ? contractIdIn(value.sum.optional.value) : value?.sum.oneofKind === 'contractId' ? value.sum.contractId : undefined;
 
 const contractOf = (type: NonNullable<ReturnType<typeof nodeType>>) =>
   type.oneofKind === 'exercise' ? type.exercise.contractId : type.oneofKind === 'fetch' ? type.fetch.contractId : '';

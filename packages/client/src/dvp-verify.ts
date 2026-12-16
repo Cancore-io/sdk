@@ -293,10 +293,10 @@ export function signerBounds(
     const type = nodeType(node)!;
     const values = type.oneofKind === 'create' ? [type.create.argument] : type.oneofKind === 'exercise' ? [type.exercise.chosenValue] : [];
     const ran = type.oneofKind === 'exercise' ? type.exercise : type.oneofKind === 'fetch' ? type.fetch : undefined;
-    const own = type.oneofKind === 'create' ? type.create : ran;
-    // A node that changes nothing may read a contract of a party outside the trade (a registry's credential issuer); it is still held to that contract below.
-    const parties = [...(ran?.actingParties ?? []), ...(type.oneofKind === 'exercise' ? type.exercise.choiceObservers : []), ...(own ? [...own.signatories, ...own.stakeholders] : []), ...values.flatMap((v) => [...partiesIn(v)])];
-    const stranger = parties.find((p) => !p || (!allowed.has(p) && !(ran && !ran.actingParties.includes(party) && inert(node, nodes))));
+    // A node that changes nothing may run on a contract of a party outside the trade (a registry's credential issuer): only its signers and stakeholders, still held to that contract below.
+    const own = type.oneofKind === 'create' ? type.create : ran, read = ran && !ran.actingParties.includes(party) && inert(node, nodes), signers = own ? [...own.signatories, ...own.stakeholders] : [];
+    const parties = [...(ran?.actingParties ?? []), ...(type.oneofKind === 'exercise' ? type.exercise.choiceObservers : []), ...(read ? signers.filter((p) => !p) : signers), ...values.flatMap((v) => [...partiesIn(v)])];
+    const stranger = parties.find((p) => !p || !allowed.has(p));
     if (stranger !== undefined) return `node ${node.nodeId} involves ${stranger || 'an empty party'}, who is not part of this ${what}`;
     const target = ran && (inputs.get(ran.contractId) ?? created.get(ran.contractId));
     if (ran && !runsAsDisclosed(target, ran)) return `node ${node.nodeId} ${target ? 'runs under other signatories, stakeholders or template than the contract it names' : 'runs on a contract the transaction does not disclose'}`;
