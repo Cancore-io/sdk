@@ -1,17 +1,31 @@
 # Changelog — `@cancore/wallet`
 
-## 0.4.15
+## 0.4.16
 
 ### Fixed — a given intent signing policy is never dropped (BUG-1905)
 
 - `signLegs(signer, legs, { intentPolicy })` with no `operation` holds every leg to the policy as given. It used
   to drop the policy and sign each leg's bare hash.
 - `signLegs` and `execute` with an `intentPolicy` and an operation that is not an intent one (not in
-  `INTENT_OPERATIONS`, e.g. `intent.renew`) throw `UnexpectedLegError` before `confirm` and before any signature,
+  `INTENT_OPERATIONS`, e.g. `intent.renew`) throw `UnexpectedLegError` before the prepare, `confirm` and any signature,
   instead of signing the bare hashes.
 - Under a policy, a leg without its `preparedTransaction` throws `UnexpectedLegError`.
 - The policy's own `roots` are kept: an intent operation whose root the policy leaves out is refused, where the
   operation's root used to replace them.
+
+## 0.4.15
+
+### Security — a node seed of a prepared transaction is checked before it is hashed (BUG-1898)
+
+- `hashPreparedTransactionV2` (and `verifyPreparedTransaction`, `readPreparedTransaction` over it) refuses a node seed
+  that is not exactly 32 bytes. The V2 encoding puts the seed in raw, with no length before it: an oversized seed
+  could carry the prefix of another transaction, so a harmless-looking transaction hashed to the hash of a malicious
+  one and a wallet signed the malicious one.
+- Also refused: two seeds for one node, a seed for a fetch, a rollback or an absent node, a create node without a
+  seed, and two nodes under one node id. Transactions a Canton participant prepares meet every rule.
+- A contract id with an upper-case hex digit is refused, in a node, a value or an input contract: `0A…` and `0a…`
+  encoded to the same bytes, so two contracts a view tells apart shared one hash. Canton writes contract ids in lower
+  case.
 
 ## 0.4.14
 
