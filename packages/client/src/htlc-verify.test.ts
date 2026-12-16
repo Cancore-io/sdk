@@ -337,7 +337,7 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
       /node 2 runs on a HTLC that is neither the HTLC package's nor the instrument admin's/);
   });
 
-  test('BUG-1899: a fetch is held to its own node, and only the accept's factory and allocations widen its parties', async () => {
+  test('BUG-1899: a fetch is held to its own node, and only the accept\'s factory and allocations widen its parties', async () => {
     const dsos = createOf('e7'.repeat(34), 'splice-amulet', PKG.amulet, 'Splice.AmuletRules', 'AmuletRules', v.record({ dso: v.party(DEV.dso) }), [DEV.dso]);
     const read = (over: { signatories?: string[]; entityName?: string } = {}) => node('x', {
       oneofKind: 'fetch',
