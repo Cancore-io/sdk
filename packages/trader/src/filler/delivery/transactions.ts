@@ -393,6 +393,25 @@ export class TransactionDriver {
     return tx;
   }
 
+  /**
+   * `send`, where a broadcast the node refused after the record still counts as
+   * sent: the transaction stays on the nonce, and the tracker of the nonce
+   * rebroadcasts it. Thrown: `LeaseLostError`, a failure before the record, and
+   * a nonce no longer this owner's or whose last transaction is not this call.
+   */
+  async sendKeepingRecord(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
+    try {
+      return await this.send(lease, call, gasLimit, fees, purpose, sentAtMs);
+    } catch (error) {
+      if (error instanceof LeaseLostError) throw error;
+      const record = await this.record(lease);
+      const recorded = record?.transactions.at(-1);
+      if (record?.owner !== this.options.owner || !recorded || recorded.kind !== purpose.kind || recorded.orderHash !== purpose.orderHash || recorded.attempt !== purpose.attempt || recorded.to !== call.to.toLowerCase() || recorded.data !== call.data || recorded.value !== call.value) throw error;
+      this.options.logger.warn('tx: broadcast refused, the tracker retries it', { chain: this.chain, nonce: lease.nonce.toString(), ...purpose, txHash: recorded.hash, error: message(error) });
+      return recorded;
+    }
+  }
+
   /** `eth_sendRawTransaction`; an answer that the node already has it, or that its nonce is spent, is not an error. */
   async broadcast(tx: InFlightTransaction): Promise<void> {
     try {

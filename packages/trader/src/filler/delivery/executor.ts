@@ -366,7 +366,7 @@ export class Executor {
     for (const record of open) {
       if (record.nonce >= highest || record.transactions.length > 0 || record.owner !== instanceId || record.expiresAtMs <= now) continue;
       try {
-        const gap = await driver.withEmptyNonce(record, async (lease) => ({ lease, tx: await driver.send(lease, { to: driver.address, data: '0x', value: 0n }, TRANSFER_GAS, await driver.marketFees(), { kind: 'cancel' }, clock.now()) }));
+        const gap = await driver.withEmptyNonce(record, async (lease) => ({ lease, tx: await driver.sendKeepingRecord(lease, { to: driver.address, data: '0x', value: 0n }, TRANSFER_GAS, await driver.marketFees(), { kind: 'cancel' }, clock.now()) }));
         if (!gap) continue;
         logger.warn('delivery: filled a nonce gap with a transfer to self', { chain: driver.chain, nonce: record.nonce.toString(), txHash: gap.tx.hash });
         this.track(driver, gap.lease);
@@ -585,9 +585,9 @@ export class Executor {
 
   /**
    * Waits until the router may move `amount` of `token` from the delivery key,
-   * approving it when it cannot. `true` when it may; `'retry'` on a read
-   * failure; `'lost'` when `hold` reports the attempt's claim gone; otherwise
-   * why it never will before the guard. The claim is renewed on every round.
+   * approving it when it cannot. `true` when it may; `'retry'` on a failure
+   * that may pass; `'lost'` when `hold` reports the attempt's claim gone; else
+   * why it never will (a reverted approve, the fee ceiling, the guard). The claim is renewed on every round.
    */
   private async ensureAllowance(driver: TransactionDriver, readers: ChainReaders, token: Hex, amount: bigint, guard: () => boolean, hold: () => Promise<boolean>): Promise<true | 'retry' | 'lost' | string> {
     for (;;) {
@@ -603,7 +603,7 @@ export class Executor {
       try {
         await this.approve(driver, readers, token, amount, allowance);
       } catch (error) {
-        return `approve failed: ${reasonOf(error)}`;
+        return error instanceof FeeCeilingError || (error instanceof ChainReadError && error.reason === 'reverted') ? `approve failed: ${reasonOf(error)}` : 'retry';
       }
       await this.sleep(this.delivery.pollIntervalMs);
     }
@@ -675,7 +675,7 @@ export class Executor {
   }
 
   private async sendApprove(driver: TransactionDriver, call: TransactionCall, gasLimit: bigint, token: Hex, amount: bigint): Promise<void> {
-    const { lease, tx } = await this.acquire(driver, async (taken) => ({ lease: taken, tx: await driver.send(taken, call, gasLimit, await driver.marketFees(), { kind: 'approve' }, this.options.clock.now()) }));
+    const { lease, tx } = await this.acquire(driver, async (taken) => ({ lease: taken, tx: await driver.sendKeepingRecord(taken, call, gasLimit, await driver.marketFees(), { kind: 'approve' }, this.options.clock.now()) }));
     this.stage('approve.sent', undefined, undefined, { chain: driver.chain, token, amount: amount.toString(), txHash: tx.hash, nonce: lease.nonce.toString() });
     this.track(driver, lease);
   }
