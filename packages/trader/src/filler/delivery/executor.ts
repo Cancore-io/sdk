@@ -43,9 +43,9 @@ import {
   type OrderJson,
   type TicketIssuedEvm,
 } from '@cancore/contracts';
-import { decodeEventLog, decodeParams, encodeFunctionCall, entryOf, topicOf, type AbiEntry } from '../chain/abi';
+import { decodeEventLog, decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { recoverRecordedSettle } from '../settlement/send-settle';
-import { ChainReadError, toQuantity } from '../chain/client';
+import { ChainReadError } from '../chain/client';
 import { erc20Allowance } from '../chain/erc20';
 import { fillDepth, type ChainReaders, type FillerChains } from '../chain';
 import type { EvmChainId } from '../chains';
@@ -56,6 +56,7 @@ import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
 import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '../tickets/terms';
 import { CantonDelivery, isSignedClaim } from './canton';
+import { FILLED, FILLED_TOPIC, lookupFilled } from './filled';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
@@ -158,14 +159,10 @@ export type SettleLostListener = (chain: EvmChainId, tx: InFlightTransaction) =>
 const ROUTER_ABI = CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[];
 const ERC20_ABI = IBURN_MINT_ERC20_ABI as unknown as readonly AbiEntry[];
 const FILL = entryOf(ROUTER_ABI, 'function', 'fill');
-const FILLED = entryOf(ROUTER_ABI, 'event', 'Filled');
-const FILLED_TOPIC = topicOf(FILLED);
 const APPROVE = entryOf(ERC20_ABI, 'function', 'approve');
 const ZERO_HASH: Hex = `0x${'00'.repeat(32)}`;
 /** Ticks in a row a nonce may look spent without a receipt of ours before it is given up (receipts lag the nonce). */
 const SPENT_TICKS = 3;
-/** How far back a `Filled` log of an executed fill is looked for, blocks. */
-const FILLED_LOOKBACK = 5_000n;
 
 /** The address of an EVM `bytes32` asset (left-padded), or undefined. */
 const tokenOf = (asset: string): Hex | undefined => (/^0x0{24}[0-9a-fA-F]{40}$/.test(asset) ? (`0x${asset.slice(26).toLowerCase()}` as Hex) : undefined);
@@ -178,6 +175,8 @@ interface Tracker {
   includedIn?: Hex;
   /** Ticks the nonce looked spent with no receipt of ours. */
   spentTicks: number;
+  /** The block the router was first read to hold the fill in while no `Filled` log of it showed: the fill is at or below it. */
+  filledBy?: bigint;
   /** `validUntil` (unix s) of the fill on this nonce, once read. */
   validUntil?: bigint;
   /** The last transaction a replacement was refused for, and whether that refusal was already at urgent pricing. */
@@ -910,21 +909,22 @@ export class Executor {
   }
 
   /**
-   * The nonce of a fill looks spent with no receipt of ours. When the router
-   * holds a fill for the order, its `Filled` log names the transaction: that
-   * receipt goes through the inclusion path; without a log or a receipt yet
-   * the nonce stays tracked (an endpoint lagging, a reorg under way) — never
-   * failed. `'not-filled'` when the router holds no fill in block `at`, where the spent count was read.
+   * The nonce of a fill looks spent with no receipt of ours. When the router holds a fill for the order, the `Filled` log
+   * of this attempt, delivery key and filler names the transaction: that receipt goes through the inclusion path; without
+   * the log or the receipt yet the nonce stays tracked (an endpoint lagging, a reorg under way) — never failed.
+   * `'not-filled'` when the router holds no fill in block `at`, where the spent count was read, when its `Filled` names
+   * another attempt, delivery key or filler, or when the lookback starts above the block the fill was first read in.
    */
   private async executedFill(t: Tracker, fill: InFlightTransaction, txs: readonly InFlightTransaction[], at: { blockHash: Hex }): Promise<boolean | 'not-filled'> {
     const readers = this.options.chains.get(t.driver.chain);
     if (!readers || !(await readers.router.filled(fill.orderHash!, at))) return 'not-filled';
     t.spentTicks = 0;
-    const head = await t.driver.client.head();
-    const logs = await t.driver.client.request<Array<{ transactionHash?: string }>>('eth_getLogs', [
-      { address: readers.router.address, topics: [FILLED_TOPIC, fill.orderHash], fromBlock: toQuantity(head > FILLED_LOOKBACK ? head - FILLED_LOOKBACK : 0n), toBlock: 'latest' },
-    ]);
-    const hash = logs.find((l) => typeof l.transactionHash === 'string')?.transactionHash?.toLowerCase() as Hex | undefined;
+    const { head, from, seen } = await lookupFilled(t.driver.client, readers.router.address, { orderHash: fill.orderHash!, attempt: fill.attempt!, deliveryKey: t.driver.address, fillerId: this.options.fillerId });
+    if (seen ? !seen.own : (t.filledBy ??= await t.driver.client.resolve(at)) < from) {
+      this.options.logger.warn(seen ? 'delivery: the router holds a fill of another attempt, delivery key or filler' : 'delivery: the router holds a fill whose Filled log is past the lookback', { orderHash: fill.orderHash, attempt: fill.attempt, chain: t.driver.chain, txHash: seen?.txHash, filledAttempt: seen?.attempt, deliveryKey: seen?.deliveryKey, filledBy: t.filledBy?.toString() });
+      return 'not-filled';
+    }
+    const hash = seen?.txHash;
     const receipt = hash ? await t.driver.receipt(hash) : undefined;
     if (!hash || !receipt) {
       this.options.logger.warn('delivery: the router holds the fill, its receipt is not visible yet', { orderHash: fill.orderHash, chain: t.driver.chain, txHash: hash });
