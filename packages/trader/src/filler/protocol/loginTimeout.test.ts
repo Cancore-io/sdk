@@ -63,17 +63,21 @@ describe('BUG-1913 GatewayRest: a hung login neither blocks REST for ever nor ov
     expect(h.login.challenges()).toBe(3);
   });
 
-  test('BUG-1913-02: a ticket POST waiting on a hung login fails within TICKET_POST_TIMEOUT_MS, a transport failure the desk retries', async () => {
+  test('BUG-1913-02: a ticket POST waiting on a hung login fails within TICKET_POST_TIMEOUT_MS and is never sent once the login ends', async () => {
     const h = harness();
     await expiringToken(h);
-    h.holdAuth();
+    const auth = h.holdAuth();
     let failure: unknown;
     void h.rest.postTicket({ action: 'receipt', message: h.receipt }).catch((error: unknown) => (failure = error));
     await settle();
     h.clock.advance(TICKET_POST_TIMEOUT_MS);
     await settle();
-    expect(String(failure)).toMatch(`no answer within ${TICKET_POST_TIMEOUT_MS} ms`);
+    expect(String(failure)).toMatch(`waiting for a token: no answer within ${TICKET_POST_TIMEOUT_MS} ms`);
+    // The login ends after the POST gave up: the POST is not sent late behind it.
+    auth.release(0);
+    await settle();
     expect(h.http.requests.filter((r) => r.url.includes('/tickets/'))).toHaveLength(0);
+    expect((await h.rest.validToken()).token).toBe('tok-2');
   });
 
   test('BUG-1913-03: loginTimeoutMs is configurable per client', async () => {

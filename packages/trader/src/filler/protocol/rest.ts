@@ -337,14 +337,14 @@ export class GatewayRest {
 
   /**
    * A bearer call of `rateClass`; refused locally while that class is paused.
-   * On 401 the token is renewed once and the call repeated; `timeoutMs` bounds
-   * each round as a whole, the wait for a token included.
+   * On 401 the token is renewed once and the call repeated. `timeoutMs` bounds
+   * the wait for a token and the request each; a timed-out wait sends nothing.
    */
   private async authed(method: 'GET' | 'POST', path: string, rateClass: RateClass, body?: string, timeoutMs?: number): Promise<Reply> {
     for (let round = 0; ; round++) {
       this.limits.check(rateClass, `${method} ${path}`);
-      const exchange = this.validToken().then(async (token) => ({ token, response: await this.call(method, path, body, token.token) }));
-      const { token, response } = timeoutMs === undefined ? await exchange : await this.within(exchange, timeoutMs, `${method} ${path}`);
+      const token = timeoutMs === undefined ? await this.validToken() : await this.within(this.validToken(), timeoutMs, `${method} ${path} waiting for a token`);
+      const response = await this.call(method, path, body, token.token, timeoutMs);
       if (response.status === 401 && round === 0) {
         this.dropToken(token.token);
         continue;
@@ -392,12 +392,12 @@ export class GatewayRest {
     return { token: token.token, expiresAt: token.expiresAt };
   }
 
-  private async call(method: 'GET' | 'POST', path: string, body?: string, token?: string): Promise<Reply> {
+  private async call(method: 'GET' | 'POST', path: string, body?: string, token?: string, timeoutMs?: number): Promise<Reply> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (token !== undefined) headers.authorization = `Bearer ${token}`;
-    const response = await this.options.fetch(`${this.origin}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) });
-    return { status: response.status, text: await response.text(), retryAfter: response.headers?.get('retry-after') ?? null };
+    const exchange = this.options.fetch(`${this.origin}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) }).then(async (response): Promise<Reply> => ({ status: response.status, text: await response.text(), retryAfter: response.headers?.get('retry-after') ?? null }));
+    return timeoutMs === undefined ? exchange : this.within(exchange, timeoutMs, `${method} ${path}`);
   }
 
   /** `work`, or a rejection once `ms` passed without it: whether the request arrived is then unknown. */

@@ -14,7 +14,8 @@ import { createRecordingLogger, createTestTypedDataSigner } from '../src/filler/
 import { env } from './stand/canton-ledger';
 import { GATEWAY_KEYS, standSuite } from './stand/filler-gateway';
 
-const LOGIN_TIMEOUT_MS = 2_000;
+/** Well apart from TICKET_POST_TIMEOUT_MS, so a ticket POST freed by its own bound is told from one freed by the login's. */
+const LOGIN_TIMEOUT_MS = 10_000;
 
 /** The real fetch, except that answers of `path` are held while `hold` says so, until `release()`. */
 function holdingFetch(path: string) {
@@ -22,7 +23,7 @@ function holdingFetch(path: string) {
   const state = { hold: true, requests: [] as string[] };
   const fetchThrough: HttpFetch = async (url, request) => {
     state.requests.push(`${request.method} ${new URL(url).pathname}`);
-    const answer = fetch(url, request as RequestInit);
+    const answer = await fetch(url, request as RequestInit);
     if (!state.hold || new URL(url).pathname !== path) return answer;
     await new Promise<void>((resolve) => held.push(resolve));
     return answer;
@@ -69,16 +70,19 @@ standSuite('BUG-1913: a hung REST login against the real filler-gateway', GATEWA
     expect(http.state.requests.filter((r) => r === 'GET /v1/filler/auth/challenge')).toHaveLength(2);
   }, 60_000);
 
-  test('TC-SDK-1913-STAND-02 (BUG-1913): a ticket POST waiting on a hung login fails within TICKET_POST_TIMEOUT_MS and sends nothing', async () => {
-    const http = holdingFetch('/v1/filler/auth/challenge');
+  test('TC-SDK-1913-STAND-02 (BUG-1913): a ticket POST waiting on a hung login fails within TICKET_POST_TIMEOUT_MS and is not sent once the login ends', async () => {
+    const http = holdingFetch('/v1/filler/auth');
     const rest = restWith(http.fetch);
     const orderHash = `0x${'19'.repeat(32)}` as Hex;
     const started = Date.now();
     const failure = await rest.postTicket({ action: 'receipt', message: { orderHash, attempt: 1 } as never }).catch((e: unknown) => e);
-    expect(String(failure)).toMatch(`no answer within ${TICKET_POST_TIMEOUT_MS} ms`);
+    expect(String(failure)).toMatch(`waiting for a token: no answer within ${TICKET_POST_TIMEOUT_MS} ms`);
     expect(Date.now() - started).toBeLessThan(TICKET_POST_TIMEOUT_MS + 1_000);
     expect(http.state.requests.some((r) => r.includes('/v1/filler/tickets/'))).toBe(false);
-    await expect(rest.validToken()).rejects.toThrow('filler-gateway login');
+    http.release(0);
+    expect((await rest.validToken()).token.length).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(http.state.requests.some((r) => r.includes('/v1/filler/tickets/'))).toBe(false);
   }, 60_000);
 
   test('TC-SDK-1913-STAND-03 (BUG-1913): an abandoned login whose token arrives late does not replace the token of the login after it', async () => {
