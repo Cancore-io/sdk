@@ -110,4 +110,24 @@ describe('BUG-1913 GatewayRest: a hung login neither blocks REST for ever nor ov
     expect((await h.rest.validToken()).token).toBe('tok-2');
     expect(h.login.challenges()).toBe(3);
   });
+
+  test('BUG-1913-05: an abandoned login ending first neither stores its token nor ends the sharing of the login after it', async () => {
+    const h = harness();
+    await expiringToken(h);
+    const auth = h.holdAuth();
+    const abandoned = h.rest.validToken();
+    await settle();
+    h.rest.abandonLogin();
+    const fresh = h.rest.validToken();
+    await settle();
+
+    auth.release(0);
+    expect((await abandoned).token).toBe('tok-2');
+    const joined = h.rest.validToken();
+    await settle();
+    expect(auth.count()).toBe(2);
+    auth.release(1);
+    expect([(await fresh).token, (await joined).token]).toEqual(['tok-3', 'tok-3']);
+    expect(h.login.challenges()).toBe(3);
+  });
 });

@@ -89,9 +89,9 @@ export interface QuoteListItem {
 /** Renew the token this long before filler-gateway's `expiresAt`, so a reconnect never offers an expired one. */
 export const TOKEN_MARGIN_MS = 30_000;
 /**
- * A ticket POST unanswered this long fails as a transport error and is sent again: well under the shortest `acceptBy`
- * window (`INTENT_TICKET_ACCEPT_TIMEOUT_MS`, 3–10 s), so the attempt's one worker is free to retry in time. The request
- * is not aborted: the published `HttpRequest` cannot carry an `AbortSignal` (no DOM or Node types in the declarations).
+ * A ticket POST unanswered this long fails as a transport error and is sent again, and so does a wait this long for its
+ * token: each well under the shortest `acceptBy` window (`INTENT_TICKET_ACCEPT_TIMEOUT_MS`, 3–10 s), so the attempt's one
+ * worker is free to retry in time. The request is not aborted: the published `HttpRequest` cannot carry an `AbortSignal` (no DOM or Node types in the declarations).
  */
 export const TICKET_POST_TIMEOUT_MS = 2_000;
 const PAGE_LIMIT = 100;
