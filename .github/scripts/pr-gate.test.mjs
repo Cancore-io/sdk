@@ -158,7 +158,7 @@ describe("pr-gate", () => {
   });
 
   it("@negative rejects RP URL for wrong project", async () => {
-    const body = VALID_BODY.replace("#sdk/launches/all/42", "#caef/launches/all/42");
+    const body = VALID_BODY.replace("#sdk/launches/all/42", "#backend/launches/all/42");
     const { violations } = await evaluatePr({
       title: "CAN-4013",
       body,
@@ -169,6 +169,27 @@ describe("pr-gate", () => {
       template: TEMPLATE,
     });
     assert.ok(violations.some((v) => v.rule === "rp-url"));
+  });
+
+  it("@happy accepts legacy #caef RP launch URLs and queries /api/v1/caef/launch/<id>", async () => {
+    const body = VALID_BODY.replace("#sdk/launches/all/42", "#caef/launches/all/77");
+    let seenUrl = "";
+    const res = await evaluatePr({
+      title: "CAN-4013",
+      body,
+      branch: "agent/CAN-4013-test",
+      headSha: SHA,
+      project: "sdk",
+      files: ["src/index.ts"],
+      template: TEMPLATE,
+      rpToken: "tok",
+      fetchFn: async (url) => {
+        seenUrl = url;
+        return { ok: true, status: 200, json: async () => ({ status: "PASSED", attributes: [{ key: "sha", value: SHA }] }) };
+      },
+    });
+    assert.deepEqual(res.violations, []);
+    assert.match(seenUrl, /\/api\/v1\/caef\/launch\/77$/);
   });
 
   it("@negative rejects FAILED status, sha mismatch, and HTTP error from ReportPortal API", async () => {

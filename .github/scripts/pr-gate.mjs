@@ -78,9 +78,11 @@ function checkChecklist(body, template) {
 
 export function extractRpMatch(body, project) {
   const escaped = project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`https://reportportal[\\w.-]*\\.cancore\\.app/ui/#${escaped}/launches/(?:all|latest)/(\\d+)`, "i");
+  // Accept legacy #caef launches alongside #sdk so older PR references still verify cleanly.
+  const projects = project.toLowerCase() === "caef" ? escaped : `(?:${escaped}|caef)`;
+  const re = new RegExp(`https://reportportal[\\w.-]*\\.cancore\\.app/ui/#(${projects})/launches/(?:all|latest)/(\\d+)`, "i");
   const m = re.exec(stripFences(body));
-  return m ? { url: m[0], origin: new URL(m[0]).origin, id: m[1] } : null;
+  return m ? { url: m[0], origin: new URL(m[0]).origin, project: m[1].toLowerCase(), id: m[2] } : null;
 }
 
 export async function fetchPrFiles({ repo, prNumber, token, fetchFn = fetch }) {
@@ -154,7 +156,7 @@ export async function evaluatePr(facts) {
     return { violations, warnings };
   }
   if (facts.rpToken) {
-    violations.push(...(await verifyRpLaunch({ ...rp, project: facts.project, headSha: facts.headSha, token: facts.rpToken, fetchFn: facts.fetchFn })));
+    violations.push(...(await verifyRpLaunch({ ...rp, headSha: facts.headSha, token: facts.rpToken, fetchFn: facts.fetchFn })));
   } else {
     warnings.push("`RP_API_TOKEN` is unset: live ReportPortal `PASSED` and `headSha` verification was skipped.");
   }
