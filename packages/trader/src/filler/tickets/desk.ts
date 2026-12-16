@@ -454,8 +454,8 @@ export class TicketDesk {
 
   /**
    * Sends the stored message of the current state and records that it went.
-   * Past its deadline, too close to it for one more try, or refused for good
-   * (`isFinalTicketRefusal`), it is marked `unsent` and never sent again;
+   * Past its deadline, too close to its last try (`retryUntilMs ?? deadlineMs`), or refused
+   * for good (`isFinalTicketRefusal`), it is marked `unsent` and never sent again;
    * otherwise refused by filler-gateway or the network, it is tried again after
    * `SEND_RETRY_MS` — or, rate limited, not before the `retryAfterMs` filler-gateway named.
    */
