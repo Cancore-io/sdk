@@ -17,6 +17,7 @@ const ORDER_HASH = `0x${'77'.repeat(32)}` as Hex;
 // CAN-3132: the registry's guardian G, which a CNRX pin must name and which marks and co-signs every accounted holding.
 const G = 'cnrx-guardian::1220c7';
 const G_PRIME = 'cnrx-guardian-prime::1220c7';
+const GOVERNOR = 'attestor-governor::1220ab';
 const FACTORIES: Record<string, readonly CantonTransferFactory[]> = {
   [ADMIN]: [{ packageId: REG_PKG, factory: 'Cnrx.Rules:CnrxRules', holding: 'Cnrx.Holding:CnrxHolding', holdingView: 'holding', offer: 'Cnrx.Transfer:CnrxTransferOffer', serviceChoices: [], allocation: 'Cnrx.Allocation:CnrxAllocationV2', guardian: G }],
 };
@@ -127,6 +128,13 @@ function honest(o: Over = {}): CantonTransaction {
     nodeId: '1', kind: 'exercise', contractId: '00en', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch',
     chosenValue: v.record({ reader: v.party(ME) }), actingParties: [ME], signatories: [OPERATOR, ME], stakeholders: [OPERATOR, ME], consuming: false, children: [],
   };
+  // What SwapIntent_SettleWithProof reads: the factory pin and the fill book, which the party is no stakeholder of, and the
+  // attestor registry, whose fetch carries the party as actor when its readers name it.
+  const reads: TransactionNode[] = [
+    { nodeId: '6', kind: 'fetch', contractId: PIN_CID, packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.RegistryFactoryPin:RegistryFactoryPin`, actingParties: [OPERATOR], signatories: [OPERATOR], stakeholders: [OPERATOR] },
+    { nodeId: '7', kind: 'fetch', contractId: '00areg', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.AttestorRegistry:AttestorRegistry`, actingParties: [ME], signatories: [GOVERNOR], stakeholders: [GOVERNOR, ME] },
+    { nodeId: '8', kind: 'fetch', contractId: '00book', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.SwapIntent:FillBook`, actingParties: [OPERATOR], signatories: [OPERATOR, GOVERNOR], stakeholders: [OPERATOR, GOVERNOR] },
+  ];
   // allocateVia: the party's receipt allocation, created by the registry's factory with the party as its actor.
   const receipt: TransactionNode = { nodeId: '5', kind: 'create', contractId: '00ra', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Allocation:CnrxAllocationV2`, argument: v.record({}), signatories: [ADMIN, ME], stakeholders: [ADMIN, ME] };
   const allocateReceipt: TransactionNode = { ...allocate(o.receiptFactory ?? `${REG_PKG}:Cnrx.Allocation:CnrxAllocationRules`, [ADMIN, G]), nodeId: '2', actingParties: [ME], children: ['5'] };
@@ -135,10 +143,10 @@ function honest(o: Over = {}): CantonTransaction {
   const root: ExerciseNode = {
     nodeId: '0', kind: 'exercise', contractId: intent.intentCid, packageName: 'cancore-intent', templateId: intent.templateId, choice: 'SwapIntent_SettleWithProof',
     chosenValue: v.record({ proof: damlProof({ ...proof, ...o.proof }), bundle: v.list([]), fillerEntryCid: v.cid(o.entry ?? '00en'), ...namedPin(o) }),
-    actingParties: [ME], signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME], consuming: true, children: ['1', '2', '3', ...extra.filter((n) => !nested.has(n.nodeId)).map((n) => n.nodeId)],
+    actingParties: [ME], signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME], consuming: true, children: ['6', '1', '7', '8', '2', '3', ...extra.filter((n) => !nested.has(n.nodeId)).map((n) => n.nodeId)],
     ...o.root,
   };
-  const nodes = [root, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
+  const nodes = [root, ...reads, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
   return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.noIntent ? [] : [intentContract(o.intentPackage)]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
 }
 
@@ -340,6 +348,25 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
       chosenValue: v.record({}), actingParties: [], signatories: [], stakeholders: [ME, ATTACKER], consuming: false, children: [], ...over,
     };
     refused(() => check(prepared(), [after(proxy)]), /party's authority reaches/);
+  });
+
+  test('BUG-1906: a contract the party would sign below the public fetch of its own entry is refused', () => {
+    const evil: TransactionNode = { nodeId: '40', kind: 'create', contractId: '00evil', packageName: 'evil', templateId: `${'ee'.repeat(32)}:Evil:FullControl`, argument: v.record({}), signatories: [ME, ATTACKER], stakeholders: [ME, ATTACKER] };
+    const tx = honest();
+    (tx.nodes['1'] as ExerciseNode).children = ['40'];
+    Object.assign(tx.nodes, { '40': evil });
+    refused(() => check(prepared(), [tx]), /makes the party sign Evil:FullControl 00evil/);
+  });
+
+  test('BUG-1906: a non-consuming event log on the fresh payout, under the batch, does not spend it', () => {
+    const log: TransactionNode = {
+      nodeId: '40', kind: 'exercise', contractId: 'h-10', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Holding:CnrxHolding`, choice: 'EventLog_HoldingsChange',
+      chosenValue: v.record({}), actingParties: [ADMIN], signatories: [ADMIN, ME, G], stakeholders: [ADMIN, ME, G], consuming: false, children: [],
+    };
+    const tx = honest();
+    (tx.nodes['3'] as ExerciseNode).children.push('40');
+    Object.assign(tx.nodes, { '40': log });
+    expect(() => check(prepared(), [tx])).not.toThrow();
   });
 
   test('BUG-1906: the party’s authority in a choice below a choice that does not carry it is still found', () => {
