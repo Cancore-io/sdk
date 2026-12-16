@@ -1,7 +1,8 @@
 import { type Create, type DamlTransaction_Node, Metadata, PreparedTransaction, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { concat, decodePreparedTransaction, hashPreparedTransactionV2 } from './hashing';
+import { concat, decodePreparedTransaction, hashPreparedTransactionV2, multiHashInput } from './hashing';
+import { readPreparedTransaction } from './prepared';
 
 type NodeType = Extract<DamlTransaction_Node['versionedNode'], { oneofKind: 'v1' }>['v1']['nodeType'];
 const node = (nodeId: string, nodeType: NodeType): DamlTransaction_Node => ({ nodeId, versionedNode: { oneofKind: 'v1', v1: { nodeType } } });
@@ -185,6 +186,11 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     ['a timestamp value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'timestamp', timestamp: '253402300800000000' } }; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
     ['a contract id of odd length, whose last digit no byte would carry', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = '0'.repeat(67); }, 'not a hex contract id', 'INVALID_HEX'],
     ['a date value past 9999', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: 2_932_897 } }; }, 'is outside the range of a Daml date', 'INVALID_VALUE'],
+    ['a date value before 0001', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'date', date: -719_163 } }; }, 'is outside the range of a Daml date', 'INVALID_VALUE'],
+    ['a min ledger effective time past 9999', (tx) => { tx.metadata!.minLedgerEffectiveTime = 253_402_300_800_000_000n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
+    ['a max ledger effective time before 0001', (tx) => { tx.metadata!.maxLedgerEffectiveTime = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
+    ['a contract id whose high digit is not hex, which would encode as the id one digit lower', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = 'g2' + '02'.repeat(33); }, 'not a hex contract id', 'INVALID_HEX'],
+    ['a mediator group past int32, which would wrap to a negative group', (tx) => { tx.metadata!.mediatorGroup = 2 ** 31; }, '2147483648 is not an int32', 'INVALID_VALUE'],
   ])('TC-SDK-1903-09: %s is refused, as the library refuses it', async (_what, edit, message, code) => {
     const tx = edited(edit);
     expect(() => hashPreparedTransactionV2(tx)).toThrow(message);
@@ -204,5 +210,19 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     expect(bytesToHex(hashPreparedTransactionV2(edges))).toBe(await library(edges));
     const huge = edited((tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.argument = { sum: { oneofKind: 'contractId', contractId: 'ab'.repeat(5_000_000) } }; });
     expect(hashPreparedTransactionV2(huge)).toHaveLength(32);
+  }, 30_000);
+
+  test('TC-SDK-1903-11: a wallet reading a prepared transaction meets the hash’s limits before its view walks the nodes', () => {
+    // 10 001 nodes, the last one reusing id 0: the view would refuse the repeat, the hash refuses the count first.
+    const tx = wide(10_001);
+    tx.transaction!.nodes[10_000]!.nodeId = '0';
+    expect(() => readPreparedTransaction(b64(PreparedTransaction.toBinary(tx)))).toThrow('the transaction has 10001 nodes, more than 10000');
+  }, 30_000);
+
+  test('TC-SDK-1903-12: the topology multihash input of 300 000 hashes is built without a stack overflow', () => {
+    const hashes = Array.from({ length: 300_000 }, (_, i) => Uint8Array.of(i >> 16, (i >> 8) & 0xff, i & 0xff));
+    const input = multiHashInput(hashes);
+    expect(input).toHaveLength(4 + 300_000 * 7);
+    expect(bytesToHex(input.subarray(0, 11))).toBe('000493e000000003000000');
   }, 30_000);
 });

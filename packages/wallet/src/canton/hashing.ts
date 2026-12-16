@@ -77,6 +77,8 @@ function concatAll(parts: ReadonlyArray<Uint8Array | number>): Uint8Array {
 }
 
 export function int32(value: number): Uint8Array {
+  // setInt32 wraps silently: a uint32 mediator group of 2^31 would hash as -2^31 where the library refuses it.
+  if (!Number.isInteger(value) || value < -(2 ** 31) || value >= 2 ** 31) throw new TypeError(`${value} is not an int32`);
   const out = new Uint8Array(4);
   new DataView(out.buffer).setInt32(0, value, false);
   return out;
