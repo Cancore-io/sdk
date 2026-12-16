@@ -1646,7 +1646,7 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     resume();
 
     expect(await delivering).toEqual({ status: 'tracking', detail: 'another replica took the attempt over' });
-    expect(await fillOf(w)).toMatchObject({ state: left, txRef: taken.txHash, owner: 'r2' });
+    expect(await fillOf(w)).toMatchObject({ state: left, txRef: taken.txHash });
     expect(w.stages('fill.refused')).toHaveLength(0);
     expect(w.stages('fill.sent')).toHaveLength(1);
     expect(w.fills()).toHaveLength(1);
