@@ -1,12 +1,26 @@
 # Changelog — `@cancore/wallet`
 
-## 0.4.15
+## 0.4.16
 
 ### Fixed — two disclosed contracts under one contract id are refused (BUG-1958)
 
 - `transactionView` (and so `readPreparedTransaction`, `verifyPreparedTransaction` and the trader's transaction legs)
   throws when the metadata discloses two contracts under one contract id. Checks read a disclosed contract by its id,
   while a Canton participant keeps the last of two under one id, so they could judge a contract the ledger does not run.
+
+## 0.4.15
+
+### Security — a node seed of a prepared transaction is checked before it is hashed (BUG-1898)
+
+- `hashPreparedTransactionV2` (and `verifyPreparedTransaction`, `readPreparedTransaction` over it) refuses a node seed
+  that is not exactly 32 bytes. The V2 encoding puts the seed in raw, with no length before it: an oversized seed
+  could carry the prefix of another transaction, so a harmless-looking transaction hashed to the hash of a malicious
+  one and a wallet signed the malicious one.
+- Also refused: two seeds for one node, a seed for a fetch, a rollback or an absent node, a create node without a
+  seed, and two nodes under one node id. Transactions a Canton participant prepares meet every rule.
+- A contract id with an upper-case hex digit is refused, in a node, a value or an input contract: `0A…` and `0a…`
+  encoded to the same bytes, so two contracts a view tells apart shared one hash. Canton writes contract ids in lower
+  case.
 
 ## 0.4.14
 

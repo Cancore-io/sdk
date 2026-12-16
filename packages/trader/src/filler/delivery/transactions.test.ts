@@ -8,9 +8,10 @@ import { FeeCeilingError, MIN_FEE_BUMP_PERCENT, REPLACEMENT_FEE_CAP_MULTIPLE, Re
 const GWEI = 1_000_000_000n;
 
 /** A chain whose latest block has `baseFee` and whose node suggests `tip`: all the pricing reads. */
-function driverAt(market: { baseFee?: bigint; tip: bigint }, fees: Partial<FeePolicy> = {}): TransactionDriver {
+function driverAt(market: { baseFee?: bigint; tip: bigint }, fees: Partial<FeePolicy> = {}, counts: unknown[][] = []): TransactionDriver {
   const client = {
-    async request(method: string) {
+    async request(method: string, params: unknown[]) {
+      if (method === 'eth_getTransactionCount') return counts.push(params) && '0x7';
       if (method === 'eth_getBlockByNumber') return market.baseFee === undefined ? {} : { baseFeePerGas: `0x${market.baseFee.toString(16)}` };
       if (method === 'eth_maxPriorityFeePerGas') return `0x${market.tip.toString(16)}`;
       if (method === 'eth_estimateGas') return '0x5208';
@@ -51,6 +52,19 @@ describe('marketFees: 2 × base fee + tip, held to the ceiling', () => {
 
   test('exactly at the ceiling is not capped', async () => {
     await expect(driverAt({ baseFee: 10n * GWEI, tip: GWEI }, { maxFeePerGasWei: 21n * GWEI }).marketFees()).resolves.toEqual(fees(21n * GWEI, GWEI));
+  });
+});
+
+describe('transactionCount: a count asked of one block', () => {
+  test('BUG-1900-06: carries requireCanonical (EIP-1898), so a node that holds that block off its canonical chain cannot answer for it', async () => {
+    const counts: unknown[][] = [];
+    const blockHash = `0x${'ab'.repeat(32)}` as Hex;
+    await expect(driverAt({ tip: 1n }, {}, counts).transactionCount({ blockHash })).resolves.toBe(7n);
+    await driverAt({ tip: 1n }, {}, counts).transactionCount('latest');
+    expect(counts).toEqual([
+      ['0x70997970c51812dc3a010c7d01b50e0d17dc79c8', { blockHash, requireCanonical: true }],
+      ['0x70997970c51812dc3a010c7d01b50e0d17dc79c8', 'latest'],
+    ]);
   });
 });
 
