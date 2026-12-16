@@ -9,8 +9,9 @@
  * the `repayTo` that `settle` pays. The SDK takes them from its own keys: the
  * delivery key is the fill key of the EVM destination (the zero address for a
  * Canton destination); `repayTo` on an EVM source is the address of the fill
- * key of that chain, padded — or, without one, of the destination's fill key
- * (one EVM address may serve every EVM network, §3.2) — and on a Canton
+ * key of that chain, padded — without one there is no identity, since
+ * `settle` is sent from that key (BUG-1902; one EVM address may still serve
+ * every EVM network, §3.2, as one key configured per chain) — and on a Canton
  * source the hash of the filler's party. The consent
  * and the receipt are signed by the message key (T-3). Choosing other
  * addresses per ticket from the node's configuration is CAN-2151.
@@ -111,8 +112,8 @@ function configured(chains: OrderChains | undefined, keys: TicketKeys): chains i
 
 /**
  * The filler's identity for `order`, from its own keys; undefined when it
- * holds no fill key for the destination (or, for a Canton destination, the
- * source), or, on a Canton source, no party to be paid.
+ * holds no fill key for an EVM destination or an EVM source, or, on a Canton
+ * source, no party to be paid.
  */
 export function identityFor(order: OrderJson, keys: TicketKeys): TicketIdentity | undefined {
   const chains = chainsOf(order);
@@ -123,7 +124,10 @@ export function identityFor(order: OrderJson, keys: TicketKeys): TicketIdentity 
   const deliveryKey = chains.destination ? (keys.fillSigners[chains.destination]!.address.toLowerCase() as Hex) : ZERO_ADDRESS;
   let repayTo: Hex | undefined;
   if (chains.source) {
-    repayTo = repayToFromEvm((keys.fillSigners[chains.source] ?? signer).address);
+    // Settle is sent from the source chain's own fill key: without it a fill is never repaid (BUG-1902).
+    const payee = keys.fillSigners[chains.source];
+    if (!payee) return undefined;
+    repayTo = repayToFromEvm(payee.address);
   } else if (chains.origin >= CANTON_ORIGIN_FLOOR && keys.cantonParty) {
     repayTo = repayToFromParty(keys.cantonParty);
   }
