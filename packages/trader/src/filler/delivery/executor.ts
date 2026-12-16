@@ -58,7 +58,7 @@ import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '..
 import { CantonDelivery, isSignedClaim } from './canton';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
-import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
+import { finalApproveFailure, reasonOf, retryableEstimateFailure, revertName } from './reverts';
 import type { FillRefusal } from './refusal';
 import { awaitValidFrom } from './validFrom';
 
@@ -603,7 +603,7 @@ export class Executor {
       try {
         await this.approve(driver, readers, token, amount, allowance);
       } catch (error) {
-        return error instanceof FeeCeilingError || (error instanceof ChainReadError && error.reason === 'reverted') ? `approve failed: ${reasonOf(error)}` : 'retry';
+        return finalApproveFailure(error) ?? 'retry';
       }
       await this.sleep(this.delivery.pollIntervalMs);
     }

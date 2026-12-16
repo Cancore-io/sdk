@@ -281,4 +281,15 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
       equal(await store.nonces.listOpen(where.chain, where.address), []);
     },
   },
+  {
+    name: 'a transaction of no order (an approve, a gap cancel) reads back with no orderHash or attempt',
+    async run(store, equal) {
+      const where = { chain: 'eip155:1' as const, address: ADDRESS };
+      const lease = await store.nonces.allocate({ ...where, owner: 'replica-a', ttlMs: 60_000, chainNonce: 3n });
+      const approve: InFlightTransaction = { hash: ORDER, raw: '0x02', kind: 'approve', to: ADDRESS, data: '0x095ea7b3', value: 0n, gasLimit: 60_000n, maxFeePerGas: 100n, maxPriorityFeePerGas: 2n, sentAtMs: 10 };
+      equal(await store.nonces.recordTransaction(lease, approve), true);
+      // A refused broadcast keeps its record only when the read-back matches the call field by field: a null here never does (BUG-1910).
+      equal((await store.nonces.listOpen(where.chain, where.address)).map((n) => n.transactions), [[approve]]);
+    },
+  },
 ];

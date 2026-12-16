@@ -824,14 +824,29 @@ live('Executor against the stand router (make intent-genesis)', () => {
     const queued = await journal(s, above, transferToSelf(above.nonce), { kind: 'cancel' });
     await rpc.request({ method: 'eth_sendRawTransaction', params: [queued.raw] });
     await s.executor.start();
-    const gapHash = decodeSignedTransaction(flaky.failed()![0] as Hex).hash;
-    expect(logger.entries.find((e) => e.message === REFUSED && e.fields?.txHash === gapHash)?.fields).toMatchObject({ kind: 'cancel', nonce: gap.nonce.toString() });
+    // start() does not await the first sweep: its own fillGaps may still be broadcasting the cancel.
+    const refused = await waitFor(async () => flaky.failed(), 'the refused gap cancel broadcast', 10_000);
+    const gapHash = decodeSignedTransaction(refused[0] as Hex).hash;
     const resent = await waitFor(async () => (await rpc.request<{ nonce: string } | null>({ method: 'eth_getTransactionByHash', params: [gapHash] })) ?? undefined, 'the gap cancel sent again', 10_000);
     expect(resent.nonce).toBe(`0x${gap.nonce.toString(16)}`);
+    expect(logger.entries.find((e) => e.message === REFUSED && e.fields?.txHash === gapHash)?.fields).toMatchObject({ kind: 'cancel', nonce: gap.nonce.toString() });
     await mine(3);
     expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [gapHash] })).toMatchObject({ status: '0x1' });
     // The queued transaction may have been replaced by fee meanwhile: its nonce being spent is what counts.
     expect(BigInt(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'latest'] }))).toBeGreaterThan(above.nonce);
     s.executor.stop();
+  }, SLOW);
+
+  test('BUG-1910-INT-04: an approve whose base fee + tip stays above the fee ceiling never passes: the fill is refused at once, nothing is sent and the allowance stays zero', async () => {
+    await withNoAllowance(async () => {
+      const s = await scenario({ instanceId: 'int-1910-ceiling', chain: { maxFeePerGasWei: 1n }, delivery: { approvals: { [chain]: { [token]: APPROVE_LIMIT } } } });
+      const nonceBefore = await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] });
+      expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'allowance', detail: expect.stringContaining('above the ceiling') });
+      expect(await s.fill()).toMatchObject({ state: 'failed' });
+      expect(s.stages('approve.sent')).toEqual([]);
+      expect(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] })).toBe(nonceBefore);
+      expect(await routerAllowance()).toBe(0n);
+      expect(await s.filled()).toBe(false);
+    });
   }, SLOW);
 });

@@ -1554,10 +1554,10 @@ describe('BUG-1910: a refused broadcast keeps its nonce tracked; an approve that
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'sent' });
     for (let second = 0; second < 12 && !failed(); second++) await w.tick(1_000); // r2's lease expires, a sweep claims nonce 0 and its gap cancel is refused
     const gapHash = hashOf(failed);
-    expect(w.logger.entries.find((e) => e.message === REFUSED)?.fields).toMatchObject({ chain: DST, nonce: '0', kind: 'cancel', txHash: gapHash });
     expect(minedByNonce(w, gapHash)).toEqual([]);
     await w.tick(3_000); // the sweeps are 5 s apart: only the gap's own tracker can have sent it again by now
     expect(minedByNonce(w, gapHash)).toEqual([[0n, 'gap'], [1n, 'fill']]);
+    expect(w.logger.entries.find((e) => e.message === REFUSED)?.fields).toMatchObject({ chain: DST, nonce: '0', kind: 'cancel', txHash: gapHash });
     expect((await fillOf(w))?.state).toMatch(/^(included|confirmed)$/);
     executor.stop();
   });
