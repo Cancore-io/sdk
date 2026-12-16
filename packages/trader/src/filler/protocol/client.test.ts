@@ -385,6 +385,13 @@ describe('login: REST first, then the WebSocket with the token (protocol ยง3.5 ย
     expect(h.requests('/v1/filler/auth/challenge')).toHaveLength(2);
   });
 
+  test('BUG-1915 start() after stop() rejects FillerStoppedError at once and opens no socket', async () => {
+    const h = harness();
+    await h.client.stop();
+    await expect(h.client.start()).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.ws.sockets).toHaveLength(0);
+  });
+
   test('stop() before the first login rejects start() with FillerStoppedError', async () => {
     const h = harness();
     const started = h.client.start();

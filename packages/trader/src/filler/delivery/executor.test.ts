@@ -938,8 +938,9 @@ describe('review sdk#65', () => {
 // BUG-1915: a stop() that lands while the approve is being prepared sends neither the approve nor the fill, and never
 // closes the attempt failed in the shared store: its claim is released for any replica.
 describe('BUG-1915: Executor after stop()', () => {
-  test('BUG-1915 stop() while the approve is prepared: no approve or fill goes out, the fill stays pending and its claim is released', async () => {
-    const w = await world({ allowance: 0n });
+  // 31 s of a 30 s sendGuard left: the retry after the stop would already be past the guard.
+  test.each([['with time to spare', 300, 0], ['at the send guard', 31, 500]])('BUG-1915 stop() while the approve is prepared (%s): no approve or fill goes out, the fill stays pending and its claim is released', async (_name, ttlS, elapsedMs) => {
+    const w = await world({ allowance: 0n, ttlS });
     let releaseEstimate!: () => void;
     const estimate = new Promise<void>((resolve) => (releaseEstimate = resolve));
     const request = w.dst.request.bind(w.dst);
@@ -955,6 +956,7 @@ describe('BUG-1915: Executor after stop()', () => {
     const delivering = executor.deliver(w.orderHash, 0);
     await flush();
     expect(held).toBe(true);
+    w.clock.advance(elapsedMs);
     executor.stop();
     releaseEstimate();
     expect(await delivering).toMatchObject({ status: 'waiting' });
