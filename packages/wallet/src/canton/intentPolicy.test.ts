@@ -620,6 +620,41 @@ describe('BUG-1905: a given intent signing policy is never dropped', () => {
     expect(key.signPreparedHash).not.toHaveBeenCalled();
   });
 
+  test("TC-SDK-1905-07: a caller's multi-root policy is narrowed to the operation's one root: a leg of another root it allows is refused", async () => {
+    const key = signer();
+    const open = await openLeg();
+    const renew = await openLeg(honest('renewSettlementFactory', AMULET));
+    expect(await refusal(() => signLegs(key, [open], { operation: 'intent.refund', intentPolicy: policy(AMULET, { roots: ['open', 'withdraw'] }) }))).toMatch(/not an intent operation this wallet signs/);
+    expect(await refusal(() => signLegs(key, [renew], { operation: 'intent.open', intentPolicy: policy(AMULET, { roots: ['open', 'renewSettlementFactory'] }) }))).toMatch(/not an intent operation this wallet signs/);
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+  });
+
+  test.each(['', 'toString', 'constructor', '__proto__'])('TC-SDK-1905-08: the operation "%s" is not an intent one: refused under a policy before the prepare, signed as before without one', async (operation) => {
+    const key = signer();
+    const open = await openLeg();
+    await expect(signLegs(key, [open], { operation, intentPolicy: policy(AMULET) })).rejects.toThrow(/is not an intent operation/);
+    await expect(signLegs(key, [], { operation, intentPolicy: policy(AMULET) })).rejects.toThrow(/is not an intent operation/);
+    const request = jest.fn(async () => ({ operationId: 'op-1905', legs: [open], meta: null })) as unknown as WalletRequest;
+    await expect(createWalletOperations(request).execute(key, operation, {}, undefined, policy(AMULET))).rejects.toThrow(/is not an intent operation/);
+    expect(request).not.toHaveBeenCalled();
+    expect(key.signPreparedHash).not.toHaveBeenCalled();
+    await expect(signLegs(key, [], { operation })).resolves.toEqual([]);
+  });
+
+  test('TC-SDK-1905-09: execute signs an honest Open under its policy after confirm and submits the signature', async () => {
+    const open = await openLeg();
+    const request = jest.fn(async (endpoint: string, init?: { body?: string }) =>
+      endpoint.endsWith('/prepare') ? { operationId: 'op-1905', legs: [open], meta: null } : { submitted: JSON.parse(init?.body ?? '{}') },
+    ) as unknown as WalletRequest;
+    const confirm = jest.fn(async () => true);
+    const key = signer();
+    await expect(createWalletOperations(request).execute(key, 'intent.open', {}, confirm, policy(AMULET, { roots: ['open'] }))).resolves.toEqual({
+      submitted: { operationId: 'op-1905', signatures: [{ legId: 'open-0', signature: `sig:${open.hash}` }] },
+    });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(key.signPreparedHash).toHaveBeenCalledWith(open.hash);
+  });
+
   test('TC-SDK-1905-06: execute under a matching policy refuses a prepared leg outside it before confirm, so the user is not shown what will not be signed', async () => {
     const leg = await openLeg(rogueRoot);
     const request = jest.fn(async () => ({ operationId: 'op-1905', legs: [leg], meta: null })) as unknown as WalletRequest;
