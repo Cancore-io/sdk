@@ -1560,7 +1560,10 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
     expect(w.logger.entries.some((e) => e.message === 'delivery: the router holds the fill, its receipt is not visible yet' && e.fields?.txHash === undefined)).toBe(true);
 
-    w.dst.mine(5_001n); // the lookback now starts above the block the fill was first read in
+    w.dst.mine(5_000n); // the log may still show: FILLED_LOOKBACK blocks after the block the fill was first read in
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'sent' });
+    w.dst.mine();
     await w.tick(8_000);
     expect(await fillAt(w, 1)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
     expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill whose Filled log is past the lookback', fields: expect.objectContaining({ attempt: 1 }) }));
@@ -1580,6 +1583,49 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     await w.tick(8_000);
     expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
     expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    executor.stop();
+  });
+
+  test('BUG-1908-11: our own Filled that the node indexes only after a window counted back from the head would have passed it is still adopted: the logs are read from below the block the fill was first read in', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...GAS, ...fillCall(w, w.ticket), gasLimit: 150_000n });
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    const answer = w.dst.request.bind(w.dst);
+    let indexed = false;
+    jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' && !indexed ? Promise.resolve([] as never) : answer(request)));
+    w.dst.mine(4_990n);
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    w.dst.mine(3_000n); // the fill is 7 991 blocks deep: below head − FILLED_LOOKBACK, above the first read − FILLED_LOOKBACK
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    indexed = true;
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    executor.stop();
+  });
+
+  test('BUG-1908-12: the fill of another delivery key fails our attempt only once it is fillConfirmations deep; until then the nonce stays tracked', async () => {
+    const w = await world({ chain: { fillConfirmations: 3 } });
+    w.dst.token(TOKEN).setBalance(other.address, 1_000n).approve(other.address, DST_ROUTER, 1_000n);
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    await unjournaled(w, other, 0n, fillCall(w, { ...w.ticket, deliveryKey: other.address.toLowerCase() as Hex }));
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    w.dst.mine();
+    executor.watch(driver, lease);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    w.dst.mine(2n);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
+    expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill of another attempt, delivery key or filler', fields: expect.objectContaining({ deliveryKey: other.address.toLowerCase() }) }));
     executor.stop();
   });
 });

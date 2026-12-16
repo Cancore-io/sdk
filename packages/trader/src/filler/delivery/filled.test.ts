@@ -1,6 +1,7 @@
 import { fillerIdHash, type Hex } from '@cancore/contracts';
 import { encodeEventLog } from '../chain/abi';
-import { FILLED, filledSeen, type OwnFill } from './filled';
+import { FILLED, filledSeen, locateFill, type OwnFill } from './filled';
+import type { TransactionReceipt } from './transactions';
 
 const ORDER: Hex = `0x${'0a'.repeat(32)}`;
 const KEY: Hex = `0x${'0b'.repeat(20)}`;
@@ -32,5 +33,48 @@ describe('BUG-1908: filledSeen picks the Filled of its own attempt, delivery key
     const otherOrder = filled(tx(3), { orderHash: `0x${'0d'.repeat(32)}` });
     expect(filledSeen([unhashed, truncated, otherOrder, { transactionHash: tx(4) }], own)).toBeUndefined();
     expect(filledSeen([truncated, filled(tx(5))], { ...own, deliveryKey: KEY.toUpperCase().replace('0X', '0x') as Hex })).toMatchObject({ txHash: tx(5), own: true });
+  });
+});
+
+describe('BUG-1908: locateFill reads the Filled logs from below the block the fill was first read in and checks the receipt they name', () => {
+  const ROUTER: Hex = `0x${'0e'.repeat(20)}`;
+  const AT = { blockHash: `0x${'ff'.repeat(32)}` as Hex };
+  const receiptOf = (txHash: Hex, status: 0 | 1): TransactionReceipt => ({ hash: txHash, status, blockNumber: 9_000n, blockHash: `0x${'01'.repeat(32)}`, gasUsed: 1n, effectiveGasPrice: 1n, logs: [] }) as unknown as TransactionReceipt;
+  /** A node whose head and block `at` are `to`, answering `logs` to every range and `receipt` for any hash; the ranges asked are kept. */
+  function node(to: bigint, options: { logs?: Record<string, unknown>[]; receipt?: TransactionReceipt; canonical?: boolean } = {}) {
+    const ranges: Array<[bigint, bigint]> = [];
+    const driver = {
+      client: { resolve: async () => to, head: async () => to, logs: async (_filter: unknown, from: bigint, upTo: bigint) => (ranges.push([from, upTo]), { logs: options.logs ?? [], header: {} }) },
+      receipt: async () => options.receipt,
+      isCanonical: async () => options.canonical ?? true,
+    } as unknown as Parameters<typeof locateFill>[0];
+    return { driver, ranges };
+  }
+
+  test('BUG-1908-09: from FILLED_LOOKBACK below the first read up to `at`, 2 000 blocks a read; still read FILLED_LOOKBACK blocks after it, past that lost without a read', async () => {
+    const track: { filledBy?: bigint } = {};
+    const first = node(10_000n);
+    expect(await locateFill(first.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen' });
+    expect(track.filledBy).toBe(10_000n);
+    expect(first.ranges).toEqual([[5_000n, 6_999n], [7_000n, 8_999n], [9_000n, 10_000n]]);
+    const last = node(15_000n);
+    expect(await locateFill(last.driver, ROUTER, own, AT, track)).toMatchObject({ kind: 'unseen' });
+    expect(last.ranges).toEqual([[5_000n, 6_999n], [7_000n, 8_999n], [9_000n, 10_999n], [11_000n, 12_999n], [13_000n, 14_999n], [15_000n, 15_000n]]);
+    const past = node(15_001n);
+    expect(await locateFill(past.driver, ROUTER, own, AT, track)).toEqual({ kind: 'lost', why: 'the router holds a fill whose Filled log is past the lookback', detail: { filledBy: '10000' } });
+    expect(past.ranges).toEqual([]);
+    const young = node(100n);
+    await locateFill(young.driver, ROUTER, own, AT, {});
+    expect(young.ranges).toEqual([[0n, 100n]]);
+  });
+
+  test('BUG-1908-10: a Filled of another attempt counts only with a canonical, successful receipt; our own goes on with its receipt and depth', async () => {
+    const theirs = [{ ...filled(tx(1), { attempt: 0 }), blockNumber: '0x2328' }];
+    const located = (options: Parameters<typeof node>[1]) => locateFill(node(10_000n, options).driver, ROUTER, own, AT, {});
+    expect(await located({ logs: theirs, receipt: receiptOf(tx(1), 1) })).toMatchObject({ kind: 'other', depth: 1_001n, detail: { txHash: tx(1), filledAttempt: 0, deliveryKey: KEY } });
+    expect(await located({ logs: theirs, receipt: receiptOf(tx(1), 0) })).toMatchObject({ kind: 'unseen', why: 'the Filled of another attempt, delivery key or filler names a reverted transaction' });
+    expect(await located({ logs: theirs, receipt: receiptOf(tx(1), 1), canonical: false })).toMatchObject({ kind: 'unseen', why: 'the fill receipt is not canonical yet' });
+    expect(await located({ logs: theirs })).toMatchObject({ kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet', detail: { txHash: tx(1) } });
+    expect(await located({ logs: [filled(tx(2))], receipt: receiptOf(tx(2), 1) })).toMatchObject({ kind: 'own', txHash: tx(2), depth: 1_001n });
   });
 });
