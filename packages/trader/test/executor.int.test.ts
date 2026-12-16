@@ -773,6 +773,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
     }, `attempt ${attempt} failed`, timeoutMs);
   const loggedFor = (s: Scenario, message: string) => logger.entries.filter((e) => e.message === message && e.fields?.orderHash === s.orderHash);
   const erc20 = (name: string) => entryOf(IBURN_MINT_ERC20_ABI as unknown as readonly AbiEntry[], 'function', name);
+  // anvil answers eth_sendRawTransaction before it mines the block, even under automine.
+  const minedReceipt = (hash: Hex) => waitFor(() => rpc.request<{ status: string } | null>({ method: 'eth_getTransactionReceipt', params: [hash] }).then((r) => r ?? undefined), `the receipt of ${hash}`);
 
   /** A key of its own, funded on the stand: no other suite moves its nonce. `send` waits for the receipt and asserts it succeeded. */
   async function freshKey() {
@@ -782,7 +784,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
       const nonce = BigInt(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [signer.address, 'pending'] }));
       const raw = await signer.signTransaction({ chainId: BigInt(stand.chainId), nonce, to, data, value: 0n, gasLimit: 300_000n, maxFeePerGas: 50n * GWEI, maxPriorityFeePerGas: GWEI });
       const hash = await rpc.request<Hex>({ method: 'eth_sendRawTransaction', params: [raw] });
-      expect(await waitFor(() => rpc.request<{ status: string } | null>({ method: 'eth_getTransactionReceipt', params: [hash] }).then((r) => r ?? undefined), `the receipt of ${hash}`)).toMatchObject({ status: '0x1' });
+      expect(await minedReceipt(hash)).toMatchObject({ status: '0x1' });
     };
     return { signer, send };
   }
@@ -882,7 +884,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     await executor.start();
     const { driver, lease, hash, takenBy } = await fillNonceTaken(s, owner, 0, { taker: 'fill' });
     expect(takenBy).not.toBe(hash);
-    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [takenBy] })).toMatchObject({ status: '0x1' });
+    expect(await minedReceipt(takenBy)).toMatchObject({ status: '0x1' });
     expect(await s.filled()).toBe(true);
     await mine(2);
     executor.watch(driver, lease);
