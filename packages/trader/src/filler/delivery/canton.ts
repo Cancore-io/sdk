@@ -134,6 +134,10 @@ export class CantonDelivery {
         if (fill?.state === 'pending' && fill.owner === instanceId && fill.sentAtMs === undefined) await tx.putFill({ ...fill, sentAtMs, updatedAtMs: await store.now() });
       });
     };
+    if (this.stopped) {
+      await this.release(orderHash, attempt);
+      return { status: 'waiting', detail: 'delivery stopped' };
+    }
     let submitted: Awaited<ReturnType<CantonOperations['fill']>>;
     try {
       submitted = await this.options.operations.fill({

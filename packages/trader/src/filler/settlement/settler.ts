@@ -223,6 +223,7 @@ export class Settler {
     }
     for (const hash of this.refundAfters.keys()) if (!orders.includes(hash)) this.refundAfters.delete(hash);
     for (const orderHash of orders) {
+      if (this.stopped) return;
       try {
         const s = await this.load(orderHash);
         if (!s) continue;
@@ -526,6 +527,7 @@ export class Settler {
       if (registered.party !== party || registered.registry.state !== 'ACTIVE' || !registered.registry.entryCid) {
         throw new SettleError('not-ready', `the registry entry of the party is ${registered.registry.state}`);
       }
+      if (this.stopped) throw new SettleError('unavailable', 'settlement stopped');
       const submitted = await canton.run(
         'intent.settle',
         { orderHash },

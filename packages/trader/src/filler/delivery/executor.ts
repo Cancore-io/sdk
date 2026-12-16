@@ -361,6 +361,7 @@ export class Executor {
     const highest = open.filter((r) => r.transactions.length > 0).reduce<bigint>((max, r) => (r.nonce > max ? r.nonce : max), -1n);
     const now = await store.now();
     for (const record of open) {
+      if (this.stopped) return;
       if (record.nonce >= highest || record.transactions.length > 0 || record.owner !== instanceId || record.expiresAtMs <= now) continue;
       try {
         const gap = await driver.withEmptyNonce(record, async (lease) => ({ lease, tx: await driver.send(lease, { to: driver.address, data: '0x', value: 0n }, TRANSFER_GAS, await driver.marketFees(), { kind: 'cancel' }, clock.now()) }));
@@ -388,6 +389,7 @@ export class Executor {
   /** Recovers an unlinked settle before a new nonce can be allocated, fenced by the current nonce lease. */
   async recoverSettlement(driver: TransactionDriver, orderHash: Hex, attempt: number, call: TransactionCall): Promise<{ lease: NonceLease; tx: InFlightTransaction } | undefined> {
     const { store } = this.options;
+    if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
     await this.claimChain(driver);
     for (const record of await store.nonces.listOpen(driver.chain, driver.address)) {
       if (!record.transactions.some((tx) => tx.kind === 'settle' && tx.orderHash === orderHash && tx.attempt === attempt)) continue;
@@ -583,8 +585,8 @@ export class Executor {
 
   /**
    * Waits until the router may move `amount` of `token` from the delivery key,
-   * approving it when it cannot. `true` when it may; `'retry'` on a read failure;
-   * `'lost'` when `hold` reports the attempt's claim gone or the executor stopped;
+   * approving it when it cannot. `true` when it may; `'retry'` on a read failure
+   * or once stopped; `'lost'` when `hold` reports the attempt's claim gone;
    * otherwise why it never will before the guard. The claim is renewed on every round.
    */
   private async ensureAllowance(driver: TransactionDriver, readers: ChainReaders, token: Hex, amount: bigint, guard: () => boolean, hold: () => Promise<boolean>): Promise<true | 'retry' | 'lost' | string> {
@@ -598,11 +600,10 @@ export class Executor {
       }
       if (allowance >= amount) return true;
       if (guard()) return `allowance ${allowance} < ${amount} and no time left to approve`;
-      if (this.stopped) return 'lost';
       try {
         await this.approve(driver, readers, token, amount, allowance);
       } catch (error) {
-        return `approve failed: ${reasonOf(error)}`;
+        return this.stopped ? 'retry' : `approve failed: ${reasonOf(error)}`;
       }
       await this.sleep(this.delivery.pollIntervalMs);
     }
@@ -1057,7 +1058,7 @@ export class Executor {
       if (fill?.state === 'pending' && fill.owner === instanceId) await otx.putFill({ ...fill, leaseUntilMs: 0, updatedAtMs: await store.now() });
     });
     const at = clock.now() + this.delivery.pollIntervalMs;
-    if (at + readers.config.sendGuardSec * 1000 > validUntilMs) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
+    if (at + readers.config.sendGuardSec * 1000 > validUntilMs && !this.stopped) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
     if (!this.stopped) clock.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));
     this.options.logger.warn('delivery: not sent yet, retrying', { orderHash, attempt, detail });
     return { status: 'waiting', detail };

@@ -935,6 +935,38 @@ describe('review sdk#65', () => {
   });
 });
 
+// BUG-1915: a stop() that lands while the approve is being prepared sends neither the approve nor the fill, and never
+// closes the attempt failed in the shared store: its claim is released for any replica.
+describe('BUG-1915: Executor after stop()', () => {
+  test('BUG-1915 stop() while the approve is prepared: no approve or fill goes out, the fill stays pending and its claim is released', async () => {
+    const w = await world({ allowance: 0n });
+    let releaseEstimate!: () => void;
+    const estimate = new Promise<void>((resolve) => (releaseEstimate = resolve));
+    const request = w.dst.request.bind(w.dst);
+    let held = false;
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+      if (req.method === 'eth_estimateGas' && !held) {
+        held = true;
+        await estimate;
+      }
+      return request<T>(req);
+    };
+    const executor = w.executor();
+    const delivering = executor.deliver(w.orderHash, 0);
+    await flush();
+    expect(held).toBe(true);
+    executor.stop();
+    releaseEstimate();
+    expect(await delivering).toMatchObject({ status: 'waiting' });
+    await w.tick(5_000);
+    expect([...w.dst.mempool.values(), ...w.dst.minedTransactions.values()]).toEqual([]);
+    expect(w.stages('approve.sent')).toEqual([]);
+    expect(w.stages('fill.refused')).toEqual([]);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
+  });
+});
+
 describe('CAN-2894: executedFill canonicality', () => {
   const otherHash = `0x${'ab'.repeat(32)}` as Hex;
   const staleBlockHash = `0x${'cd'.repeat(32)}` as Hex;
