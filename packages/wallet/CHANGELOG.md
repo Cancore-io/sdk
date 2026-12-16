@@ -1,6 +1,6 @@
 # Changelog — `@cancore/wallet`
 
-## 0.4.16
+## 0.4.17
 
 ### Fixed — two disclosed contracts under one contract id are refused (BUG-1958)
 
