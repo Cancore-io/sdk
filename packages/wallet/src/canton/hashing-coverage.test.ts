@@ -129,20 +129,27 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     expect(bytesToHex(hashPreparedTransactionV2(tx))).toBe(await library(tx));
   }, 30_000);
 
-  const nested = (levels: number): Value => {
+  const nested = (levels: number, wrap: (value: Value) => Value): Value => {
     let value = unit();
-    for (let i = 1; i < levels; i++) value = { sum: { oneofKind: 'optional', optional: { value } } };
+    for (let i = 1; i < levels; i++) value = wrap(value);
     return value;
   };
-  test('TC-SDK-1903-06: a value 101 levels deep hashes as the library hashes it; 102 levels and 10 000 levels are refused, not a stack overflow', async () => {
+  test.each<[string, (value: Value) => Value]>([
+    ['optional', (value) => ({ sum: { oneofKind: 'optional', optional: { value } } })],
+    ['list', (value) => ({ sum: { oneofKind: 'list', list: { elements: [value] } } })],
+    ['textMap', (value) => ({ sum: { oneofKind: 'textMap', textMap: { entries: [{ key: 'k', value }] } } })],
+    ['record', (value) => ({ sum: { oneofKind: 'record', record: { fields: [{ label: 'f', value }] } } })],
+    ['variant', (value) => ({ sum: { oneofKind: 'variant', variant: { constructor: 'V', value } } })],
+    ['genMap key', (value) => ({ sum: { oneofKind: 'genMap', genMap: { entries: [{ key: value, value: unit() }] } } })],
+    ['genMap value', (value) => ({ sum: { oneofKind: 'genMap', genMap: { entries: [{ key: unit(), value }] } } })],
+  ])('TC-SDK-1903-06: a value nested 101 levels through %s hashes as the library hashes it; 102 and 10 000 levels are refused, not a stack overflow', async (_kind, wrap) => {
     const withArgument = (argument: Value) => edited((t) => { const c = v1(t, '1'); if (c.oneofKind === 'create') c.create.argument = argument; });
-    const deepest = withArgument(nested(101));
+    const deepest = withArgument(nested(101, wrap));
     expect(bytesToHex(hashPreparedTransactionV2(deepest))).toBe(await library(deepest));
     for (const levels of [102, 10_000]) {
-      const tx = withArgument(nested(levels));
-      expect(() => hashPreparedTransactionV2(tx)).toThrow('a value is nested deeper than 101 levels');
+      expect(() => hashPreparedTransactionV2(withArgument(nested(levels, wrap)))).toThrow('a value is nested deeper than 101 levels');
     }
-    await expect(library(withArgument(nested(102)))).rejects.toThrow('nested deeper than 101 levels');
+    await expect(library(withArgument(nested(102, wrap)))).rejects.toThrow('nested deeper than 101 levels');
   });
 
   const rollbackOver = (i: number): NodeType => ({ oneofKind: 'rollback', rollback: { children: [`${i + 1}`] } });
