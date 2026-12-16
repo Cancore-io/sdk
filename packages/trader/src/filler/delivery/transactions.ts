@@ -393,6 +393,19 @@ export class TransactionDriver {
     return tx;
   }
 
+  /**
+   * What a `send` of `call` for `purpose` that threw left on `lease`'s nonce:
+   * its transaction, recorded and not broadcast. Undefined when nothing of it
+   * is there: the nonce is another replica's now, or its last transaction is
+   * another operation's (a lease lost while the signer or the store hung).
+   */
+  async recordedSend(lease: NonceLease, call: TransactionCall, purpose: TransactionPurpose): Promise<InFlightTransaction | undefined> {
+    const record = await this.record(lease);
+    const last = record?.transactions.at(-1);
+    if (record?.owner !== this.options.owner || !last || last.kind !== purpose.kind || last.orderHash !== purpose.orderHash || last.attempt !== purpose.attempt) return undefined;
+    return last.to === call.to.toLowerCase() && last.data === call.data && last.value === call.value ? last : undefined;
+  }
+
   /** `eth_sendRawTransaction`; an answer that the node already has it, or that its nonce is spent, is not an error. */
   async broadcast(tx: InFlightTransaction): Promise<void> {
     try {

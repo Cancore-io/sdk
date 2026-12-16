@@ -1,8 +1,9 @@
 import { FILL_TICKET_DOMAIN, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketJson } from '@cancore/contracts';
-import { CANCORE_ROUTER_ABI } from '@cancore/contracts';
+import { CANCORE_ROUTER_ABI, IBURN_MINT_ERC20_ABI } from '@cancore/contracts';
 import { ChainClient, ChainReadError, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import type { FillerEvent, GasSpentEvent, StageEvent } from '../events';
+import type { FillSigner } from '../signer';
 import type { FillerStore, TicketRecord } from '../store';
 import {
   createRecordingEventSink,
@@ -1457,6 +1458,116 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
     expect(included!.inclusion!.blockHash).toBe(w.dst.blockHash(BigInt(included!.inclusion!.blockNumber)));
     await w.tick(3_000);
     expect(await fillOf(w)).toMatchObject({ state: 'confirmed', inclusion: { header: { hash: included!.inclusion!.blockHash } } });
+    executor.stop();
+  });
+});
+
+describe('BUG-1909: a fill send that failed takes as sent only its own transaction on its nonce', () => {
+  const KEY = fillSigner.address.toLowerCase() as Hex;
+  const FOREIGN_FEES = { feeBumpPercent: 15, gasLimitMarginPercent: 20 };
+  const APPROVE = entryOf(IBURN_MINT_ERC20_ABI as unknown as readonly AbiEntry[], 'function', 'approve');
+
+  /** The fill key, except that its first signature of a call to the router hangs until `fail()`, then throws: a signer that timed out. */
+  function stalledSigner() {
+    let signing!: () => void;
+    let fail!: () => void;
+    const started = new Promise<void>((resolve) => (signing = resolve));
+    const failed = new Promise<void>((resolve) => (fail = resolve));
+    let stalled = false;
+    const signer: FillSigner = {
+      ...fillSigner,
+      async signTransaction(tx) {
+        if (stalled || tx.to.toLowerCase() !== DST_ROUTER) return fillSigner.signTransaction(tx);
+        stalled = true;
+        signing();
+        await failed;
+        throw new Error('signer: timed out');
+      },
+    };
+    return { signer, started, fail };
+  }
+
+  /** Replica r1 with the stalled signer, its fill send hung on the signature past the lease of its nonce. */
+  async function hungPastItsLease(w: Awaited<ReturnType<typeof world>>) {
+    const stalled = stalledSigner();
+    const a = w.executor('r1', undefined, { fillSigners: { 'eip155:56': fillSigner, [DST]: stalled.signer } });
+    const delivering = a.deliver(w.orderHash, 0);
+    await stalled.started;
+    w.clock.advance(TIMING.nonceLeaseTtlMs! + 1_000);
+    return { a, delivering, fail: stalled.fail };
+  }
+
+  test.each([
+    ['an approve', { to: TOKEN, data: encodeFunctionCall(APPROVE, [DST_ROUTER, 1_000n]), value: 0n }, 60_000n, { kind: 'approve' as const }],
+    ['a cancel', { to: KEY, data: '0x' as Hex, value: 0n }, 21_000n, { kind: 'cancel' as const }],
+    ['a fill of another order', { to: DST_ROUTER, data: '0xdeadbeef' as Hex, value: 0n }, 200_000n, { kind: 'fill' as const, orderHash: `0x${'ab'.repeat(32)}` as Hex, attempt: 0 }],
+  ])('BUG-1909-01: another replica records %s on the nonce taken over while the signer hung, then the signature fails: the attempt is not marked sent with that hash, it is sent again on the next nonce and confirms', async (_kind, call, gasLimit, purpose) => {
+    const w = await world();
+    const { a, delivering, fail } = await hungPastItsLease(w);
+    const other = new TransactionDriver({ chain: DST, client: w.chains.get(DST)!.client, signer: fillSigner, store: w.store, owner: 'r2', leaseTtlMs: 60_000, fees: FOREIGN_FEES, logger: w.logger });
+    expect(await w.store.nonces.claimExpired({ chain: DST, address: KEY, owner: 'r2', ttlMs: 60_000 })).toMatchObject([{ nonce: 0n, owner: 'r2' }]);
+    const foreign = await other.withNonce(async (lease) => other.send(lease, call, gasLimit, await other.marketFees(), purpose, w.clock.now()));
+    fail();
+
+    expect(await delivering).toMatchObject({ status: 'waiting', detail: 'signer: timed out' });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', txRef: '' });
+    expect(w.stages('fill.sent')).toHaveLength(0);
+    expect(w.logger.entries.some((e) => e.message === 'delivery: broadcast refused, the tracker retries it')).toBe(false);
+
+    await w.tick(1_000); // the retry: the foreign transaction is mined on nonce 0, the fill goes out on nonce 1
+    expect(w.dst.minedTransactions.get(foreign.hash)).toMatchObject({ nonce: 0n });
+    expect(w.stages('fill.sent').map((s) => s.detail)).toEqual([expect.objectContaining({ nonce: '1' })]);
+    await w.tick(4_000);
+    const fill = await fillOf(w);
+    expect(fill).toMatchObject({ state: 'confirmed', nonce: '1', amount: '100' });
+    expect(fill!.txRef).not.toBe(foreign.hash);
+    expect(w.events.events.filter((e) => e.type === 'filled')).toEqual([{ type: 'filled', orderHash: w.orderHash, attempt: 0, txHash: fill!.txRef, amount: '100' }]);
+    expect(w.dst.token(TOKEN).balances.get(RECIPIENT)).toBe(100n);
+    a.stop();
+  });
+
+  test('BUG-1909-02: the replica that took the nonce over sends this same attempt on it: the hung one does not count that fill as its own send, and no second fill goes out', async () => {
+    const w = await world();
+    const { a, delivering, fail } = await hungPastItsLease(w);
+    const b = w.executor('r2');
+    const taken = await b.deliver(w.orderHash, 0);
+    expect(taken).toMatchObject({ status: 'sent' });
+    expect(w.stages('fill.sent').map((s) => s.detail)).toEqual([expect.objectContaining({ nonce: '0', txHash: taken.txHash })]);
+    fail();
+
+    expect(await delivering).toMatchObject({ status: 'waiting', detail: 'signer: timed out' });
+    expect(await fillOf(w)).toMatchObject({ state: 'sent', txRef: taken.txHash, nonce: '0' });
+    await w.tick(5_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', txRef: taken.txHash });
+    expect(w.fills()).toHaveLength(1);
+    expect(w.stages('fill.sent')).toHaveLength(1);
+    expect(w.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    a.stop();
+    b.stop();
+  });
+
+  test('BUG-1909-03: its own fill recorded on a nonce it still holds and the broadcast refused: marked sent with that hash, rebroadcast, confirmed', async () => {
+    const w = await world();
+    const request = w.dst.request.bind(w.dst);
+    const raws: unknown[] = [];
+    w.dst.request = async <T>(r: Parameters<typeof request>[0]): Promise<T> => {
+      if (r.method === 'eth_sendRawTransaction' && raws.push(r.params?.[0]) === 1) throw new Error('RPC timeout');
+      return request<T>(r);
+    };
+    const executor = w.executor();
+    const result = await executor.deliver(w.orderHash, 0);
+    const [record] = await w.store.nonces.listOpen(DST, KEY);
+    const recorded = record!.transactions[0]!;
+    expect(result).toEqual({ status: 'sent', txHash: recorded.hash });
+    expect(await fillOf(w)).toMatchObject({ state: 'sent', txRef: recorded.hash, nonce: '0' });
+    expect(w.logger.entries.find((e) => e.message === 'delivery: broadcast refused, the tracker retries it')).toBeDefined();
+
+    await w.tick(1_000); // the tracker resends the recorded bytes
+    await w.tick(4_000);
+    expect(raws.length).toBeGreaterThanOrEqual(2);
+    expect(raws.every((raw) => raw === recorded.raw)).toBe(true);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', txRef: recorded.hash });
+    expect(w.fills()).toHaveLength(1);
     executor.stop();
   });
 });

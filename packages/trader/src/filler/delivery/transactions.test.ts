@@ -209,3 +209,47 @@ describe('BUG-1879: broadcast takes only a "known transaction" answer as the nod
     await expect(driverAnswering({ code: -32000, message: 'unknown transaction type' }).broadcast(tx)).rejects.toMatchObject({ message: 'unknown transaction type' });
   });
 });
+
+describe('BUG-1909: recordedSend — what a send that threw left on its nonce', () => {
+  const ROUTER = '0x5FbDB2315678afecb367f032d93F642f64180aa3' as Hex;
+  const lease: NonceLease = { chain: 'eip155:1', address: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8', nonce: 7n, owner: 'r1', expiresAtMs: 0 };
+  const call = { to: ROUTER, data: '0xabcdef' as Hex, value: 0n };
+  const purpose = { kind: 'fill' as const, orderHash: `0x${'aa'.repeat(32)}` as Hex, attempt: 0 };
+  const own: InFlightTransaction = { hash: `0x${'01'.repeat(32)}`, raw: '0x02', ...purpose, to: ROUTER.toLowerCase() as Hex, data: call.data, value: 0n, gasLimit: 21_000n, ...fees(GWEI, GWEI), sentAtMs: 0 };
+
+  /** A driver of replica r1 whose store holds `records` open on the key. */
+  const driverOver = (...records: Array<{ owner: string; transactions: InFlightTransaction[] }>) =>
+    new TransactionDriver({
+      chain: 'eip155:1',
+      client: {} as ChainClient,
+      signer: { address: lease.address } as unknown as TransactionSigner,
+      store: { nonces: { listOpen: async () => records.map((r) => ({ ...lease, ...r, state: 'open' })) } } as unknown as FillerStore,
+      owner: 'r1',
+      leaseTtlMs: 5_000,
+      fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 },
+      logger: silentLogger,
+    });
+
+  test('BUG-1909-04: the last transaction of a nonce this replica holds, of the same kind, order, attempt and call (the address in any case), is the send', async () => {
+    await expect(driverOver({ owner: 'r1', transactions: [own] }).recordedSend(lease, call, purpose)).resolves.toBe(own);
+    const replacement = { ...own, hash: `0x${'03'.repeat(32)}` as Hex };
+    await expect(driverOver({ owner: 'r1', transactions: [own, replacement] }).recordedSend(lease, call, purpose)).resolves.toBe(replacement);
+    const settle = { ...own, kind: 'settle' as const };
+    await expect(driverOver({ owner: 'r1', transactions: [settle] }).recordedSend(lease, call, { ...purpose, kind: 'settle' })).resolves.toBe(settle);
+  });
+
+  test.each<[string, Array<{ owner: string; transactions: InFlightTransaction[] }>]>([
+    ['the nonce is not open', []],
+    ['nothing is recorded on it', [{ owner: 'r1', transactions: [] }]],
+    ['another replica holds the nonce now', [{ owner: 'r2', transactions: [own] }]],
+    ['its last transaction is of another kind', [{ owner: 'r1', transactions: [own, { ...own, kind: 'cancel' }] }]],
+    ['it pays another order', [{ owner: 'r1', transactions: [{ ...own, orderHash: `0x${'bb'.repeat(32)}` }] }]],
+    ['it names no order', [{ owner: 'r1', transactions: [{ ...own, orderHash: undefined }] }]],
+    ['it is another attempt', [{ owner: 'r1', transactions: [{ ...own, attempt: 1 }] }]],
+    ['it calls another address', [{ owner: 'r1', transactions: [{ ...own, to: `0x${'11'.repeat(20)}` }] }]],
+    ['its calldata differs', [{ owner: 'r1', transactions: [{ ...own, data: '0xabcdee' }] }]],
+    ['its value differs', [{ owner: 'r1', transactions: [{ ...own, value: 1n }] }]],
+  ])('BUG-1909-05: %s: not the send', async (_case, records) => {
+    await expect(driverOver(...records).recordedSend(lease, call, purpose)).resolves.toBeUndefined();
+  });
+});

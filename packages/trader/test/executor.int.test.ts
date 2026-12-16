@@ -30,6 +30,7 @@ import type { GasSpentEvent, StageEvent } from '../src/filler/events';
 import { toQuantity } from '../src/filler/chain/client';
 import type { EvmRpc } from '../src/filler/rpc';
 import type { Clock } from '../src/filler/runtime';
+import type { FillSigner } from '../src/filler/signer';
 import type { FillRecord, InFlightTransaction, NonceLease, TicketRecord } from '../src/filler/store';
 import { isBoundToDeliver } from '../src/filler/tickets/terms';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, createTestTypedDataSigner, decodeSignedTransaction, InMemoryFillerStore } from '../src/filler/testing';
@@ -741,5 +742,53 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(await s.state('confirmed')).toMatchObject({ txRef: sent.txHash });
     expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
     s.executor.stop();
+  });
+
+  test('BUG-1909-INT-06: a replica whose fill signature hung past its nonce lease and then failed does not take the fill another replica sent on that nonce for another order as its own; it fills its order on the next nonce', async () => {
+    let signing!: () => void;
+    let fail!: () => void;
+    const started = new Promise<void>((resolve) => (signing = resolve));
+    const failed = new Promise<void>((resolve) => (fail = resolve));
+    let stalled = false;
+    const hangs: FillSigner = {
+      ...delivery,
+      async signTransaction(tx) {
+        if (stalled || tx.to.toLowerCase() !== router) return delivery.signTransaction(tx);
+        stalled = true;
+        signing();
+        await failed;
+        throw new Error('signer: timed out');
+      },
+    };
+    const s = await scenario({ instanceId: 'int-1909-a' });
+    const a = s.executorFor('int-1909-a', { fillSigners: { [chain]: hangs } });
+    const delivering = a.deliver(s.orderHash, 0);
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 1_500)); // past nonceLeaseTtlMs (1 s)
+
+    // Replica b takes the expired nonce over and sends on it a fill of another order, one the real router accepts.
+    const other = await scenario({ instanceId: 'int-1909-other' });
+    expect(other.orderHash).not.toBe(s.orderHash);
+    const b = new TransactionDriver({ chain, client: s.chains.get(chain)!.client, signer: delivery, store: s.store, owner: 'int-1909-b', leaseTtlMs: 60_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger });
+    const [taken] = await s.store.nonces.claimExpired({ chain, address: delivery.address.toLowerCase() as Hex, owner: 'int-1909-b', ttlMs: 60_000 });
+    expect(taken).toMatchObject({ owner: 'int-1909-b', transactions: [] });
+    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [other.order, BigInt(other.order.minReceived), other.ticket, other.ticketSig]);
+    const foreign = await b.withNonce(async (lease) => b.send(lease, { to: router, data, value: 0n }, 400_000n, await b.marketFees(), { kind: 'fill', orderHash: other.orderHash, attempt: 0 }, s.clock.now()));
+    fail();
+
+    expect(await delivering).toMatchObject({ status: 'waiting', detail: 'signer: timed out' });
+    expect(await s.fill()).toMatchObject({ state: 'pending', txRef: '' });
+    expect(s.stages('fill.sent')).toHaveLength(0);
+    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [foreign.hash] })).toMatchObject({ status: '0x1' });
+    expect(await other.filled()).toBe(true);
+
+    const included = await s.state('included');
+    expect(included.txRef).not.toBe(foreign.hash);
+    expect(included.nonce).toBe((taken!.nonce + 1n).toString());
+    await mine(2);
+    const fill = await s.state('confirmed');
+    expect(fill.inclusion?.receipt).toMatchObject({ transactionHash: fill.txRef });
+    expect(await s.filled()).toBe(true);
+    expect(s.events.events.filter((e) => e.type === 'filled')).toEqual([expect.objectContaining({ orderHash: s.orderHash, txHash: fill.txRef })]);
   });
 });

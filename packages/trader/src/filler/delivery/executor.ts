@@ -545,7 +545,7 @@ export class Executor {
     } catch (error) {
       if (error instanceof LeaseLostError) throw error;
       broadcastError = error;
-      tx = (await driver.record(lease))?.transactions.at(-1);
+      tx = await driver.recordedSend(lease, call, { kind: 'fill', orderHash, attempt });
       if (!tx) throw error;
     }
     const sent = tx;
