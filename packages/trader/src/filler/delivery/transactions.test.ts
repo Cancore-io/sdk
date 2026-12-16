@@ -252,4 +252,10 @@ describe('BUG-1909: recordedSend — what a send that threw left on its nonce', 
   ])('BUG-1909-05: %s: not the send', async (_case, records) => {
     await expect(driverOver(...records).recordedSend(lease, call, purpose)).resolves.toBeUndefined();
   });
+
+  test('BUG-1909-07: recordOf finds the open nonce carrying a transaction of that kind, order and attempt, whoever holds it, and no other', async () => {
+    const other = { owner: 'r2', transactions: [{ ...own, kind: 'approve' as const }, { ...own, orderHash: `0x${'bb'.repeat(32)}` as Hex }, { ...own, attempt: 1 }] };
+    await expect(driverOver(other).recordOf(purpose)).resolves.toBeUndefined();
+    await expect(driverOver(other, { owner: 'r2', transactions: [{ ...own, kind: 'cancel' }, own] }).recordOf(purpose)).resolves.toMatchObject({ owner: 'r2', transactions: [{ kind: 'cancel' }, own] });
+  });
 });

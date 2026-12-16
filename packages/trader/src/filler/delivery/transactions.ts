@@ -393,11 +393,17 @@ export class TransactionDriver {
     return tx;
   }
 
+  /** The open nonce of this key that carries a transaction for `purpose`, whoever holds it. */
+  async recordOf(purpose: TransactionPurpose): Promise<NonceRecord | undefined> {
+    return (await this.options.store.nonces.listOpen(this.chain, this.address)).find((r) => r.transactions.some((t) => t.kind === purpose.kind && t.orderHash === purpose.orderHash && t.attempt === purpose.attempt));
+  }
+
   /**
    * What a `send` of `call` for `purpose` that threw left on `lease`'s nonce:
-   * its transaction, recorded and not broadcast. Undefined when nothing of it
-   * is there: the nonce is another replica's now, or its last transaction is
-   * another operation's (a lease lost while the signer or the store hung).
+   * its transaction, recorded and maybe broadcast. Undefined when it is not
+   * there or the nonce is another replica's now (a lease lost while the
+   * signer, the store or the node hung), even with this send's bytes on it:
+   * the new owner drives them.
    */
   async recordedSend(lease: NonceLease, call: TransactionCall, purpose: TransactionPurpose): Promise<InFlightTransaction | undefined> {
     const record = await this.record(lease);

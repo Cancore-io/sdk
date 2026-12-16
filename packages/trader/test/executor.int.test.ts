@@ -744,13 +744,14 @@ live('Executor against the stand router (make intent-genesis)', () => {
     s.executor.stop();
   });
 
-  test('BUG-1909-INT-06: a replica whose fill signature hung past its nonce lease and then failed does not take the fill another replica sent on that nonce for another order as its own; it fills its order on the next nonce', async () => {
+  /** The delivery key, except that its first signature of a call to the router hangs until `fail()`, then throws: a signer that timed out. */
+  function stalledDelivery() {
     let signing!: () => void;
     let fail!: () => void;
     const started = new Promise<void>((resolve) => (signing = resolve));
     const failed = new Promise<void>((resolve) => (fail = resolve));
     let stalled = false;
-    const hangs: FillSigner = {
+    const signer: FillSigner = {
       ...delivery,
       async signTransaction(tx) {
         if (stalled || tx.to.toLowerCase() !== router) return delivery.signTransaction(tx);
@@ -760,11 +761,18 @@ live('Executor against the stand router (make intent-genesis)', () => {
         throw new Error('signer: timed out');
       },
     };
+    return { signer, started, fail };
+  }
+  /** Past nonceLeaseTtlMs (1 s) of the scenario's executors. */
+  const pastTheLease = () => new Promise((resolve) => setTimeout(resolve, 1_500));
+
+  test('BUG-1909-INT-06: a replica whose fill signature hung past its nonce lease and then failed does not take the fill another replica sent on that nonce for another order as its own; it fills its order on the next nonce', async () => {
+    const { signer: hangs, started, fail } = stalledDelivery();
     const s = await scenario({ instanceId: 'int-1909-a' });
     const a = s.executorFor('int-1909-a', { fillSigners: { [chain]: hangs } });
     const delivering = a.deliver(s.orderHash, 0);
     await started;
-    await new Promise((resolve) => setTimeout(resolve, 1_500)); // past nonceLeaseTtlMs (1 s)
+    await pastTheLease();
 
     // Replica b takes the expired nonce over and sends on it a fill of another order, one the real router accepts.
     const other = await scenario({ instanceId: 'int-1909-other' });
@@ -779,7 +787,9 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(await delivering).toMatchObject({ status: 'waiting', detail: 'signer: timed out' });
     expect(await s.fill()).toMatchObject({ state: 'pending', txRef: '' });
     expect(s.stages('fill.sent')).toHaveLength(0);
-    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [foreign.hash] })).toMatchObject({ status: '0x1' });
+    // anvil answers eth_sendRawTransaction before it mines the block
+    const foreignReceipt = await waitFor(async () => (await rpc.request<{ status: string } | null>({ method: 'eth_getTransactionReceipt', params: [foreign.hash] })) ?? undefined, 'the fill of the other order mined');
+    expect(foreignReceipt).toMatchObject({ status: '0x1' });
     expect(await other.filled()).toBe(true);
 
     const included = await s.state('included');
@@ -790,5 +800,62 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(fill.inclusion?.receipt).toMatchObject({ transactionHash: fill.txRef });
     expect(await s.filled()).toBe(true);
     expect(s.events.events.filter((e) => e.type === 'filled')).toEqual([expect.objectContaining({ orderHash: s.orderHash, txHash: fill.txRef })]);
+  });
+
+  test('BUG-1909-INT-07: the replica that took the hung one\'s nonce over sends this same attempt on it: the hung one tracks that fill when its signature fails, and one fill confirms on the real router', async () => {
+    const { signer: hangs, started, fail } = stalledDelivery();
+    const s = await scenario({ instanceId: 'int-1909-a7' });
+    const a = s.executorFor('int-1909-a7', { fillSigners: { [chain]: hangs } });
+    const delivering = a.deliver(s.orderHash, 0);
+    await started;
+    await pastTheLease();
+    const b = s.executorFor('int-1909-b7');
+    const taken = await b.deliver(s.orderHash, 0);
+    expect(taken).toMatchObject({ status: 'sent' });
+    fail();
+
+    expect(await delivering).toEqual({ status: 'tracking', txHash: taken.txHash });
+    expect(s.stages('fill.sent')).toHaveLength(1);
+    expect(s.stages('fill.refused')).toHaveLength(0);
+    await s.state('included');
+    await mine(2);
+    const fill = await s.state('confirmed');
+    expect(fill.txRef).toBe(taken.txHash);
+    expect(await s.filled()).toBe(true);
+    expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+  });
+
+  test('BUG-1909-INT-08: its own fill recorded, the broadcast hangs while another replica takes the nonce over, then fails: tracked, never sent again; the new owner sends those bytes and they confirm on the real router', async () => {
+    let store: InMemoryFillerStore | undefined;
+    let hung = false;
+    const hangsOnBroadcast: EvmRpc = {
+      label: 'hangs-once',
+      async request<T>(req: { method: string; params?: readonly unknown[] }): Promise<T> {
+        if (req.method !== 'eth_sendRawTransaction' || hung) return rpc.request<T>(req);
+        hung = true;
+        await pastTheLease();
+        await store!.nonces.claimExpired({ chain, address: delivery.address.toLowerCase() as Hex, owner: 'int-1909-b8', ttlMs: 60_000 });
+        throw new Error('RPC timeout');
+      },
+    };
+    const s = await scenario({ instanceId: 'int-1909-a8', rpc: hangsOnBroadcast });
+    store = s.store;
+    const result = await s.executor.deliver(s.orderHash, 0);
+    const [record] = await s.store.nonces.listOpen(chain, delivery.address.toLowerCase() as Hex);
+    const recorded = record!.transactions[0]!;
+    expect(record).toMatchObject({ owner: 'int-1909-b8', transactions: [{ kind: 'fill', orderHash: s.orderHash }] });
+    expect(result).toEqual({ status: 'tracking', txHash: recorded.hash });
+    expect(await s.fill()).toMatchObject({ state: 'pending', txRef: '' });
+    expect(s.stages('fill.sent')).toHaveLength(0);
+    expect(await rpc.request({ method: 'eth_getTransactionByHash', params: [recorded.hash] })).toBeNull();
+
+    const b = s.executorFor('int-1909-b8');
+    await b.start();
+    await s.state('included');
+    await mine(2);
+    const fill = await s.state('confirmed');
+    expect(fill.txRef).toBe(recorded.hash);
+    expect(await s.filled()).toBe(true);
+    expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
   });
 });
