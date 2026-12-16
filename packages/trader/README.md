@@ -207,8 +207,8 @@ offered ──► intent-sent ──► intent-acked ──► checking ──�
 
 - **Offer.** `ticket.offer` → `onTicketOffer(offer)`. `'accept'` signs `TicketIntent` with the offer's values,
   the `fillerId`, the `deliveryKey` (the fill key of the EVM destination; the zero address for a Canton
-  destination) and the `repayTo` (the fill key's address on an EVM source, padded — the source chain's key, else
-  the destination's; the hash of `ledger.party` on a Canton source), with the message key, and sends
+  destination) and the `repayTo` (the address of the source chain's fill key, padded, on an EVM source — an offer whose EVM source has no
+  fill key is declined `OTHER`, since `settle` is sent from that key; the hash of `ledger.party` on a Canton source), with the message key, and sends
   `ticket.intent`; `{ decline: reason }` sends `ticket.decline`
   with `NO_INVENTORY`, `RISK_LIMIT`, `PRICE_MOVED`, `PAUSED` or `OTHER` (plain `'decline'` is `OTHER`). A hook
   that throws, or is still silent `tickets.offerReplyMarginMs` (250 ms) before `acceptBy`, declines `OTHER`
@@ -422,7 +422,8 @@ its settlement adopts the attested `fillRef` of a proof that is otherwise exactl
   `997.0089730808`, one unit above the EVM formula), exported as `cantonFillerPayout`. `quote.reconfirm`
   uses the same split by the order's origin.
 - **Filler id.** `FillerQuote` names the filler's `fillerId` (protocol §3.3); it carries no address. A request is
-  quoted only when the filler has a fill key on the destination chain (for a Canton destination, on the source).
+  quoted only when the filler has a fill key on every EVM chain of the route: the destination delivers, the source
+  settles. `quote.reconfirm` is declined `no-fill-key` by the same rule.
 - **Not sent** (stage event `quote.skipped` with the reason): at or after `windowCloseAt` — checked before
   the hook, after it and after signing; `validUntil × 1000 < windowCloseAt + quoteTtlMs` (equality is fine);
   `inputAmount` below the source router's `minInput` (T-16, read off the pinned source router; when it cannot

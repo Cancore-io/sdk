@@ -1,4 +1,4 @@
-import { deriveWrappingKey } from './hkdf';
+import { deriveWrappingKey, PRF_OUTPUT_BYTES } from './hkdf';
 import { wrapSeed } from './aesGcm';
 
 // Non-extractable CryptoKey means we can't inspect the derived key bytes
@@ -50,5 +50,13 @@ describe('deriveWrappingKey (HKDF-SHA256 -> AES-256-GCM KEK)', () => {
     const wrapped = await wrapSeed(kek, seed);
     expect(wrapped.ivHex).toMatch(/^[0-9a-f]{24}$/); // 12-byte IV
     expect(wrapped.ciphertextHex.length).toBeGreaterThan(0);
+  });
+
+  // BUG-1904: a cross-realm PRF once reached here as 0 bytes, and HKDF("", salt) keyed the seed with
+  // nothing but the public salt.
+  it.each([0, 1, 16, PRF_OUTPUT_BYTES - 1])('TC-SDK-1904-04: refuses a %i-byte PRF output', async (length) => {
+    await expect(deriveWrappingKey(new Uint8Array(length).fill(0x42), salt)).rejects.toThrow(
+      `PRF output is ${length} bytes, at least ${PRF_OUTPUT_BYTES} are needed`,
+    );
   });
 });

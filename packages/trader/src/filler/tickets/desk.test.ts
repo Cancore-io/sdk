@@ -101,6 +101,8 @@ interface Options {
   hook?: (offer: TicketOffer) => Promise<TicketOfferDecision>;
   chains?: ReturnType<typeof world>;
   config?: Partial<FillerConfig>;
+  /** filler-gateway's answers in place from the start: the login's resume already meets them. */
+  answer?: Partial<Record<TicketActionName, (message: Record<string, unknown>) => FakeAnswer | Promise<FakeAnswer>>>;
 }
 
 async function harness(options: Options = {}) {
@@ -116,10 +118,11 @@ async function harness(options: Options = {}) {
   const hookCalls: TicketOffer[] = [];
   const http = createFakeFetch(login.routes);
   /** filler-gateway's answer to a ticket action; a test replaces one to refuse it. */
-  const answer: Record<TicketActionName, (message: Record<string, unknown>) => FakeAnswer> = {
+  const answer: Record<TicketActionName, (message: Record<string, unknown>) => FakeAnswer | Promise<FakeAnswer>> = {
     intent: (m) => ({ status: 200, body: gateway.frame({ type: 'ticket.intent.ack', fillerId: FILLER, re: m.id, orderHash: m.orderHash, attempt: m.attempt, intentHash: `0x${'11'.repeat(32)}`, receivedAt: clock.now() }) }),
     receipt: () => ({ status: 200, body: {} }),
     decline: () => ({ status: 200, body: {} }),
+    ...options.answer,
   };
   for (const attempt of [0, 1]) {
     for (const action of TICKET_ACTIONS) http.routes[`POST /v1/filler/tickets/${w.orderHash}/${attempt}/${action}`] = (r) => answer[action](JSON.parse(r.body!));
@@ -130,7 +133,7 @@ async function harness(options: Options = {}) {
     gatewaySigner: gateway.address,
     ticketSigners: [ticketSigner.address],
     quoteSigner: options.messageSigner ?? quote,
-    fillSigners: { 'eip155:1': options.fillSigner ?? fill },
+    fillSigners: { 'eip155:56': options.fillSigner ?? fill, 'eip155:1': options.fillSigner ?? fill },
     rpc: { 'eip155:56': [w.src], 'eip155:1': [w.dst] },
     chains: { 'eip155:56': { router: SRC_ROUTER, ...POLICY }, 'eip155:1': { router: DST_ROUTER, ...POLICY } },
     tickets: { deltaIssueMs: 3_000 },
@@ -210,6 +213,18 @@ async function consent(h: Harness, over: Record<string, unknown> = {}) {
   await settle();
   return { offer, intent: h.sent('ticket.intent').at(-1) };
 }
+
+test('BUG-1902 createFiller declines consent for an EVM source without a fill key, before the hook', async () => {
+  const h = await harness();
+  try {
+    await consent(h, { order: { ...h.w.order, originChainId: '137' } });
+    expect(h.hookCalls).toEqual([]);
+    expect(h.sent('ticket.intent')).toEqual([]);
+    expect(h.sent('ticket.decline')).toEqual([expect.objectContaining({ detail: 'no fill key or payee of this filler for the order' })]);
+  } finally {
+    await h.filler.stop();
+  }
+});
 
 test('BUG-1625 createFiller declines Canton consent without Canton operations', async () => {
   const h = await harness();
@@ -467,6 +482,185 @@ describe('BUG-1615: a ticket action counts as delivered only once filler-gateway
     expect(h.stages()).toContain('ticket.decline.closed');
     expect(h.logger.entries).toContainEqual(expect.objectContaining({ level: 'warn', message: expect.stringContaining('filler-gateway had already closed the ticket') }));
     await h.filler.stop();
+  });
+});
+
+// BUG-1901: move() keeps the messages of the states it leaves, so a late answer of another replica for one of them
+// must not mark the current state sent (a delivery without an accepted receipt, T-22) or unsent (NO_SHOW).
+describe('BUG-1901: a late answer for a message of a state the attempt left touches nothing', () => {
+  const OK: FakeAnswer = { status: 200, body: {} };
+  const rateLimited: FakeAnswer = { status: 429, body: { type: 'error', code: 'RATE_LIMITED', message: 'ticket rate class over its limit', retryAfterMs: 1_000 } };
+  const refusedOnceThen = (accept: (message: Record<string, unknown>) => FakeAnswer) => {
+    let refused = false;
+    return (message: Record<string, unknown>) => (refused ? accept(message) : ((refused = true), rateLimited));
+  };
+  /** A POST that answers only when the test lets it: a replica whose answer is still on the way. */
+  const heldAnswer = () => {
+    let release: (answer: FakeAnswer) => void = () => undefined;
+    const answer = () => new Promise<FakeAnswer>((resolve) => (release = resolve));
+    return { answer, release: (a: FakeAnswer) => release(a) };
+  };
+
+  test.each([
+    ['acknowledged', (h: Harness, intent: Record<string, unknown>): FakeAnswer => ({ status: 200, body: h.gateway.frame({ type: 'ticket.intent.ack', fillerId: FILLER, re: intent.id, orderHash: intent.orderHash, attempt: intent.attempt, intentHash: `0x${'11'.repeat(32)}`, receivedAt: h.clock.now() }) })],
+    ['refused TICKET_CLOSED', (h: Harness): FakeAnswer => ({ status: 409, body: h.gateway.frame({ type: 'error', fillerId: FILLER, code: 'TICKET_CLOSED', message: 'refused for good' }) })],
+  ] as const)('BUG-1901 scenario A: replica A\'s intent %s after replica B receipted: the receipt is neither bound nor blocked, B sends it again', async (_name, intentAnswer) => {
+    const clock = new FakeClock();
+    const store = new InMemoryFillerStore(clock);
+    const chains = world(clock);
+    const intentPost = heldAnswer();
+    const a = await harness({ clock, store, chains, answer: { intent: intentPost.answer } });
+    const b = await harness({ clock, store, chains, config: { instanceId: 'replica-2' }, answer: { receipt: refusedOnceThen(() => OK) } });
+    try {
+      const offer = a.offerFrame();
+      a.socket.receive(a.gateway.frame(offer));
+      await settle();
+      const [intent] = a.sent('ticket.intent');
+      b.socket.receive(b.gateway.frame(await b.issuedFrame(offer)));
+      await settle();
+      expect(b.sent('ticket.receipt')).toHaveLength(1);
+      expect(await a.record()).toMatchObject({ state: 'receipted' });
+
+      intentPost.release(intentAnswer(a, intent!));
+      await settle();
+      const afterLateIntent = (await a.record())!;
+      expect(afterLateIntent.sentAtMs).toBeUndefined();
+      expect(afterLateIntent.unsent).toBeUndefined();
+      expect(isBoundToDeliver(afterLateIntent)).toBe(false);
+      expect(a.stages()).not.toContain('ticket.intent.sent');
+
+      clock.advance(1_000);
+      await settle();
+      expect(b.sent('ticket.receipt')).toHaveLength(2);
+      expect(isBoundToDeliver((await a.record())!)).toBe(true);
+      expect(b.stages()).toContain('ticket.receipted');
+    } finally {
+      await a.filler.stop();
+      await b.filler.stop();
+    }
+  });
+
+  /** A message key whose next envelope signature first lets another replica write: between step()'s read and reseal()'s write. */
+  const interleaved = () => {
+    let otherReplica: (() => Promise<unknown>) | undefined;
+    const messageSigner: typeof quote = {
+      ...quote,
+      signTypedData: async (input) => {
+        const write = input.primaryType === 'FillerMessage' ? otherReplica : undefined;
+        otherReplica = undefined;
+        await write?.();
+        return quote.signTypedData(input);
+      },
+    };
+    return { messageSigner, then: (write: () => Promise<unknown>) => void (otherReplica = write), wrote: () => otherReplica === undefined };
+  };
+  const rewrite = (h: Harness, change: (record: TicketRecord) => TicketRecord) => () => h.store.withOrder(h.w.orderHash, async (tx) => tx.putTicket(change((await tx.getTicket(0))!)));
+
+  test('BUG-1901 reseal: replica B receipts while replica A re-envelopes its refused intent — A neither overwrites the stored intent nor sends it', async () => {
+    const replicaB = interleaved();
+    const h = await harness({ messageSigner: replicaB.messageSigner });
+    try {
+      const accept = h.answer.intent;
+      h.answer.intent = refusedOnceThen((m) => accept(m) as FakeAnswer);
+      await consent(h);
+      const [intent] = h.sent('ticket.intent');
+      replicaB.then(rewrite(h, (r) => ({ ...r, state: 'receipted', receipt: { type: 'ticket.receipt', id: 'replica-b-receipt', orderHash: h.w.orderHash, attempt: 0 } as never })));
+
+      h.clock.advance(1_000);
+      await settle();
+      expect(replicaB.wrote()).toBe(true);
+      expect(h.sent('ticket.intent')).toHaveLength(1);
+      const record = (await h.record())!;
+      expect(record).toMatchObject({ state: 'receipted', intent: { id: intent!.id } });
+      expect(record.sentAtMs).toBeUndefined();
+      expect(isBoundToDeliver(record)).toBe(false);
+    } finally {
+      await h.filler.stop();
+    }
+  });
+
+  test('BUG-1901 reseal: replica B records the receipt sent while replica A re-envelopes it — A sends no second receipt and calls no second delivery', async () => {
+    const replicaB = interleaved();
+    const h = await harness({ messageSigner: replicaB.messageSigner });
+    try {
+      h.answer.receipt = refusedOnceThen(() => OK);
+      const { offer } = await consent(h);
+      h.socket.receive(h.gateway.frame(await h.issuedFrame(offer)));
+      await settle();
+      expect(h.sent('ticket.receipt')).toHaveLength(1);
+      const stored = (await h.record())!;
+      replicaB.then(rewrite(h, (r) => ({ ...r, sentAtMs: h.clock.now() })));
+
+      h.clock.advance(1_000);
+      await settle();
+      expect(replicaB.wrote()).toBe(true);
+      expect(h.sent('ticket.receipt')).toHaveLength(1);
+      expect((await h.record())!).toMatchObject({ state: 'receipted', receipt: { id: stored.receipt!.id } });
+      expect(h.stages()).not.toContain('ticket.receipted');
+    } finally {
+      await h.filler.stop();
+    }
+  });
+
+  test('BUG-1901 reseal: replica B stored its own envelope of the intent while replica A re-envelopes its own — A neither replaces B\'s nor sends', async () => {
+    const replicaB = interleaved();
+    const h = await harness({ messageSigner: replicaB.messageSigner });
+    try {
+      const accept = h.answer.intent;
+      h.answer.intent = refusedOnceThen((m) => accept(m) as FakeAnswer);
+      await consent(h);
+      replicaB.then(rewrite(h, (r) => ({ ...r, intent: { ...r.intent!, id: 'replica-b-intent' } })));
+
+      h.clock.advance(1_000);
+      await settle();
+      expect(replicaB.wrote()).toBe(true);
+      expect(h.sent('ticket.intent')).toHaveLength(1);
+      expect((await h.record())!).toMatchObject({ state: 'intent-sent', intent: { id: 'replica-b-intent' } });
+      expect((await h.record())!.sentAtMs).toBeUndefined();
+    } finally {
+      await h.filler.stop();
+    }
+  });
+
+  test('BUG-1901 scenario B: replica A\'s receipt acknowledged after replica B declined TICKET_TTL_TOO_SHORT: the decline still goes, A reports no receipt', async () => {
+    const clock = new FakeClock();
+    const store = new InMemoryFillerStore(clock);
+    const chains = world(clock);
+    const receiptPost = heldAnswer();
+    const a = await harness({ clock, store, chains, answer: { receipt: receiptPost.answer } });
+    try {
+      // validUntil − sendGuard (30 s) is about a second away: the receipt leaves in time, a resume a second later is too late.
+      const offer = a.offerFrame({ validFrom: String(chains.nowS - 29n), validUntil: String(chains.nowS + 31n) });
+      a.socket.receive(a.gateway.frame(offer));
+      await settle();
+      a.socket.receive(a.gateway.frame(await a.issuedFrame(offer)));
+      await settle();
+      expect(a.sent('ticket.receipt')).toHaveLength(1);
+
+      clock.advance(1_001);
+      const b = await harness({ clock, store, chains, config: { instanceId: 'replica-2' }, answer: { decline: refusedOnceThen(() => OK) } });
+      try {
+        expect(b.sent('ticket.decline')).toEqual([expect.objectContaining({ reason: 'TICKET_TTL_TOO_SHORT' })]);
+        expect(await a.record()).toMatchObject({ state: 'declined' });
+
+        receiptPost.release(OK);
+        await settle();
+        expect((await a.record())!.sentAtMs).toBeUndefined();
+        expect(a.stages()).not.toContain('ticket.receipted');
+
+        clock.advance(1_000);
+        await settle();
+        expect(b.sent('ticket.decline')).toHaveLength(2);
+        const closed = (await a.record())!;
+        expect(closed).toMatchObject({ state: 'declined', sentAtMs: expect.any(Number) });
+        expect(closed.unsent).toBeUndefined();
+        expect(isBoundToDeliver(closed)).toBe(false);
+      } finally {
+        await b.filler.stop();
+      }
+    } finally {
+      await a.filler.stop();
+    }
   });
 });
 
@@ -828,7 +1022,7 @@ describe('a receipt whose answer was lost is sent again under a fresh envelope (
     const desk = new TicketDesk({
       store, protocol, verifier: {} as TicketVerifier,
       chains: { get: () => ({ config: { sendGuardSec: 30 } }) } as unknown as FillerChains,
-      fillSigners: { 'eip155:1': fill }, fillerId: FILLER, messageSigner: quote, clock, logger: createRecordingLogger(), events: createRecordingEventSink(),
+      fillSigners: { 'eip155:56': fill, 'eip155:1': fill }, fillerId: FILLER, messageSigner: quote, clock, logger: createRecordingLogger(), events: createRecordingEventSink(),
       nextId: () => `id-${++n}`, onTicketOffer: () => undefined, offerReplyMarginMs: 250,
     });
     const validUntil = String(w.nowS + 300n);
@@ -901,7 +1095,7 @@ describe('no fill without a receipt (T-22): receipted() is the only gate', () =>
       protocol: new FillerProtocolClient({ store, clock, logger, events, restPollIntervalMs: 2_000, seal: createSealer({ fillerId: FILLER, messageSigner: quote, clock }) }),
       verifier: {} as TicketVerifier,
       chains: {} as FillerChains,
-      fillSigners: { 'eip155:1': fill },
+      fillSigners: { 'eip155:56': fill, 'eip155:1': fill },
       fillerId: FILLER,
       messageSigner: quote,
       clock,

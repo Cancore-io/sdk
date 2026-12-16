@@ -1,5 +1,38 @@
 # Changelog — `@cancore/wallet`
 
+## 0.4.16
+
+### Fixed — a PRF output from another realm keeps its bytes (BUG-1904)
+
+- `toUint8Array` reads an `ArrayBuffer` or a view from another JS realm (iframe, jsdom, `vm`, a `navigator.credentials`
+  supplied by another realm) by its internal slots. It used `instanceof ArrayBuffer`, which is false for such a buffer,
+  and returned an empty array: `evalPrf` then gave 0 bytes and the passkey wallet's seed was wrapped under
+  `HKDF("", salt)`, a key anyone holding the stored record can rebuild.
+- `toUint8Array` throws a `TypeError` for anything that is neither an `ArrayBuffer` nor a view of one (a number, an
+  array-like, a `SharedArrayBuffer` or a view of one), instead of building bytes out of it.
+- `evalPrf` refuses a PRF output that is not 32 bytes, and `deriveWrappingKey` refuses one shorter than 32 bytes
+  (`PRF_OUTPUT_BYTES`), so an empty or short answer from an authenticator fails loudly instead of keying the wallet.
+- A passkey record created by 0.4.15 or earlier whose PRF output turned into 0 bytes was keyed with `HKDF("", salt)`
+  and does not unlock any more (AES-GCM refuses it). That happened to a PRF output from another realm, an empty
+  buffer, and an answer that is not a buffer at all (an array, a string). Its seed is not protected: open it once with
+  the empty-IKM key (`crypto.subtle.importKey('raw', new Uint8Array(0), 'HKDF', …)` → `deriveKey` with the record's
+  salt and `WRAP_INFO`), move the funds to a new wallet and delete the record. A record whose PRF output was a 32-byte
+  buffer of the page's own realm, as a browser gives it to the Cancore web app, keeps its key.
+
+## 0.4.15
+
+### Security — a node seed of a prepared transaction is checked before it is hashed (BUG-1898)
+
+- `hashPreparedTransactionV2` (and `verifyPreparedTransaction`, `readPreparedTransaction` over it) refuses a node seed
+  that is not exactly 32 bytes. The V2 encoding puts the seed in raw, with no length before it: an oversized seed
+  could carry the prefix of another transaction, so a harmless-looking transaction hashed to the hash of a malicious
+  one and a wallet signed the malicious one.
+- Also refused: two seeds for one node, a seed for a fetch, a rollback or an absent node, a create node without a
+  seed, and two nodes under one node id. Transactions a Canton participant prepares meet every rule.
+- A contract id with an upper-case hex digit is refused, in a node, a value or an input contract: `0A…` and `0a…`
+  encoded to the same bytes, so two contracts a view tells apart shared one hash. Canton writes contract ids in lower
+  case.
+
 ## 0.4.14
 
 ### Fixed — topology transactions of version 31 are read (CAN-3570, BUG-1886)

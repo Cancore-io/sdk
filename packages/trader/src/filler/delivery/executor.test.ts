@@ -1,9 +1,9 @@
 import { FILL_TICKET_DOMAIN, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketJson } from '@cancore/contracts';
 import { CANCORE_ROUTER_ABI } from '@cancore/contracts';
-import { ChainClient, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
+import { ChainClient, ChainReadError, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import type { FillerEvent, GasSpentEvent, StageEvent } from '../events';
-import type { TicketRecord } from '../store';
+import type { FillerStore, TicketRecord } from '../store';
 import {
   createRecordingEventSink,
   createRecordingLogger,
@@ -107,7 +107,7 @@ async function world(options: WorldOptions = {}) {
     return r?.state === 'receipted' && r.sentAtMs !== undefined && r.receipt ? r : undefined;
   };
   const executor = (instanceId = 'r1', delivery: DeliveryOptions = { ...TIMING, ...options.delivery }, extra: Partial<ExecutorOptions> = {}) =>
-    new Executor({ store, chains, fillSigners: { [DST]: fillSigner }, fillerId: FILLER, receipted, instanceId, clock, logger, events, delivery, ...extra });
+    new Executor({ store, chains, fillSigners: { 'eip155:56': fillSigner, [DST]: fillSigner }, fillerId: FILLER, receipted, instanceId, clock, logger, events, delivery, ...extra });
 
   /** Moves the process clock and the chain together, a second at a time: one block per second, mining the mempool. */
   const tick = async (ms: number, mine = true) => {
@@ -1346,4 +1346,117 @@ describe('delivery finality through Executor', () => {
       byTag.delivery.stop();
     });
   }, 60_000);
+});
+
+/**
+ * The first read of a block's header by number goes wrong, every later read is real: `missing` fails as `rawBlock`
+ * fails on a node that answers `null` for a block it does not have yet (a lagging node behind a load balancer,
+ * CAN-2776); `other-fork` answers a header of another block at that height, as a node on another fork does;
+ * `store-write` reads the header and fails the store write that follows it, the write of the inclusion proof.
+ */
+function lagOnce(fault: 'missing' | 'other-fork' | 'store-write' = 'missing', store?: FillerStore): { missed: () => number } {
+  const real = TransactionDriver.prototype.rawBlock;
+  let missed = 0;
+  let armed = false;
+  jest.spyOn(TransactionDriver.prototype, 'rawBlock').mockImplementation(async function (this: TransactionDriver, at) {
+    if (missed > 0 || armed || typeof at !== 'bigint') return real.call(this, at);
+    if (fault === 'store-write') {
+      armed = true;
+      return real.call(this, at);
+    }
+    missed += 1;
+    if (fault === 'missing') throw new ChainReadError(this.chain, 'malformed', `no block ${at}`);
+    return { ...(await real.call(this, at)), hash: `0x${'ee'.repeat(32)}` };
+  });
+  if (store) {
+    const write = store.withOrder.bind(store);
+    jest.spyOn(store, 'withOrder').mockImplementation(((orderHash, fn) => {
+      if (!armed || missed > 0) return write(orderHash, fn);
+      missed += 1;
+      return Promise.reject(new Error('store unavailable'));
+    }) as FillerStore['withOrder']);
+  }
+  return { missed: () => missed };
+}
+
+describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  test.each([
+    ['BUG-1900-01', 'the fill block missing on the node once', 'missing'],
+    ['BUG-1900-04', 'the store write of the inclusion failing once', 'store-write'],
+  ] as const)('%s: %s: the next look stores the inclusion proof and received, and the fill confirms with them', async (_id, _case, fault) => {
+    const w = await world();
+    const executor = w.executor();
+    await executor.start();
+    const result = await executor.deliver(w.orderHash, 0);
+    const lag = lagOnce(fault, w.store);
+    await w.tick(1_000);
+    expect(lag.missed()).toBe(1);
+    await w.tick(1_000);
+    const included = await fillOf(w);
+    expect(included).toMatchObject({ state: 'included', txRef: result.txHash, received: '100' });
+    expect(included!.inclusion).toMatchObject({ blockHash: w.dst.blockHash(BigInt(included!.inclusion!.blockNumber)), receipt: { transactionHash: result.txHash } });
+    expect(w.stages('fill.included')).toHaveLength(1);
+
+    await w.tick(3_000);
+    const confirmed = await fillOf(w);
+    expect(confirmed).toMatchObject({ state: 'confirmed', received: '100', inclusion: { blockHash: included!.inclusion!.blockHash } });
+    expect(w.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    executor.stop();
+  });
+
+  test.each([
+    ['BUG-1900-02', 'misses the block once', 'missing'],
+    ['BUG-1900-05', 'fails the store write of the inclusion once', 'store-write'],
+  ] as const)('%s: N-15 — the sender died before its fill record and the new owner %s: the fill is still recorded, confirmed, filled and handed to settlement', async (_id, _case, fault) => {
+    const w = await world();
+    const dead = new TransactionDriver({ chain: DST, client: w.chains.get(DST)!.client, signer: fillSigner, store: w.store, owner: 'r1', leaseTtlMs: 5_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger: w.logger });
+    const lease = await dead.acquire();
+    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [w.order, 100n, w.ticket, w.ticketSig]);
+    const call = { to: DST_ROUTER, data, value: 0n, gasLimit: 150_000n, maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n };
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...call });
+    const { hash } = decodeSignedTransaction(raw);
+    expect(await w.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: w.orderHash, attempt: 0, ...call, sentAtMs: w.clock.now() })).toBe(true);
+    expect(await fillOf(w)).toBeUndefined();
+
+    const settled: Hex[] = [];
+    const b = w.executor('r2', undefined, { onFilled: (orderHash) => void settled.push(orderHash) });
+    await b.start();
+    expect(await b.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', txHash: hash });
+    await w.tick(7_000, false);
+    expect(w.dst.pendingByHash(hash)).toBeDefined();
+    const lag = lagOnce(fault, w.store);
+    await w.tick(1_000);
+    expect(lag.missed()).toBe(1);
+    expect(await fillOf(w)).toBeUndefined();
+    await w.tick(3_000);
+    const fill = await fillOf(w);
+    expect(fill).toMatchObject({ state: 'confirmed', txRef: hash, amount: '100', received: '100' });
+    expect(fill!.inclusion).toMatchObject({ receipt: { transactionHash: hash } });
+    expect(await w.store.withOrder(w.orderHash, (tx) => tx.getTicket(0))).toMatchObject({ state: 'filled' });
+    expect(w.events.events.filter((e) => e.type === 'filled')).toEqual([{ type: 'filled', orderHash: w.orderHash, attempt: 0, txHash: hash, amount: '100' }]);
+    expect(settled).toEqual([w.orderHash]);
+    expect(w.fills()).toHaveLength(1);
+    b.stop();
+  });
+
+  test('BUG-1900-03: a header of another fork at the fill block is refused: the next look stores the header whose hash the receipt names', async () => {
+    const w = await world();
+    const executor = w.executor();
+    await executor.start();
+    const result = await executor.deliver(w.orderHash, 0);
+    const lag = lagOnce('other-fork');
+    await w.tick(1_000);
+    expect(lag.missed()).toBe(1);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    await w.tick(1_000);
+    const included = await fillOf(w);
+    expect(included).toMatchObject({ state: 'included', txRef: result.txHash });
+    expect(included!.inclusion!.header.hash).toBe(included!.inclusion!.blockHash);
+    expect(included!.inclusion!.blockHash).toBe(w.dst.blockHash(BigInt(included!.inclusion!.blockNumber)));
+    await w.tick(3_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', inclusion: { header: { hash: included!.inclusion!.blockHash } } });
+    executor.stop();
+  });
 });
