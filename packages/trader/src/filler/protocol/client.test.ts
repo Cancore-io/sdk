@@ -60,7 +60,7 @@ type CloseFault = 'throws' | 'silent';
 function faultyClose(factory: WebSocketFactory, fault: CloseFault): WebSocketFactory {
   return (url, handlers, protocols) => {
     const socket = factory(url, fault === 'silent' ? { ...handlers, onClose: () => undefined } : handlers, protocols);
-    if (fault === 'throws') socket.close = () => { throw new Error('close refused'); };
+    if (fault === 'throws') socket.close = () => { throw new Error(`close refused for ${protocols.join(', ')}`); };
     return socket;
   };
 }
@@ -666,6 +666,7 @@ describe('heartbeat and reconnect', () => {
       socket.error(new Error('read ECONNRESET'));
       expect(h.session.state).toBe('waiting');
       expect(h.events.events).toContainEqual(expect.objectContaining({ type: 'stage', stage: 'disconnected', detail: expect.objectContaining({ code: CLOSE_SOCKET_ERROR }) }));
+      expect(JSON.stringify(h.logger.entries)).not.toContain(socket.token!);
       h.clock.advance(250);
       await h.login();
       expect(h.ws.sockets).toHaveLength(2);
