@@ -681,7 +681,8 @@ describe('heartbeat and reconnect', () => {
     socket.drop(1006, 'closeTimeout elapsed');
     h.clock.advance(250);
     await h.login();
-    h.clock.advance(60_000);
+    // Past any reconnect the late close could have scheduled, short of the new socket's own heartbeat window.
+    h.clock.advance(2 * HEARTBEAT_MS);
     await settle();
     expect(h.ws.sockets).toHaveLength(2);
     const disconnects = h.events.events.filter((e) => e.type === 'stage' && e.stage === 'disconnected');
