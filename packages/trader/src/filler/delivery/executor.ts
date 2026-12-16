@@ -514,12 +514,9 @@ export class Executor {
       return this.retry(driver, orderHash, attempt, validUntilMs, readers, reasonOf(error));
     }
     this.stage('fill.sent', orderHash, attempt, {
-      chain,
-      txHash: tx.hash,
-      nonce: lease.nonce.toString(),
+      chain, txHash: tx.hash, nonce: lease.nonce.toString(),
       gasLimit: gasLimit.toString(),
-      maxFeePerGas: tx.maxFeePerGas.toString(),
-      maxPriorityFeePerGas: tx.maxPriorityFeePerGas.toString(),
+      maxFeePerGas: tx.maxFeePerGas.toString(), maxPriorityFeePerGas: tx.maxPriorityFeePerGas.toString(),
     });
     this.options.logger.info('delivery: fill sent', { orderHash, attempt, chain, txHash: tx.hash, nonce: lease.nonce.toString() });
     this.track(driver, lease);
@@ -1031,18 +1028,21 @@ export class Executor {
     return raw === undefined ? undefined : BigInt(raw);
   }
 
-  private async fail(orderHash: Hex, attempt: number, reason: string): Promise<void> {
-    await this.options.store.withOrder(orderHash, async (otx) => {
+  /** Closes the attempt `failed`; with `claimOf`, only while it is still that replica's `pending` claim (false when taken over). */
+  private async fail(orderHash: Hex, attempt: number, reason: string, claimOf?: string): Promise<boolean> {
+    return this.options.store.withOrder(orderHash, async (otx) => {
       const fill = await otx.getFill(attempt);
-      if (fill && fill.state !== 'confirmed' && fill.state !== 'failed') await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
+      const closes = !!fill && fill.state !== 'confirmed' && fill.state !== 'failed' && (claimOf === undefined || (fill.state === 'pending' && fill.owner === claimOf));
+      if (closes) await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
+      return closes;
     });
   }
 
   // -- outcomes -------------------------------------------------------------------------
 
-  /** Not sent. `release`: the attempt was claimed, and is closed `failed` so no replica sends it later. */
+  /** Not sent. `release`: the attempt was claimed, and is closed `failed` so no replica sends it later, unless another replica took the claim over (its fill may be out). */
   private async refuse(orderHash: Hex, attempt: number, reason: FillRefusal, detail: string, release = false): Promise<DeliveryResult> {
-    if (release) await this.fail(orderHash, attempt, `${reason}: ${detail}`);
+    if (release && !(await this.fail(orderHash, attempt, `${reason}: ${detail}`, this.options.instanceId))) return { status: 'tracking', detail: 'another replica took the attempt over' };
     this.options.logger.warn('delivery: not sent', { orderHash, attempt, reason, detail });
     this.stage('fill.refused', orderHash, attempt, { reason, detail: detail.slice(0, 256) });
     return { status: 'refused', reason, detail };

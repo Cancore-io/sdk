@@ -838,7 +838,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
         throw new Error('RPC timeout');
       },
     };
-    const s = await scenario({ instanceId: 'int-1909-a8', rpc: hangsOnBroadcast });
+    const s = await scenario({ instanceId: 'int-1909-a8', rpc: hangsOnBroadcast, delivery: { replaceAfterMs: 60_000 } }); // the new owner sends the recorded bytes, not a fee bump
     store = s.store;
     const result = await s.executor.deliver(s.orderHash, 0);
     const [record] = await s.store.nonces.listOpen(chain, delivery.address.toLowerCase() as Hex);

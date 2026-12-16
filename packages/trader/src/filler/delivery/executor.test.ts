@@ -1611,4 +1611,46 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     a.stop();
     b.stop();
   });
+
+  test.each([
+    ['less than sendGuard is left to validUntil', 'send-guard', 'sent'],
+    ['the fill of the replica that took over is mined, and the estimate reverts AlreadyFilled', 'already-filled', 'confirmed'],
+  ] as const)('BUG-1909-08: eth_estimateGas hangs past the claim, another replica takes the attempt over and sends it, then %s: the attempt is not closed or refused, no second fill goes out', async (_when, refusal, left) => {
+    const w = await world();
+    const request = w.dst.request.bind(w.dst);
+    let estimating!: () => void;
+    let resume!: () => void;
+    const started = new Promise<void>((resolve) => (estimating = resolve));
+    const resumed = new Promise<void>((resolve) => (resume = resolve));
+    let hung = false;
+    w.dst.request = async <T>(r: Parameters<typeof request>[0]): Promise<T> => {
+      if (r.method !== 'eth_estimateGas' || hung || (r.params?.[0] as { to?: string } | undefined)?.to?.toLowerCase() !== DST_ROUTER) return request<T>(r);
+      hung = true;
+      estimating();
+      await resumed;
+      return request<T>(r);
+    };
+    const a = w.executor('r1');
+    const delivering = a.deliver(w.orderHash, 0);
+    await started;
+    w.clock.advance(TIMING.nonceLeaseTtlMs! + 1_000);
+    const b = w.executor('r2');
+    const taken = await b.deliver(w.orderHash, 0);
+    expect(taken).toMatchObject({ status: 'sent' });
+    if (refusal === 'send-guard') {
+      b.stop();
+      w.clock.advance(265_000); // validUntil − 29 s: inside sendGuard (30 s)
+    } else {
+      await w.tick(5_000);
+    }
+    resume();
+
+    expect(await delivering).toEqual({ status: 'tracking', detail: 'another replica took the attempt over' });
+    expect(await fillOf(w)).toMatchObject({ state: left, txRef: taken.txHash, owner: 'r2' });
+    expect(w.stages('fill.refused')).toHaveLength(0);
+    expect(w.stages('fill.sent')).toHaveLength(1);
+    expect(w.fills()).toHaveLength(1);
+    a.stop();
+    b.stop();
+  });
 });
