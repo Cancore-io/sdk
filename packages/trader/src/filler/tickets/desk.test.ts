@@ -1130,6 +1130,8 @@ describe('BUG-1915: the lifecycle of createFiller()', () => {
       },
     };
     const ws = createFakeWebSocketFactory();
+    const store = new InMemoryFillerStore(clock);
+    const sweeps = jest.spyOn(store, 'listOpenOrders');
     const filler = createFiller({
       gatewayUrl: 'wss://filler-gateway.example/v1',
       fillerId: FILLER,
@@ -1140,7 +1142,7 @@ describe('BUG-1915: the lifecycle of createFiller()', () => {
       rpc: { 'eip155:56': [w.src], 'eip155:1': [dst] },
       chains: { 'eip155:56': { router: SRC_ROUTER, ...POLICY }, 'eip155:1': { router: DST_ROUTER, ...POLICY, openConfirmations: 'finalized' } },
       tickets: { deltaIssueMs: 3_000 },
-      store: new InMemoryFillerStore(clock),
+      store,
       webSocket: ws.factory,
       fetch: createFakeFetch().fetch,
       clock,
@@ -1160,6 +1162,7 @@ describe('BUG-1915: the lifecycle of createFiller()', () => {
     await settle();
     expect(ws.sockets).toHaveLength(0);
     expect(clock.pending).toBe(0);
+    expect(sweeps).not.toHaveBeenCalled();
   });
 
   test('BUG-1915 start() called again adds no second sweep loop; after stop() it rejects FillerStoppedError and restarts nothing', async () => {
@@ -1205,6 +1208,7 @@ describe('BUG-1915: the lifecycle of createFiller()', () => {
     await settle();
     expect(h.sent('ticket.intent')).toHaveLength(1);
     await h.filler.stop();
+    expect(h.clock.pending).toBe(0);
     h.clock.advance(5_000);
     await settle();
     expect(h.sent('ticket.intent')).toHaveLength(1);

@@ -965,6 +965,17 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
   });
+
+  test('BUG-1915 stop() during the lease sweep: the sweep does not schedule itself again', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const before = w.clock.pending;
+    await executor.start();
+    w.clock.advance(TIMING.nonceLeaseTtlMs!);
+    executor.stop();
+    await flush();
+    expect(w.clock.pending).toBe(before);
+  });
 });
 
 describe('CAN-2894: executedFill canonicality', () => {

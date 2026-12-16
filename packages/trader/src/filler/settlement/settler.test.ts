@@ -1083,3 +1083,19 @@ describe('CAN-2713: checkSettle — settle checked without sending', () => {
     await untouched(w);
   });
 });
+
+// BUG-1915: a second start() never adds a second sweep loop, and a stop() during a sweep leaves no timer behind.
+describe('BUG-1915: Settler start/stop', () => {
+  test('BUG-1915 start() twice keeps one sweep loop; stop() during a sweep schedules no further one', async () => {
+    const w = await world();
+    const before = w.clock.pending;
+    w.settler.start();
+    const running = w.clock.pending;
+    w.settler.start();
+    expect(w.clock.pending).toBe(running);
+    w.clock.advance(5_000);
+    w.settler.stop();
+    await flush();
+    expect(w.clock.pending).toBe(before);
+  });
+});
