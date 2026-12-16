@@ -284,7 +284,7 @@ describe('BUG-1907 no router event is lost or reported early', () => {
       return original({ method: 'eth_getLogs', params: [{ ...(request.params![0] as object), toBlock: 'latest' }] });
     }) as typeof chain.request;
     const { watcher, seen } = watch([chain], { confirmations: 3 });
-    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', message: expect.stringContaining('eth_getLogs 90..98 returned a log of block 100') });
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed', message: expect.stringContaining('eth_getLogs 90..98 returned a log of block 100') });
     expect(seen()).toEqual([]);
   });
 
@@ -299,7 +299,7 @@ describe('BUG-1907 no router event is lost or reported early', () => {
       if (request.method !== 'eth_getLogs') return original(request);
       return original({ method: 'eth_getLogs', params: [{ ...(request.params![0] as object), fromBlock: '0x0' }] });
     }) as typeof chain.request;
-    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', message: expect.stringContaining('eth_getLogs 101..101 returned a log of block 95') });
+    await expect(watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed', message: expect.stringContaining('eth_getLogs 101..101 returned a log of block 95') });
     expect(seen()).toEqual(['added Filled 0xaa @95']);
   });
 
@@ -314,7 +314,31 @@ describe('BUG-1907 no router event is lost or reported early', () => {
     expect(seen()).toEqual(['added Filled 0xaa @95']);
   });
 
-  test('maxRange below 1 is refused at construction', () => {
+  test('maxRange below 1 is refused at construction; 1 scans one block per read', async () => {
     expect(() => watch([new FakeChain(1n)], { confirmations: 0, maxRange: 0n })).toThrow(TypeError);
+    expect(() => watch([new FakeChain(1n)], { confirmations: 0, maxRange: -1n })).toThrow(TypeError);
+    const chain = new FakeChain(1n);
+    chain.emit(ROUTER, 'Filled', filled(A), 95n);
+    const { watcher, seen } = watch([chain], { confirmations: 0, maxRange: 1n });
+    await watcher.poll();
+    const ranges = chain.calls.filter((c) => c.method === 'eth_getLogs').map((c) => c.params![0] as { fromBlock: string; toBlock: string });
+    expect(ranges).toHaveLength(11);
+    expect(ranges.every((r) => r.fromBlock === r.toBlock)).toBe(true);
+    expect(seen()).toEqual(['added Filled 0xaa @95']);
+    expect(watcher.cursor).toBe(101n);
+  });
+
+  test('an eth_getLogs answer that is not a list is malformed: the cursor stays, a sound endpoint is asked', async () => {
+    const chain = new FakeChain(1n);
+    chain.emit(ROUTER, 'Filled', filled(A), 95n);
+    const broken = chain.endpoint({ label: 'broken' });
+    const original = broken.request.bind(broken);
+    broken.request = (async (request) => (request.method === 'eth_getLogs' ? '' : original(request))) as typeof broken.request;
+    const alone = watch([broken], { confirmations: 0 });
+    await expect(alone.watcher.poll()).rejects.toMatchObject({ name: 'ChainReadError', reason: 'malformed' });
+    expect(alone.watcher.cursor).toBe(90n);
+    const { watcher, seen } = watch([broken, chain.endpoint({ label: 'sound' })], { confirmations: 0 });
+    await watcher.poll();
+    expect(seen()).toEqual(['added Filled 0xaa @95']);
   });
 });

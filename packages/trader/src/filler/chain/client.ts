@@ -148,12 +148,18 @@ const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 /** A `eth_getBlockBy*` answer that is a block at all; `null` is the node not having it. */
 const isBlock = (raw: unknown): boolean => typeof raw === 'object' && raw !== null;
 /** `eth_getLogs` entries, each an object of a block in `[from, to]`: a log above `to` lacks its confirmations, below `from` it was read already. */
-function logsOf(raw: unknown, from: bigint, to: bigint): Array<Record<string, unknown>> {
-  if (!Array.isArray(raw)) throw new TypeError('eth_getLogs did not return an array');
+function logsOf(chain: EvmChainId, raw: unknown, from: bigint, to: bigint): Array<Record<string, unknown>> {
+  const malformed = (message: string) => new ChainReadError(chain, 'malformed', message);
+  if (!Array.isArray(raw)) throw malformed('eth_getLogs did not return an array');
   for (const item of raw) {
-    if (typeof item !== 'object' || item === null) throw new TypeError('eth_getLogs returned an entry that is not a log');
-    const block = quantity((item as Record<string, unknown>).blockNumber, 'log.blockNumber');
-    if (block < from || block > to) throw new RangeError(`eth_getLogs ${from}..${to} returned a log of block ${block}`);
+    if (typeof item !== 'object' || item === null) throw malformed('eth_getLogs returned an entry that is not a log');
+    let block: bigint;
+    try {
+      block = quantity((item as Record<string, unknown>).blockNumber, 'log.blockNumber');
+    } catch (error) {
+      throw malformed(describeError(error));
+    }
+    if (block < from || block > to) throw malformed(`eth_getLogs ${from}..${to} returned a log of block ${block}`);
   }
   return raw as Array<Record<string, unknown>>;
 }
@@ -231,27 +237,39 @@ export class ChainClient {
   private async onEndpoint<T>(method: string, read: (rpc: EvmRpc) => Promise<T | typeof NO_BLOCK>): Promise<T> {
     const ordered = [...this.endpoints.filter((e) => !e.lagging), ...this.endpoints.filter((e) => e.lagging)];
     const errors: string[] = [];
-    let missing = 0;
+    const counts = { missing: 0, malformed: 0 };
     for (const endpoint of ordered) {
       if (!(await this.verified(endpoint, errors))) continue;
       try {
         const result = await read(endpoint.rpc);
         if (result !== NO_BLOCK) return result;
-        missing += 1;
+        counts.missing += 1;
         errors.push(`${endpoint.rpc.label}: no such block`);
         this.options.logger.warn('chain: endpoint has no such block, trying the next', { chain: this.chain, endpoint: endpoint.rpc.label, method });
       } catch (error) {
-        if (isRevert(error)) throw new ChainReadError(this.chain, 'reverted', `${method} reverted: ${describeError(error)}`, { cause: error });
-        if (isMissingBlock(error)) missing += 1;
-        errors.push(`${endpoint.rpc.label}: ${describeError(error)}`);
-        this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: endpoint.rpc.label, method, error: describeError(error) });
+        this.endpointFailed(method, endpoint.rpc.label, error, errors, counts);
       }
     }
+    throw this.failedOnEvery(method, errors, counts);
+  }
+
+  /** Records one endpoint's failure; a revert is the chain's answer and is thrown at once. */
+  private endpointFailed(method: string, label: string, error: unknown, errors: string[], counts: { missing: number; malformed: number }): void {
+    if (isRevert(error)) throw new ChainReadError(this.chain, 'reverted', `${method} reverted: ${describeError(error)}`, { cause: error });
+    if (isMissingBlock(error)) counts.missing += 1;
+    if (error instanceof ChainReadError && error.reason === 'malformed') counts.malformed += 1;
+    errors.push(`${label}: ${describeError(error)}`);
+    this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: label, method, error: describeError(error) });
+  }
+
+  /** Every endpoint failed: `malformed` or a missing block when each failure was one, else `exhausted`. */
+  private failedOnEvery(method: string, errors: string[], counts: { missing: number; malformed: number }): ChainReadError {
+    if (counts.malformed > 0 && counts.malformed === errors.length) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint answered malformed (${errors.join('; ')})`);
     const error = this.exhausted(method, errors);
-    if (error.reason === 'unavailable' && missing > 0 && missing === errors.length) {
-      throw new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
+    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === errors.length) {
+      return new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
     }
-    throw error;
+    return error;
   }
 
   /** Runs a depth-pinned read again, from the head, while it fails only for a missing block. */
@@ -367,7 +385,7 @@ export class ChainClient {
       this.onEndpoint('eth_getLogs', async (rpc) => {
         const before = await headerOf(rpc);
         if (!before) return NO_BLOCK;
-        const logs = logsOf(await rpc.request<unknown>({ method: 'eth_getLogs', params: [{ ...filter, fromBlock: toQuantity(from), toBlock: tag }] }), from, to);
+        const logs = logsOf(this.chain, await rpc.request<unknown>({ method: 'eth_getLogs', params: [{ ...filter, fromBlock: toQuantity(from), toBlock: tag }] }), from, to);
         const after = await headerOf(rpc);
         return after?.hash === before.hash ? { logs, header: after } : NO_BLOCK;
       }),
