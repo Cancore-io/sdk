@@ -124,6 +124,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
   // Every executor is stopped after its test, passed or not: no timer outlives the suite.
   const built: Executor[] = [];
   const track = (e: Executor) => (built.push(e), e);
+  /** Forked anvils of a test, stopped after it even when it timed out. */
+  const forks: Array<() => void> = [];
   async function scenario(options: { rpc?: EvmRpc; ttlS?: number; validUntil?: bigint; clockAt?: () => number; delivery?: DeliveryOptions; chain?: Partial<ChainConfig>; instanceId?: string; outputToken?: Hex; receiptSent?: boolean; originChainId?: bigint } = {}) {
     const now = await chainTime();
     const offset = Number(now) * 1000 - Date.now();
@@ -204,6 +206,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
 
   afterEach(async () => {
     for (const e of built.splice(0)) e.stop();
+    for (const stop of forks.splice(0)) stop();
     await rpc.request({ method: 'evm_setAutomine', params: [true] });
   });
 
@@ -804,6 +807,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
       child.kill();
       throw error;
     }
+    forks.push(() => child.kill());
     return { rpc: node, mine: (blocks) => node.request({ method: 'anvil_mine', params: [`0x${blocks.toString(16)}`] }), stop: () => child.kill() };
   }
 
@@ -874,7 +878,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     } finally {
       fork.stop();
     }
-  }, 60_000);
+  }, 180_000); // anvil mines a fork about 30 times slower than its own chain: 5 001 blocks take seconds
 
   test('BUG-1908-INT-04: our own fill of the attempt on its journaled nonce, broadcast at other fees and never journaled, is adopted from its Filled on the real router: confirmed with that transaction, filled once, settlement gets the attempt', async () => {
     const owner = 'int-1908-own';
