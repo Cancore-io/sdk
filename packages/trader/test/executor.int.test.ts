@@ -742,4 +742,20 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
     s.executor.stop();
   });
+
+  test('TC-SDK-BUG-1911-INT-01: a replica died after its pending fill claim, before a nonce: the survivor takes it over once the lease ends and the real router fills', async () => {
+    const s = await scenario({ instanceId: 'int-1911' });
+    const leaseUntilMs = s.clock.now() + 1_500;
+    await s.store.withOrder(s.orderHash, (tx) => tx.putFill({ orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'pending', owner: 'int-1911-dead', leaseUntilMs, updatedAtMs: s.clock.now() }));
+    await s.executor.start();
+    expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
+    expect(await s.filled()).toBe(false);
+    const included = await s.state('included');
+    expect(included.updatedAtMs).toBeGreaterThan(leaseUntilMs);
+    await mine(2);
+    await s.state('confirmed');
+    expect(await s.filled()).toBe(true);
+    expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    s.executor.stop();
+  });
 });
