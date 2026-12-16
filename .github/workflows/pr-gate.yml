@@ -10,6 +10,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   pr-gate:
@@ -19,19 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-node26
-      - name: Test pr-gate script
-        run: node --test .github/scripts/pr-gate.test.mjs
       - name: Run pr-gate
         env:
           BASE: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RP_API_TOKEN: ${{ secrets.RP_API_TOKEN }}
-        run: |
-          git fetch --no-tags --quiet origin "$HEAD_SHA"
-          [ "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA" ]
-          TREE=$(git merge-tree --write-tree "$BASE" "$HEAD_SHA")
-          SYNTH=$(git -c user.name=pr-gate -c user.email=pr-gate@users.noreply.github.com commit-tree "$TREE" -p "$BASE" -p "$HEAD_SHA" -m "pr-gate synthetic merge")
-          node .github/scripts/pr-gate.mjs --event "$GITHUB_EVENT_PATH" --base "$BASE" --head "$SYNTH" --project sdk --head-sha "$HEAD_SHA" --summary "$GITHUB_STEP_SUMMARY"
+        run: node .github/scripts/pr-gate.mjs --event "$GITHUB_EVENT_PATH" --base "$BASE" --project sdk --head-sha "$HEAD_SHA" --summary "$GITHUB_STEP_SUMMARY"

@@ -14,14 +14,21 @@ export function parseArgs(argv) {
     if (!k.startsWith("--") || argv[i + 1] === undefined) throw new Error(`invalid or valueless flag: ${k}`);
     flags[k.slice(2)] = argv[++i];
   }
-  for (const req of ["event", "base", "head"]) {
+  for (const req of ["event", "base"]) {
     if (!flags[req]) throw new Error(`missing required flag --${req}`);
   }
   return flags;
 }
 
 export function stripFences(text) {
-  return text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|<!--[\s\S]*?-->/g, "");
+  let out = text;
+  let prev;
+  // Loop until fixed point so nested or overlapping comments/fences cannot survive.
+  do {
+    prev = out;
+    out = out.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|<!--[\s\S]*?-->/g, "");
+  } while (out !== prev);
+  return out;
 }
 
 function normalizeKey(raw) {
@@ -65,6 +72,25 @@ export function extractRpMatch(body, project) {
   return m ? { url: m[0], origin: new URL(m[0]).origin, id: m[1] } : null;
 }
 
+export async function fetchPrFiles({ repo, prNumber, token, fetchFn = fetch }) {
+  if (!repo || !prNumber || !token) throw new Error("missing GITHUB_REPOSITORY, pull_request.number, or GITHUB_TOKEN");
+  const files = [];
+  for (let page = 1; ; page++) {
+    const res = await fetchFn(`https://api.github.com/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`GitHub PR files API returned HTTP ${res.status}`);
+    const items = await res.json();
+    if (!Array.isArray(items)) throw new Error("GitHub PR files API returned non-array payload");
+    for (const item of items) {
+      if (typeof item?.filename === "string") files.push(item.filename);
+    }
+    if (items.length < 100 || files.some((f) => !f.toLowerCase().endsWith(".md"))) break;
+  }
+  return files;
+}
+
 export async function verifyRpLaunch({ origin, project, id, headSha, token, fetchFn = fetch }) {
   let res;
   try {
@@ -75,9 +101,7 @@ export async function verifyRpLaunch({ origin, project, id, headSha, token, fetc
   } catch (err) {
     return [{ rule: "rp-api", message: `ReportPortal request failed: ${err.message}`, hint: "verify ReportPortal availability and launch ID" }];
   }
-  if (!res.ok) {
-    return [{ rule: "rp-api", message: `ReportPortal launch ${id} returned HTTP ${res.status}`, hint: "verify launch ID and project" }];
-  }
+  if (!res.ok) return [{ rule: "rp-api", message: `ReportPortal launch ${id} returned HTTP ${res.status}`, hint: "verify launch ID and project" }];
   const data = await res.json();
   const out = [];
   if (String(data?.status ?? "").toUpperCase() !== "PASSED") {
@@ -95,12 +119,13 @@ export async function verifyRpLaunch({ origin, project, id, headSha, token, fetc
 
 export async function evaluatePr(facts) {
   const violations = [];
+  const warnings = [];
   if (!TICKET_RE.test(`${facts.title}\n${facts.body}\n${facts.branch}`)) {
     violations.push({ rule: "ticket-ref", message: "missing CAN-xxx or BUG-xxx ticket reference", hint: "include CAN-xxxx or BUG-xxxx in the PR title, body, or branch" });
   }
   violations.push(...checkChecklist(facts.body, facts.template));
-  const docsOnly = facts.files.every((f) => f.toLowerCase().endsWith(".md"));
-  if (docsOnly) return violations;
+  const docsOnly = facts.files.length > 0 && facts.files.every((f) => f.toLowerCase().endsWith(".md"));
+  if (docsOnly) return { violations, warnings };
 
   const rpBox = parseCheckboxes(facts.body).find((b) => b.key === RP_KEY);
   if (rpBox?.waived) {
@@ -109,19 +134,22 @@ export async function evaluatePr(facts) {
   const rp = extractRpMatch(facts.body, facts.project);
   if (!rp) {
     violations.push({ rule: "rp-url", message: `missing ReportPortal launch URL for project "${facts.project}"`, hint: `attach https://reportportal-dev.cancore.app/ui/#${facts.project}/launches/all/<id>` });
-    return violations;
+    return { violations, warnings };
   }
   if (facts.rpToken) {
     violations.push(...(await verifyRpLaunch({ ...rp, project: facts.project, headSha: facts.headSha, token: facts.rpToken, fetchFn: facts.fetchFn })));
+  } else {
+    warnings.push("`RP_API_TOKEN` is unset: live ReportPortal `PASSED` and `headSha` verification was skipped.");
   }
-  return violations;
+  return { violations, warnings };
 }
 
-export function renderSummary(violations) {
-  if (violations.length === 0) return "## PR Gate\n\nAll checks passed.\n";
-  const esc = (s) => String(s).replace(/\|/g, "\\|").replace(/\n/g, " ");
+export function renderSummary(violations, warnings = []) {
+  const warnBlock = warnings.length ? ["", ...warnings.map((w) => `> **Warning:** ${w}`)] : [];
+  if (violations.length === 0) return ["## PR Gate", "", "All checks passed.", ...warnBlock, ""].join("\n");
+  const esc = (s) => String(s).replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
   const rows = violations.map((v) => `| \`${v.rule}\` | ${esc(v.message)} | ${esc(v.hint)} |`);
-  return ["## PR Gate", "", `Violations: ${violations.length}.`, "", "| Rule | Message | Hint |", "|---|---|---|", ...rows, ""].join("\n");
+  return ["## PR Gate", "", `Violations: ${violations.length}.`, ...warnBlock, "", "| Rule | Message | Hint |", "|---|---|---|", ...rows, ""].join("\n");
 }
 
 function git(args) {
@@ -137,23 +165,22 @@ function readTemplateFromBase(base) {
   }
 }
 
-export async function main(argv, env = process.env) {
+export async function main(argv, env = process.env, fetchFn = fetch) {
   let flags, pr, files, template;
   try {
     flags = parseArgs(argv);
     const ev = JSON.parse(readFileSync(flags.event, "utf8"));
     pr = ev.pull_request;
     if (!pr) throw new Error("event JSON missing pull_request");
-    files = git(["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", flags.base, flags.head])
-      .split("\n")
-      .map((s) => s.trim())
-      .filter(Boolean);
+    files = flags.head
+      ? git(["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", flags.base, flags.head]).split("\n").map((s) => s.trim()).filter(Boolean)
+      : await fetchPrFiles({ repo: env.GITHUB_REPOSITORY || ev.repository?.full_name, prNumber: pr.number, token: (env.GITHUB_TOKEN ?? "").trim(), fetchFn });
     template = readTemplateFromBase(flags.base);
   } catch (err) {
     process.stderr.write(`pr-gate: ${err.message}\n`);
     return 2;
   }
-  const violations = await evaluatePr({
+  const { violations, warnings } = await evaluatePr({
     title: pr.title ?? "",
     body: pr.body ?? "",
     branch: pr.head?.ref ?? "",
@@ -162,8 +189,9 @@ export async function main(argv, env = process.env) {
     files,
     template,
     rpToken: (env.RP_API_TOKEN ?? "").trim(),
+    fetchFn,
   });
-  const summary = renderSummary(violations);
+  const summary = renderSummary(violations, warnings);
   process.stdout.write(summary);
   if (flags.summary) appendFileSync(flags.summary, summary);
   return violations.length > 0 ? 1 : 0;

@@ -1,9 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { evaluatePr, extractRpMatch, main, parseArgs, parseCheckboxes, renderSummary } from "./pr-gate.mjs";
+import { evaluatePr, extractRpMatch, fetchPrFiles, main, parseArgs, parseCheckboxes, renderSummary } from "./pr-gate.mjs";
 
 const TEMPLATE = [
   "## Quality Gates",
@@ -31,7 +31,7 @@ function mockFetch(status, body) {
 
 describe("pr-gate", () => {
   it("@happy passes for non-docs PR with full checklist, ticket, RP URL, PASSED status, and matching sha", async () => {
-    const violations = await evaluatePr({
+    const res = await evaluatePr({
       title: "feat(ci): add pr-gate (CAN-4013)",
       body: VALID_BODY,
       branch: "agent/CAN-4013-pr-gate",
@@ -42,7 +42,7 @@ describe("pr-gate", () => {
       rpToken: "secret-token",
       fetchFn: mockFetch(200, { status: "PASSED", attributes: [{ key: "sha", value: SHA }] }),
     });
-    assert.deepEqual(violations, []);
+    assert.deepEqual(res, { violations: [], warnings: [] });
   });
 
   it("@happy passes for docs-only PR with waived ReportPortal item and no RP URL", async () => {
@@ -51,7 +51,7 @@ describe("pr-gate", () => {
       "- [ ] Unit tests & coverage: ~ waived: docs-only PR",
       "- [ ] ReportPortal launch uploaded: ~ waived: docs-only PR",
     ].join("\n");
-    const violations = await evaluatePr({
+    const res = await evaluatePr({
       title: "docs: update README (CAN-4013)",
       body,
       branch: "agent/CAN-4013-docs",
@@ -61,12 +61,12 @@ describe("pr-gate", () => {
       template: TEMPLATE,
       rpToken: "secret-token",
     });
-    assert.deepEqual(violations, []);
+    assert.deepEqual(res, { violations: [], warnings: [] });
   });
 
-  it("@happy skips RP API verification when RP_API_TOKEN is empty", async () => {
+  it("@happy skips RP API verification with warning when RP_API_TOKEN is empty", async () => {
     let called = false;
-    const violations = await evaluatePr({
+    const res = await evaluatePr({
       title: "CAN-4013",
       body: VALID_BODY,
       branch: "agent/CAN-4013-pr-gate",
@@ -81,11 +81,13 @@ describe("pr-gate", () => {
       },
     });
     assert.equal(called, false);
-    assert.deepEqual(violations, []);
+    assert.deepEqual(res.violations, []);
+    assert.equal(res.warnings.length, 1);
+    assert.match(renderSummary(res.violations, res.warnings), /RP_API_TOKEN.*skipped/i);
   });
 
   it("@negative rejects missing ticket reference", async () => {
-    const violations = await evaluatePr({
+    const { violations } = await evaluatePr({
       title: "feat: something",
       body: VALID_BODY.replace("CAN-4013", "no-ticket"),
       branch: "feature/no-ticket",
@@ -103,7 +105,7 @@ describe("pr-gate", () => {
       "- [ ] Comments: why-only in English",
       "- [x] ReportPortal launch uploaded: https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42",
     ].join("\n");
-    const violations = await evaluatePr({
+    const { violations } = await evaluatePr({
       title: "CAN-4013",
       body,
       branch: "agent/CAN-4013-test",
@@ -112,8 +114,7 @@ describe("pr-gate", () => {
       files: ["src/index.ts"],
       template: TEMPLATE,
     });
-    const checklist = violations.filter((v) => v.rule === "checklist");
-    assert.equal(checklist.length, 2);
+    assert.equal(violations.filter((v) => v.rule === "checklist").length, 2);
   });
 
   it("@negative forbids waiving ReportPortal launch uploaded on non-docs PR", async () => {
@@ -123,7 +124,7 @@ describe("pr-gate", () => {
       "- [x] Unit tests & coverage: >= 90%",
       "- [ ] ReportPortal launch uploaded: ~ waived: not needed",
     ].join("\n");
-    const violations = await evaluatePr({
+    const { violations } = await evaluatePr({
       title: "CAN-4013",
       body,
       branch: "agent/CAN-4013-test",
@@ -136,9 +137,29 @@ describe("pr-gate", () => {
     assert.ok(violations.some((v) => v.rule === "rp-url"));
   });
 
+  it("@negative rejects empty file list as non-docs-only", async () => {
+    const body = [
+      "CAN-4013",
+      "- [x] Comments: why-only in English",
+      "- [x] Unit tests & coverage: >= 90%",
+      "- [ ] ReportPortal launch uploaded: ~ waived: empty diff",
+    ].join("\n");
+    const { violations } = await evaluatePr({
+      title: "CAN-4013",
+      body,
+      branch: "agent/CAN-4013-test",
+      headSha: SHA,
+      project: "sdk",
+      files: [],
+      template: TEMPLATE,
+    });
+    assert.ok(violations.some((v) => v.rule === "rp-waiver-forbidden"));
+    assert.ok(violations.some((v) => v.rule === "rp-url"));
+  });
+
   it("@negative rejects RP URL for wrong project", async () => {
     const body = VALID_BODY.replace("#sdk/launches/all/42", "#caef/launches/all/42");
-    const violations = await evaluatePr({
+    const { violations } = await evaluatePr({
       title: "CAN-4013",
       body,
       branch: "agent/CAN-4013-test",
@@ -166,29 +187,27 @@ describe("pr-gate", () => {
       ...baseFacts,
       fetchFn: mockFetch(200, { status: "FAILED", attributes: [{ key: "sha", value: SHA }] }),
     });
-    assert.ok(failedStatus.some((v) => v.rule === "rp-status"));
+    assert.ok(failedStatus.violations.some((v) => v.rule === "rp-status"));
 
     const badSha = await evaluatePr({
       ...baseFacts,
       fetchFn: mockFetch(200, { status: "PASSED", attributes: [{ key: "sha", value: "deadbeef" }] }),
     });
-    assert.ok(badSha.some((v) => v.rule === "rp-sha"));
+    assert.ok(badSha.violations.some((v) => v.rule === "rp-sha"));
 
     const httpErr = await evaluatePr({
       ...baseFacts,
       fetchFn: mockFetch(404, {}),
     });
-    assert.ok(httpErr.some((v) => v.rule === "rp-api"));
+    assert.ok(httpErr.violations.some((v) => v.rule === "rp-api"));
   });
 
-  it("@edge ignores checkboxes inside fenced code blocks and HTML comments", () => {
+  it("@edge ignores checkboxes inside nested HTML comments and fenced code blocks", () => {
     const md = [
       "```md",
       "- [x] Fake item: inside fence",
       "```",
-      "<!--",
-      "- [x] Hidden item: inside comment",
-      "-->",
+      "<!<!-- -->-- - [x] Nested item: hidden -->",
       "- [x] Real item: ok",
     ].join("\n");
     const boxes = parseCheckboxes(md);
@@ -203,7 +222,7 @@ describe("pr-gate", () => {
       "- [x] ReportPortal launch uploaded: https://reportportal.cancore.app/ui/#sdk/launches/latest/99",
     ].join("\n");
     assert.equal(extractRpMatch(body, "sdk")?.id, "99");
-    const violations = await evaluatePr({
+    const { violations } = await evaluatePr({
       title: "fix: edge (BUG-1905)",
       body,
       branch: "agent/BUG-1905-edge",
@@ -218,19 +237,71 @@ describe("pr-gate", () => {
     assert.equal(emptyWaiver[0].waived, false);
   });
 
-  it("@edge validates CLI args and renderSummary formatting", async () => {
+  it("@edge escapes backslashes, pipes, and newlines in renderSummary", () => {
     assert.throws(() => parseArgs(["--event", "a.json"]), /missing required flag --base/);
     assert.match(renderSummary([]), /All checks passed/);
-    assert.match(renderSummary([{ rule: "r1", message: "a|b", hint: "c" }]), /a\\\|b/);
+    const rendered = renderSummary([{ rule: "r1", message: "a\\b|c\nd", hint: "e\\f" }]);
+    assert.match(rendered, /a\\\\b\\\|c d/);
+    assert.match(rendered, /e\\\\f/);
+  });
+
+  it("@happy @negative @edge fetches PR files via paginated GitHub REST API and fails closed on error", async () => {
+    const docsPages = [
+      Array.from({ length: 100 }, (_, i) => ({ filename: `docs/f${i}.md` })),
+      [{ filename: "README.md" }],
+    ];
+    let calls = 0;
+    const multiPage = await fetchPrFiles({
+      repo: "Cancore-io/sdk",
+      prNumber: 364,
+      token: "gh-tok",
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => docsPages[calls++] }),
+    });
+    assert.equal(calls, 2);
+    assert.equal(multiPage.length, 101);
+
+    let codeCalls = 0;
+    const earlyStop = await fetchPrFiles({
+      repo: "Cancore-io/sdk",
+      prNumber: 364,
+      token: "gh-tok",
+      fetchFn: async () => {
+        codeCalls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [...Array.from({ length: 99 }, (_, i) => ({ filename: `d${i}.md` })), { filename: "src/a.ts" }],
+        };
+      },
+    });
+    assert.equal(codeCalls, 1);
+    assert.equal(earlyStop.length, 100);
+
+    await assert.rejects(
+      () => fetchPrFiles({ repo: "Cancore-io/sdk", prNumber: 364, token: "gh-tok", fetchFn: mockFetch(500, {}) }),
+      /HTTP 500/,
+    );
 
     const dir = mkdtempSync(join(tmpdir(), "pr-gate-"));
     try {
-      const badEvent = join(dir, "bad.json");
-      writeFileSync(badEvent, "{}");
-      const code = await main(["--event", badEvent, "--base", "HEAD", "--head", "HEAD"]);
+      const evPath = join(dir, "event.json");
+      writeFileSync(evPath, JSON.stringify({ pull_request: { number: 364, title: "CAN-4013", body: "", head: { ref: "agent/CAN-4013", sha: SHA } } }));
+      const code = await main(["--event", evPath, "--base", "HEAD"], { GITHUB_TOKEN: "t", GITHUB_REPOSITORY: "Cancore-io/sdk" }, mockFetch(502, {}));
       assert.equal(code, 2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("@edge enforces workflow security invariants on pr-gate.yml and pr-gate-test.yml", () => {
+    const prGateYml = readFileSync(new URL("../workflows/pr-gate.yml", import.meta.url), "utf8");
+    assert.doesNotMatch(prGateYml, /git\s+fetch/);
+    assert.doesNotMatch(prGateYml, /merge-tree/);
+    assert.match(prGateYml, /pull-requests:\s*read/);
+
+    const prGateTestYml = readFileSync(new URL("../workflows/pr-gate-test.yml", import.meta.url), "utf8");
+    assert.match(prGateTestYml, /pull_request:/);
+    assert.doesNotMatch(prGateTestYml, /pull_request_target/);
+    assert.doesNotMatch(prGateTestYml, /secrets\./);
   });
 });
