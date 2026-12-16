@@ -22,7 +22,6 @@ function harness(loginTimeoutMs?: number) {
   const quoteSigner = createTestTypedDataSigner(QUOTE_KEY);
   const seal = createSealer({ fillerId: FILLER, messageSigner: quoteSigner, clock });
   const rest = new GatewayRest({ gatewayUrl: 'wss://filler-gateway.example/v1', fillerId: FILLER, gatewaySigner: gateway.address, quoteSigner, seal, fetch: http.fetch, clock, logger: createRecordingLogger(), nextId: () => 'x', ...(loginTimeoutMs !== undefined && { loginTimeoutMs }) });
-  /** Holds every `POST /v1/filler/auth` until `release()` lets it answer. */
   const holdAuth = () => {
     const answer = login.routes['POST /v1/filler/auth']!;
     const held: Array<() => void> = [];
@@ -73,7 +72,6 @@ describe('BUG-1913 GatewayRest: a hung login neither blocks REST for ever nor ov
     h.clock.advance(TICKET_POST_TIMEOUT_MS);
     await settle();
     expect(String(failure)).toMatch(`waiting for a token: no answer within ${TICKET_POST_TIMEOUT_MS} ms`);
-    // The login ends after the POST gave up: the POST is not sent late behind it.
     auth.release(0);
     await settle();
     expect(h.http.requests.filter((r) => r.url.includes('/tickets/'))).toHaveLength(0);

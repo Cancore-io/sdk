@@ -86,7 +86,11 @@ It connects only after logging in.
   token is renewed 30 s before `expiresAt`, so a reconnect never offers an expired one. A failed login is
   retried with the reconnect backoff, always from a fresh challenge (a 401 of `POST /v1/filler/auth` means
   the challenge is gone). The login routes refuse unsigned until they have checked a signature; such a
-  refusal is only a hint for the retry. The token never goes to the logger.
+  refusal is only a hint for the retry. The token never goes to the logger. A login unfinished within
+  `transport.loginTimeoutMs` fails, and so does every REST call and `restToken()` waiting on it (a plain
+  `Error`, `… no answer within N ms`, not a `GatewayError`); the next call logs in afresh. A ticket POST
+  waits at most `TICKET_POST_TIMEOUT_MS` (2 s) for the token and as long again for its answer; a POST whose
+  token wait timed out is never sent.
 - **Connect.** Every (re)connect takes a valid token first, then calls the `WebSocketFactory` with the
   subprotocols `['cancore-filler.v1', 'bearer.<token>']`. filler-gateway authenticates the upgrade and sends
   `auth.ok` first; until it arrives the SDK sends nothing. A refused upgrade (400/401/403/429/503: an error and

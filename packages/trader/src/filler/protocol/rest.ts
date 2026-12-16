@@ -90,8 +90,8 @@ export interface QuoteListItem {
 export const TOKEN_MARGIN_MS = 30_000;
 /**
  * A ticket POST unanswered this long fails as a transport error and is sent again, and so does a wait this long for its
- * token: each well under the shortest `acceptBy` window (`INTENT_TICKET_ACCEPT_TIMEOUT_MS`, 3–10 s), so the attempt's one
- * worker is free to retry in time. The request is not aborted: the published `HttpRequest` cannot carry an `AbortSignal` (no DOM or Node types in the declarations).
+ * token first (`INTENT_TICKET_ACCEPT_TIMEOUT_MS` is 3–10 s: both in a row may outlast only the shortest). The request is
+ * not aborted: the published `HttpRequest` cannot carry an `AbortSignal` (no DOM or Node types in the declarations).
  */
 export const TICKET_POST_TIMEOUT_MS = 2_000;
 const PAGE_LIMIT = 100;
@@ -181,7 +181,7 @@ export class GatewayRest {
       const pending: Promise<AuthToken> = this.within(this.login(), this.options.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS, 'filler-gateway login')
         // An abandoned login finishing late must not replace the token of the login that superseded it.
         .then((token) => (this.pendingLogin === pending ? (this.token = token) : token))
-        .finally(() => this.pendingLogin === pending && (this.pendingLogin = undefined));
+        .finally(() => { if (this.pendingLogin === pending) this.pendingLogin = undefined; });
       this.pendingLogin = pending;
     }
     return this.pendingLogin;
