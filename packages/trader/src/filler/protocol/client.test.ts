@@ -54,7 +54,18 @@ const settle = async () => {
 
 const pathOf = (url: string) => new URL(url).pathname;
 
-function harness(options: { random?: () => number; tokenTtlMs?: number; heartbeatIntervalMs?: number; webSocket?: WebSocketFactory } = {}) {
+/** BUG-1914: an adapter whose `close` throws, or one that never reports the close. */
+type CloseFault = 'throws' | 'silent';
+
+function faultyClose(factory: WebSocketFactory, fault: CloseFault): WebSocketFactory {
+  return (url, handlers, protocols) => {
+    const socket = factory(url, fault === 'silent' ? { ...handlers, onClose: () => undefined } : handlers, protocols);
+    if (fault === 'throws') socket.close = () => { throw new Error('close refused'); };
+    return socket;
+  };
+}
+
+function harness(options: { random?: () => number; tokenTtlMs?: number; heartbeatIntervalMs?: number; webSocket?: WebSocketFactory; closeFault?: CloseFault } = {}) {
   const clock = new FakeClock();
   const store = new InMemoryFillerStore(clock);
   const logger = createRecordingLogger();
@@ -88,7 +99,7 @@ function harness(options: { random?: () => number; tokenTtlMs?: number; heartbea
       gatewaySigner: gateway.address,
       tokens: rest,
       seal,
-      webSocket: options.webSocket ?? ws.factory,
+      webSocket: options.webSocket ?? (options.closeFault ? faultyClose(ws.factory, options.closeFault) : ws.factory),
       clock,
       logger,
       random: options.random ?? (() => 0),
@@ -617,6 +628,64 @@ describe('heartbeat and reconnect', () => {
     h.clock.advance(250);
     await settle();
     expect(h.ws.sockets).toHaveLength(2);
+  });
+
+  describe.each<CloseFault>(['throws', 'silent'])('BUG-1914: an SDK-initiated close does not wait on the adapter (close %s)', (fault) => {
+    test('a missed heartbeat drops ready, starts the REST fallback and reconnects', async () => {
+      const h = harness({ closeFault: fault });
+      void h.client.start();
+      await h.login();
+      h.clock.advance(3 * HEARTBEAT_MS);
+      expect(h.session.ready).toBe(false);
+      expect(h.session.state).toBe('waiting');
+      expect(h.events.events).toContainEqual(expect.objectContaining({ type: 'stage', stage: 'disconnected', detail: expect.objectContaining({ code: CLOSE_HEARTBEAT }) }));
+      h.clock.advance(250);
+      await h.login();
+      expect(h.ws.sockets).toHaveLength(2);
+      expect(h.session.ready).toBe(true);
+      h.client.stop();
+    });
+
+    test('a login timeout reconnects', async () => {
+      const h = harness({ closeFault: fault });
+      void h.client.start();
+      await h.connected();
+      h.clock.advance(15_000);
+      expect(h.session.state).toBe('waiting');
+      h.clock.advance(250);
+      await h.login();
+      expect(h.ws.sockets).toHaveLength(2);
+      expect(h.session.ready).toBe(true);
+      h.client.stop();
+    });
+
+    test('a socket error drops ready and reconnects', async () => {
+      const h = harness({ closeFault: fault });
+      void h.client.start();
+      const socket = await h.login();
+      socket.error(new Error('read ECONNRESET'));
+      expect(h.session.state).toBe('waiting');
+      expect(h.events.events).toContainEqual(expect.objectContaining({ type: 'stage', stage: 'disconnected', detail: expect.objectContaining({ code: CLOSE_SOCKET_ERROR }) }));
+      h.clock.advance(250);
+      await h.login();
+      expect(h.ws.sockets).toHaveLength(2);
+      h.client.stop();
+    });
+  });
+
+  test('BUG-1914: the old socket\'s late close is ignored, so one heartbeat miss schedules one reconnect', async () => {
+    const h = harness({ closeFault: 'throws' });
+    void h.client.start();
+    const socket = await h.login();
+    h.clock.advance(3 * HEARTBEAT_MS);
+    socket.drop(1006, 'closeTimeout elapsed');
+    h.clock.advance(250);
+    await h.login();
+    h.clock.advance(60_000);
+    await settle();
+    expect(h.ws.sockets).toHaveLength(2);
+    expect(h.events.events.filter((e) => (e as { stage?: string }).stage === 'disconnected')).toHaveLength(1);
+    h.client.stop();
   });
 
   test('any frame from filler-gateway counts as alive', async () => {
