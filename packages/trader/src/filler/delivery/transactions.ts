@@ -296,8 +296,9 @@ export class TransactionDriver {
   }
 
   /** `eth_getTransactionCount` of the delivery key. */
-  async transactionCount(tag: 'latest' | 'pending'): Promise<bigint> {
-    return this.num(await this.options.client.request('eth_getTransactionCount', [this.address, tag]), 'eth_getTransactionCount');
+  async transactionCount(tag: 'latest' | 'pending' | { blockHash: Hex }): Promise<bigint> {
+    const block = typeof tag === 'string' ? tag : { blockHash: tag.blockHash, requireCanonical: true };
+    return this.num(await this.options.client.request('eth_getTransactionCount', [this.address, block]), 'eth_getTransactionCount');
   }
 
   // -- pricing ------------------------------------------------------------------
