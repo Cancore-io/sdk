@@ -29,6 +29,8 @@ interface Shape {
   refundAfter?: bigint;
   /** The source chain's `openConfirmations`; default 3. */
   openConfirmations?: OpenDepth;
+  /** Whether the source chain (configured with its router) has a fill key; default true. */
+  sourceFillKey?: boolean;
 }
 
 async function setup(shape: Shape = {}) {
@@ -83,7 +85,7 @@ async function setup(shape: Shape = {}) {
   const logger = createRecordingLogger();
   const events = createRecordingEventSink();
   const chains = new FillerChains({ 'eip155:56': [src], 'eip155:1': [dst] }, { 'eip155:56': config(SRC_ROUTER, shape.openConfirmations ?? 3), 'eip155:1': config(DST_ROUTER, 3) }, logger);
-  const verifier = new TicketVerifier({ chains, fillSigners: { 'eip155:1': fill }, fillerId: 'acme-1', ticketSigners: [ticketSigner.address], deltaIssueMs: 3_000, clock, events, logger });
+  const verifier = new TicketVerifier({ chains, fillSigners: { ...(shape.sourceFillKey === false ? {} : { 'eip155:56': fill }), 'eip155:1': fill }, fillerId: 'acme-1', ticketSigners: [ticketSigner.address], deltaIssueMs: 3_000, clock, events, logger });
   const input: TicketCheckInput = { offer, issued, issuedAtMs: clock.now() };
   return { clock, src, dst, dstRouter, offer, issued, input, verifier, events, orderHash, nowS };
 }
@@ -160,6 +162,7 @@ describe('each check refuses with its own code, and nothing after it runs', () =
     ['V-E5: no gas at the delivery address', {}, (h) => void h.dst.nativeBalances.set(fill.address.toLowerCase(), 10n ** 15n - 1n), 'V-E5', 'NO_INVENTORY'],
     ['form: a Canton-form ticket without canton configured (CAN-1867)', {}, (h) => void ((h.input as { issued: unknown }).issued = { ...h.issued, form: 'canton' }), 'form', 'OTHER'],
     ['form: a Canton source on a node without a Canton party (CAN-1863)', {}, (h) => void (h.offer.order = { ...h.offer.order, originChainId: '9223372036854775809' }), 'form', 'OTHER'],
+    ['V-T2 (BUG-1902): the EVM source has its router but no fill key, so settle could never be sent there', { sourceFillKey: false }, undefined, 'V-T2', 'TICKET_MISMATCH'],
     ['form: a destination with no router configured', {}, (h) => void (h.offer.order = { ...h.offer.order, destination: `0x${'00'.repeat(31)}89` }), 'form', 'OTHER'],
   ];
 

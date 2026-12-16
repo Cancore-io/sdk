@@ -1,4 +1,5 @@
 import { base64UrlToBuffer, bufferToBase64Url, toUint8Array, type Bytes } from '../bytes';
+import { PRF_OUTPUT_BYTES } from '../hkdf';
 import type { RegisterResult } from '../types';
 
 /**
@@ -86,5 +87,9 @@ export async function evalPrf(
   if (!output) {
     throw new Error('Authenticator did not return a PRF output (no PRF support on this credential)');
   }
-  return toUint8Array(output);
+  const prfOutput = toUint8Array(output);
+  if (prfOutput.byteLength !== PRF_OUTPUT_BYTES) {
+    throw new Error(`Authenticator returned a ${prfOutput.byteLength}-byte PRF output, not ${PRF_OUTPUT_BYTES}`);
+  }
+  return prfOutput;
 }
