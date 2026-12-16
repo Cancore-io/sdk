@@ -266,10 +266,26 @@ describe('the plain view of a decoded transaction', () => {
     expect(() => transactionView(tx)).toThrow(/appears twice/);
   });
 
-  test('BUG-1958: two disclosed contracts under one contract id are refused', () => {
+  const disclosedUnder = (contractId: string) => {
+    const copy = structuredClone(richTransaction().metadata!.inputContracts[0]!);
+    if (copy.contract.oneofKind === 'v1') copy.contract.v1.contractId = contractId;
+    return copy;
+  };
+  const [A, B] = ['06'.repeat(34), '07'.repeat(34)];
+
+  test.each([
+    ['side by side', [A, A]],
+    ['apart', [A, B, A]],
+    ['of a contract that is not the first', [B, A, A]],
+  ])('BUG-1958: two disclosed contracts under one contract id are refused — %s', (_, ids) => {
     const tx = richTransaction();
-    const disclosed = tx.metadata!.inputContracts[0]!;
-    tx.metadata!.inputContracts.push(structuredClone(disclosed));
+    tx.metadata!.inputContracts = ids.map(disclosedUnder);
     expect(() => transactionView(tx)).toThrow(/two disclosed contracts under one contract id/);
+  });
+
+  test('BUG-1958: disclosed contracts under different contract ids are read', () => {
+    const tx = richTransaction();
+    tx.metadata!.inputContracts = [A, B].map(disclosedUnder);
+    expect(transactionView(tx).inputContracts.map((c) => c.contractId)).toEqual([A, B]);
   });
 });
