@@ -762,17 +762,23 @@ live('Executor against the stand router (make intent-genesis)', () => {
   const REFUSED = 'tx: broadcast refused, the tracker retries it';
   const APPROVE_LIMIT = 10n ** 24n;
   const routerAllowance = async () => BigInt(await rpc.request<string>({ method: 'eth_call', params: [{ to: token, data: encodeFunctionCall(entryOf(ERC20, 'function', 'allowance'), [delivery.address, router]) }, 'latest'] }));
+  /** Sets the delivery key's router allowance to `amount` and waits until a call at `latest` reads it: sendFrom returns before the block. */
+  async function setRouterAllowance(amount: bigint): Promise<void> {
+    await sendFrom(token, encodeFunctionCall(entryOf(ERC20, 'function', 'approve'), [router, amount]));
+    await waitFor(async () => ((await routerAllowance()) === amount ? true : undefined), `router allowance ${amount}`, 5_000);
+  }
   /** Runs `body` with the delivery key's router allowance at zero, so its fill must approve first; the suite's allowance is put back after. */
   async function withNoAllowance(body: () => Promise<void>): Promise<void> {
-    await sendFrom(token, encodeFunctionCall(entryOf(ERC20, 'function', 'approve'), [router, 0n]));
-    expect(await routerAllowance()).toBe(0n);
+    await setRouterAllowance(0n);
     try {
       await body();
     } finally {
       for (const e of built.splice(0)) e.stop();
-      if ((await routerAllowance()) < APPROVE_LIMIT / 2n) await sendFrom(token, encodeFunctionCall(entryOf(ERC20, 'function', 'approve'), [router, APPROVE_LIMIT]));
+      if ((await routerAllowance()) < APPROVE_LIMIT / 2n) await setRouterAllowance(APPROVE_LIMIT);
     }
   }
+  // Several RPC round trips and a few 200 ms polls each, above jest's 5 s default on a loaded machine.
+  const SLOW = 30_000;
 
   test('BUG-1910-INT-01: the approve broadcast refused once on the real token: its tracker sends the same bytes again, the approve lands and the fill goes out on the real router, never refused', async () => {
     await withNoAllowance(async () => {
@@ -789,7 +795,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
       expect(await s.filled()).toBe(true);
       expect(await routerAllowance()).toBe(APPROVE_LIMIT - BigInt(s.order.minReceived));
     });
-  });
+  }, SLOW);
 
   test('BUG-1910-INT-02: the approve eth_estimateGas fails once before anything is recorded: the attempt waits and is tried again, the approve lands and the fill goes out on the real router', async () => {
     await withNoAllowance(async () => {
@@ -805,7 +811,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
       await mine(2);
       await s.state('confirmed');
     });
-  });
+  }, SLOW);
 
   test('BUG-1910-INT-03: the cancel that fills a nonce gap, its broadcast refused once: tracked at once and sent again on the next look, long before the next sweep; the transaction queued above it is mined', async () => {
     const owner = 'int-1910-gap';
@@ -827,5 +833,5 @@ live('Executor against the stand router (make intent-genesis)', () => {
     // The queued transaction may have been replaced by fee meanwhile: its nonce being spent is what counts.
     expect(BigInt(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'latest'] }))).toBeGreaterThan(above.nonce);
     s.executor.stop();
-  });
+  }, SLOW);
 });
