@@ -936,16 +936,30 @@ describe('review sdk#65', () => {
 });
 
 describe('BUG-1911: a pending claim of a replica that died before its nonce is taken over', () => {
+  /** Every timer scheduled from now on: whether it was cancelled. */
+  const timers = (w: Awaited<ReturnType<typeof world>>) => {
+    const schedule = w.clock.schedule.bind(w.clock);
+    const cancelled: boolean[] = [];
+    w.clock.schedule = (delayMs, callback) => {
+      const i = cancelled.push(false) - 1;
+      const cancel = schedule(delayMs, callback);
+      return () => ((cancelled[i] = true), cancel());
+    };
+    return cancelled;
+  };
   const deadClaim = (w: Awaited<ReturnType<typeof world>>, leaseUntilMs: number) =>
     w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '100', state: 'pending', owner: 'r2', leaseUntilMs, updatedAtMs: w.clock.now() }));
 
   test('TC-SDK-BUG-1911-01: its lease still runs → tracked, looked at again when it ends, and the fill goes out', async () => {
     const w = await world();
     await deadClaim(w, w.clock.now() + 5_000);
+    const scheduled = timers(w);
     const executor = w.executor('r1');
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
+    await w.tick(4_000);
+    expect(scheduled).toHaveLength(1); // one timer for the lease end, no polling before it
     expect(w.fills()).toHaveLength(0);
-    await w.tick(6_000);
+    await w.tick(2_000);
     expect(w.fills()).toHaveLength(1);
     expect(await fillOf(w)).toMatchObject({ state: expect.stringMatching(/^(sent|included|confirmed)$/) });
     executor.stop();
@@ -975,13 +989,7 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
   test('TC-SDK-BUG-1911-03: stop() cancels the takeover timer; nothing is taken over once the lease ends', async () => {
     const w = await world();
     await deadClaim(w, w.clock.now() + 5_000);
-    const schedule = w.clock.schedule.bind(w.clock);
-    const cancelled: boolean[] = [];
-    w.clock.schedule = (delayMs, callback) => {
-      const i = cancelled.push(false) - 1;
-      const cancel = schedule(delayMs, callback);
-      return () => ((cancelled[i] = true), cancel());
-    };
+    const cancelled = timers(w);
     const executor = w.executor('r1');
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking' });
     expect(cancelled).toEqual([false]);
