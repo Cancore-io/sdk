@@ -332,6 +332,7 @@ export class Executor {
    */
   private async claim(): Promise<void> {
     for (const chain of Object.keys(this.options.fillSigners) as EvmChainId[]) {
+      if (this.stopped) return;
       const driver = this.driver(chain);
       if (!driver) continue;
       try {
@@ -591,6 +592,7 @@ export class Executor {
    */
   private async ensureAllowance(driver: TransactionDriver, readers: ChainReaders, token: Hex, amount: bigint, guard: () => boolean, hold: () => Promise<boolean>): Promise<true | 'retry' | 'lost' | string> {
     for (;;) {
+      if (this.stopped) return 'retry';
       if (!(await hold())) return 'lost';
       let allowance: bigint;
       try {
@@ -605,7 +607,7 @@ export class Executor {
       } catch (error) {
         return this.stopped ? 'retry' : `approve failed: ${reasonOf(error)}`;
       }
-      await this.sleep(this.delivery.pollIntervalMs);
+      await new Promise<void>((resolve) => (this.stopped ? resolve() : this.options.clock.schedule(this.delivery.pollIntervalMs, resolve)));
     }
   }
 
@@ -1062,10 +1064,6 @@ export class Executor {
     if (!this.stopped) clock.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));
     this.options.logger.warn('delivery: not sent yet, retrying', { orderHash, attempt, detail });
     return { status: 'waiting', detail };
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => (this.stopped ? resolve() : this.options.clock.schedule(ms, resolve)));
   }
 
   private stage(stage: FillerStage, orderHash: Hex | undefined, attempt: number | undefined, detail: Readonly<Record<string, string | number | boolean>>): void {

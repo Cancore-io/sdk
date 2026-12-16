@@ -968,6 +968,22 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
   });
 
+  test('BUG-1915 stop() while an approve already sent is stuck: the allowance wait ends at once, the fill stays pending and its claim is released', async () => {
+    const w = await world({ allowance: 0n, ttlS: 60 });
+    w.dst.minTip = 10n ** 12n;
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 });
+    const delivering = executor.deliver(w.orderHash, 0);
+    await w.tick(2_000);
+    expect(w.stages('approve.sent')).toHaveLength(1);
+    executor.stop();
+    await w.tick(40_000);
+    expect(await delivering).toMatchObject({ status: 'waiting' });
+    expect(w.fills()).toEqual([]);
+    expect(w.stages('approve.sent')).toHaveLength(1);
+    expect(w.stages('fill.refused')).toEqual([]);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+  });
+
   test('BUG-1915 stop() during the lease sweep: the sweep does not schedule itself again', async () => {
     const w = await world();
     const executor = w.executor();
