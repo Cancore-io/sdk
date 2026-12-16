@@ -1028,13 +1028,13 @@ export class Executor {
     return raw === undefined ? undefined : BigInt(raw);
   }
 
-  /** Closes the attempt `failed`; with `claimOf`, only while it is still that replica's `pending` claim (false when taken over). */
+  /** Closes the attempt `failed`; with `claimOf`, not when another replica took the claim over (false then). */
   private async fail(orderHash: Hex, attempt: number, reason: string, claimOf?: string): Promise<boolean> {
     return this.options.store.withOrder(orderHash, async (otx) => {
       const fill = await otx.getFill(attempt);
-      const closes = !!fill && fill.state !== 'confirmed' && fill.state !== 'failed' && (claimOf === undefined || (fill.state === 'pending' && fill.owner === claimOf));
-      if (closes) await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
-      return closes;
+      const takenOver = !!fill && claimOf !== undefined && (fill.state !== 'pending' || fill.owner !== claimOf);
+      if (fill && !takenOver && fill.state !== 'confirmed' && fill.state !== 'failed') await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
+      return !takenOver;
     });
   }
 

@@ -1601,8 +1601,8 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     expect(await fillOf(w)).toMatchObject({ state: 'pending', txRef: '' });
     expect(w.stages('fill.sent')).toHaveLength(0);
     expect(await a.deliver(w.orderHash, 0)).toEqual({ status: 'tracking', txHash: recorded.hash });
-    await w.tick(TIMING.replaceAfterMs! + 1_000);
-    // r1 drives nothing on r2's nonce: no renewal, no replacement
+    await w.tick(2_000); // two tracker polls, short of replaceAfterMs
+    // r1 drives nothing on r2's nonce: no renewal, no rebroadcast
     expect((await w.store.nonces.listOpen(DST, KEY))[0]).toMatchObject({ owner: 'r2', expiresAtMs: record!.expiresAtMs, transactions: [{ hash: recorded.hash }] });
 
     const b = w.executor('r2');
@@ -1656,5 +1656,59 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     expect(w.fills()).toHaveLength(1);
     a.stop();
     b.stop();
+  });
+
+  test('BUG-1909-09: both replicas hang in eth_estimateGas, r2 holding the claim it took over; r1 resumes inside sendGuard: it leaves r2\'s live claim open; r2 then closes its own', async () => {
+    const w = await world();
+    const request = w.dst.request.bind(w.dst);
+    const hung: Array<{ started: Promise<void>; resume: () => void }> = [];
+    const gates = [0, 1].map(() => {
+      let started!: () => void;
+      let resume!: () => void;
+      const gate = { started: new Promise<void>((r) => (started = r)), resumed: new Promise<void>((r) => (resume = r)), start: () => started() };
+      hung.push({ started: gate.started, resume });
+      return gate;
+    });
+    let estimates = 0;
+    w.dst.request = async <T>(r: Parameters<typeof request>[0]): Promise<T> => {
+      const gate = r.method === 'eth_estimateGas' && (r.params?.[0] as { to?: string } | undefined)?.to?.toLowerCase() === DST_ROUTER ? gates[estimates++] : undefined;
+      if (gate) {
+        gate.start();
+        await gate.resumed;
+      }
+      return request<T>(r);
+    };
+    const a = w.executor('r1');
+    const first = a.deliver(w.orderHash, 0);
+    await hung[0]!.started;
+    w.clock.advance(TIMING.nonceLeaseTtlMs! + 1_000);
+    const b = w.executor('r2');
+    const second = b.deliver(w.orderHash, 0);
+    await hung[1]!.started;
+    w.clock.advance(265_000); // validUntil − 29 s: inside sendGuard (30 s)
+    hung[0]!.resume();
+
+    expect(await first).toEqual({ status: 'tracking', detail: 'another replica took the attempt over' });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+    expect(w.stages('fill.refused')).toHaveLength(0);
+
+    hung[1]!.resume();
+    expect(await second).toMatchObject({ status: 'refused', reason: 'send-guard' });
+    expect(await fillOf(w)).toMatchObject({ state: 'failed', owner: 'r2' });
+    expect(w.fills()).toHaveLength(0);
+    a.stop();
+    b.stop();
+  });
+
+  test('BUG-1909-10: filled(orderHash) unreadable before any claim, no time left to try again: refused send-guard, nothing written', async () => {
+    const w = await world({ ttlS: 30 });
+    const request = w.dst.request.bind(w.dst);
+    w.dst.request = async <T>(r: Parameters<typeof request>[0]): Promise<T> => {
+      if (r.method === 'eth_call' && (r.params?.[0] as { to?: string } | undefined)?.to?.toLowerCase() === DST_ROUTER) throw new Error('RPC timeout');
+      return request<T>(r);
+    };
+    expect(await w.executor().deliver(w.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'send-guard' });
+    expect(await fillOf(w)).toBeUndefined();
+    expect(w.stages('fill.refused')).toHaveLength(1);
   });
 });
