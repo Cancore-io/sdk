@@ -55,9 +55,9 @@ describe('identityFor: who the filler is in a ticket', () => {
     });
   });
 
-  test('no fill key on the source chain: the destination key is paid there too', () => {
-    const identity = identityFor(order(137n, word(10n)), KEYS);
-    expect(identity?.repayTo).toBe(repayToFromEvm(DST_KEY));
+  test('BUG-1902 no fill key on the EVM source: no identity, since settle could never be sent there', () => {
+    expect(identityFor(order(137n, word(10n)), KEYS)).toBeUndefined();
+    expect(identityFor(order(137n, encodeCantonDestination('devnet')), KEYS)).toBeUndefined();
   });
 
   test('EVM to Canton: the source key runs the attempt, the delivery key is the zero address', () => {
