@@ -44,6 +44,7 @@ import {
   type TicketIssuedEvm,
 } from '@cancore/contracts';
 import { decodeEventLog, decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
+import { assertNever } from '../settlement/refusals';
 import { recoverRecordedSettle } from '../settlement/send-settle';
 import { ChainReadError } from '../chain/client';
 import { erc20Allowance } from '../chain/erc20';
@@ -922,7 +923,15 @@ export class Executor {
     if (found.kind === 'own') return this.included(t, txs.find((x) => x.hash === found.txHash) ?? { ...fill, hash: found.txHash }, found.receipt, found.depth, txs);
     if (found.kind === 'other' && !(await this.deepEnough(t, found.receipt, found.depth))) return false;
     this.options.logger.warn(`delivery: ${found.why}`, { orderHash: fill.orderHash, attempt: fill.attempt, chain: t.driver.chain, ...found.detail });
-    return found.kind === 'unseen' ? false : 'not-filled';
+    switch (found.kind) {
+      case 'unseen':
+        return false;
+      case 'other':
+      case 'lost':
+        return 'not-filled';
+      default:
+        return assertNever(found);
+    }
   }
 
   /**
