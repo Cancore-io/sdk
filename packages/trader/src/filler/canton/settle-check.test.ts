@@ -338,6 +338,7 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
 
   test.each<[string, Partial<ExerciseNode>]>([
     ['a choice acting as the party', { actingParties: [ME], signatories: [ATTACKER] }],
+    ['a choice acting as the party together with another', { actingParties: [ATTACKER, ME], signatories: [ATTACKER] }],
     ['a choice on a contract the party signs', { actingParties: [ATTACKER], signatories: [ME, ATTACKER] }],
     ['the public fetch of a registry entry other than the party’s', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00other-entry', actingParties: [ME], signatories: [OPERATOR, ME] }],
     ['the fetch of the party’s own entry under a package not named cancore-intent', { packageName: 'evil', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00en', actingParties: [ME], signatories: [OPERATOR, ME] }],
@@ -366,6 +367,17 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
     const tx = honest();
     (tx.nodes['3'] as ExerciseNode).children.push('40');
     Object.assign(tx.nodes, { '40': log });
+    expect(() => check(prepared(), [tx])).not.toThrow();
+  });
+
+  test('BUG-1906: a fresh holding of another owner spent in the same settle is not the party’s spent payout', () => {
+    const spendFee: TransactionNode = {
+      nodeId: '40', kind: 'exercise', contractId: 'h-11', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Holding:CnrxHolding`, choice: 'Archive',
+      chosenValue: v.record({}), actingParties: [ADMIN, OPERATOR, G], signatories: [ADMIN, OPERATOR, G], stakeholders: [ADMIN, OPERATOR, G], consuming: true, children: [],
+    };
+    const tx = honest();
+    (tx.nodes['3'] as ExerciseNode).children.push('40');
+    Object.assign(tx.nodes, { '40': spendFee });
     expect(() => check(prepared(), [tx])).not.toThrow();
   });
 
