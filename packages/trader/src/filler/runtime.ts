@@ -32,24 +32,31 @@ export const systemClock: Clock = {
   },
 };
 
-/** `clock` whose `cancelAll()` cancels every callback still pending: a stopped component leaves no timer behind. */
-export function trackedClock(clock: Clock): Clock & { cancelAll(): void } {
-  const pending = new Set<Cancel>();
+/**
+ * `clock` until `stop()`, which cancels every callback still pending and drops any scheduled after it: no timer of a
+ * stopped filler fires. A promise waiting on a cancelled callback never settles.
+ */
+export function stoppableClock(clock: Clock): Clock & { stop(): void } {
+  const pending = new Set<{ cancel: Cancel }>();
+  let stopped = false;
   return {
     now: () => clock.now(),
     schedule(delayMs, callback) {
-      const cancel = clock.schedule(delayMs, () => {
-        pending.delete(cancel);
+      if (stopped) return () => undefined;
+      const timer: { cancel: Cancel } = { cancel: () => undefined };
+      pending.add(timer);
+      timer.cancel = clock.schedule(delayMs, () => {
+        pending.delete(timer);
         callback();
       });
-      pending.add(cancel);
       return () => {
-        pending.delete(cancel);
-        cancel();
+        pending.delete(timer);
+        timer.cancel();
       };
     },
-    cancelAll() {
-      for (const cancel of pending) cancel();
+    stop() {
+      stopped = true;
+      for (const timer of pending) timer.cancel();
       pending.clear();
     },
   };

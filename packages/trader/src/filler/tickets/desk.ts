@@ -47,7 +47,7 @@ import type { EvmChainId } from '../chains';
 import type { EventSink, FillerEvent, FillerStage } from '../events';
 import { isFinalTicketRefusal, type Delivery, type FillerProtocolClient } from '../protocol/client';
 import type { TicketAction } from '../protocol/rest';
-import { trackedClock, type Clock, type Logger } from '../runtime';
+import type { Clock, Logger } from '../runtime';
 import type { FillSigner, QuoteSigner } from '../signer';
 import type { FillerStore, TicketRecord, TicketState } from '../store';
 import { GatewayError } from '../errors';
@@ -117,19 +117,8 @@ export class TicketDesk {
   /** The worker of each attempt this process is moving; `again` asks it for one more step. */
   private readonly busy = new Map<string, Promise<void>>();
   private readonly again = new Set<string>();
-  /** Send retries, cancelled by `stop()`. */
-  private readonly timers: ReturnType<typeof trackedClock>;
-  private stopped = false;
 
-  constructor(private readonly options: TicketDeskOptions) {
-    this.timers = trackedClock(options.clock);
-  }
-
-  /** No step runs and no message is sent again after this; unsent messages stay in the store for the next start. */
-  stop(): void {
-    this.stopped = true;
-    this.timers.cancelAll();
-  }
+  constructor(private readonly options: TicketDeskOptions) {}
 
   register(): void {
     const { protocol } = this.options;
@@ -244,7 +233,6 @@ export class TicketDesk {
    * Resolves when the worker is done.
    */
   work(orderHash: Hex, attempt: number): Promise<void> {
-    if (this.stopped) return Promise.resolve();
     const k = key(orderHash, attempt);
     const running = this.busy.get(k);
     if (running) {
@@ -486,7 +474,7 @@ export class TicketDesk {
       this.options.logger.warn(final ? 'tickets: refused by filler-gateway, not sent again' : 'tickets: not delivered to filler-gateway', { orderHash, attempt, action: out.action, error: String(error) });
       if (final) return void (await this.markSent(orderHash, attempt, out, true));
       const retryMs = Math.max(SEND_RETRY_MS, error instanceof GatewayError ? (error.retryAfterMs ?? 0) : 0);
-      if (!this.stopped && this.options.clock.now() + retryMs <= out.deadlineMs) this.timers.schedule(retryMs, () => void this.work(orderHash, attempt));
+      if (this.options.clock.now() + retryMs <= out.deadlineMs) this.options.clock.schedule(retryMs, () => void this.work(orderHash, attempt));
       return;
     }
     if (!(await this.markSent(orderHash, attempt, out, false))) return;

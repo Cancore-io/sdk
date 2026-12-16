@@ -186,6 +186,7 @@ export class FillerProtocolClient implements SessionListener {
    * repeated consent or receipt with the same ack (§6).
    */
   async submitTicket(request: TicketAction): Promise<void> {
+    if (this.stopped) throw new Error('filler-gateway: stopped, the ticket action is not sent');
     let ack: VerifiedFrame | undefined;
     try {
       ack = await this.requireRest().postTicket(request);

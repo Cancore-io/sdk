@@ -39,7 +39,7 @@ import { registriesProblem, type CantonTransferFactory } from './canton/factorie
 import { CantonOperations, type CantonPartySigner } from './canton/operations';
 import type { CantonLedger } from './ledger';
 import type { EvmRpcMap } from './rpc';
-import { silentLogger, systemClock, type Clock, type HttpFetch, type Logger, type WebSocketFactory } from './runtime';
+import { silentLogger, systemClock, stoppableClock, type Clock, type HttpFetch, type Logger, type WebSocketFactory } from './runtime';
 import type { FillSigner, QuoteSigner } from './signer';
 import type { FillerStore } from './store';
 
@@ -576,6 +576,8 @@ export function createFiller(config: FillerConfig): Filler {
   let ticketHook: TicketOfferHook | undefined;
   let starting: Promise<void> | undefined;
   let stopped = false;
+  // Tickets, delivery and settlement schedule on this clock, so stop() leaves none of their timers behind.
+  const timers = stoppableClock(clock);
   new QuoteDesk({
     cantonEnabled: Boolean(config.canton),
     fillerId: config.fillerId,
@@ -605,7 +607,7 @@ export function createFiller(config: FillerConfig): Filler {
     cantonEnabled: Boolean(config.canton),
     ...(config.canton ? { cantonSendGuardSec: config.canton.destination.sendGuardSec } : {}),
     messageSigner: config.quoteSigner,
-    clock,
+    clock: timers,
     logger,
     events,
     nextId,
@@ -623,7 +625,7 @@ export function createFiller(config: FillerConfig): Filler {
     ...(cantonParty ? { cantonParty } : {}),
     receipted: (orderHash, attempt) => tickets.receipted(orderHash, attempt),
     instanceId,
-    clock,
+    clock: timers,
     logger,
     events,
     ...(config.delivery ? { delivery: config.delivery } : {}),
@@ -640,7 +642,7 @@ export function createFiller(config: FillerConfig): Filler {
     protocol,
     fillerId: config.fillerId,
     instanceId,
-    clock,
+    clock: timers,
     logger,
     events,
     ...(config.settlement ? { settlement: config.settlement } : {}),
@@ -665,8 +667,8 @@ export function createFiller(config: FillerConfig): Filler {
       if (!reconfirmHook) throw new FillerConfigError('onReconfirm', 'register the hook before start()');
       if (!ticketHook) throw new FillerConfigError('onTicketOffer', 'register the hook before start()');
       if (!context.fetch) throw new FillerConfigError('fetch', 'no global fetch; pass an HttpFetch for the REST fallback');
+      if (stopped) throw new FillerStoppedError();
       starting ??= (async () => {
-        if (stopped) throw new FillerStoppedError();
         try {
           await probeFinalityTags(chains);
         } catch (error) {
@@ -684,9 +686,9 @@ export function createFiller(config: FillerConfig): Filler {
     },
     async stop() {
       stopped = true;
+      timers.stop();
       settler.stop();
       delivery.stop();
-      tickets.stop();
       await protocol.stop();
     },
     canton,

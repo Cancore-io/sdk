@@ -1123,6 +1123,7 @@ describe('BUG-1915: the lifecycle of createFiller()', () => {
     let releaseProbe!: () => void;
     const probe = new Promise<void>((resolve) => (releaseProbe = resolve));
     const dst: EvmRpc = {
+      label: 'held-probe',
       request: async <T,>(request: EvmRpcRequest): Promise<T> => {
         if (request.method === 'eth_getBlockByNumber' && request.params?.[0] === 'finalized') await probe;
         return w.dst.request<T>(request);
@@ -1161,13 +1162,31 @@ describe('BUG-1915: the lifecycle of createFiller()', () => {
     expect(clock.pending).toBe(0);
   });
 
-  test('BUG-1915 start() called again returns the same promise and adds no second sweep loop', async () => {
+  test('BUG-1915 start() called again adds no second sweep loop; after stop() it rejects FillerStoppedError and restarts nothing', async () => {
     const h = await harness();
     const timers = h.clock.pending;
     await h.filler.start();
     await h.filler.start();
     expect(h.clock.pending).toBe(timers);
     await h.filler.stop();
+    await expect(h.filler.start()).rejects.toBeInstanceOf(FillerStoppedError);
+    await settle();
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('BUG-1915 an offer the hook accepts only after stop() posts no intent', async () => {
+    let answer!: (decision: 'accept') => void;
+    const h = await harness({ hook: () => new Promise((resolve) => (answer = resolve)) });
+    h.socket.receive(h.gateway.frame(h.offerFrame()));
+    await settle();
+    expect(h.hookCalls).toHaveLength(1);
+    await h.filler.stop();
+    answer('accept');
+    await settle();
+    h.clock.advance(5_000);
+    await settle();
+    expect(h.sent('ticket.intent')).toEqual([]);
+    expect(h.clock.pending).toBe(0);
   });
 
   test('BUG-1915 stop() while the Settler and delivery sweeps run leaves no timer behind', async () => {

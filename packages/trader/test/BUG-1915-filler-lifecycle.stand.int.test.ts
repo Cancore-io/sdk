@@ -20,6 +20,7 @@ function watched() {
   const probe = new Promise<void>((resolve) => (releaseProbe = resolve));
   const counts = { rpc: 0, http: 0, sockets: 0 };
   const chain: EvmRpc = {
+    label: 'watched-anvil',
     request: async <T,>(request: EvmRpcRequest): Promise<T> => {
       counts.rpc++;
       if (request.method === 'eth_getBlockByNumber' && request.params?.[0] === 'finalized') await probe;
