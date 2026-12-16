@@ -422,7 +422,8 @@ describe("pr-gate", () => {
         template: TEMPLATE,
       });
       assert.deepEqual(res.violations, []);
-      assert.match(res.note, new RegExp(`Skipped pr-gate.*${author.replace("[", "\\[")}`));
+      assert.ok(res.note.includes("Skipped pr-gate"));
+      assert.ok(res.note.includes(author));
       assert.match(renderSummary(res.violations, res.warnings, res.note), /Skipped pr-gate/);
     }
   });
