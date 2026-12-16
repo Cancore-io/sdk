@@ -1600,6 +1600,10 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     expect(result).toEqual({ status: 'tracking', txHash: recorded.hash });
     expect(await fillOf(w)).toMatchObject({ state: 'pending', txRef: '' });
     expect(w.stages('fill.sent')).toHaveLength(0);
+    expect(await a.deliver(w.orderHash, 0)).toEqual({ status: 'tracking', txHash: recorded.hash });
+    await w.tick(TIMING.replaceAfterMs! + 1_000);
+    // r1 drives nothing on r2's nonce: no renewal, no replacement
+    expect((await w.store.nonces.listOpen(DST, KEY))[0]).toMatchObject({ owner: 'r2', expiresAtMs: record!.expiresAtMs, transactions: [{ hash: recorded.hash }] });
 
     const b = w.executor('r2');
     await b.start(); // resumes the attempt: the fill on the nonce journal is driven, not sent again
