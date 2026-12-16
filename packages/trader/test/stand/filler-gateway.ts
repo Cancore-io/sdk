@@ -360,6 +360,8 @@ export interface StandFillerOptions {
   maxMessageAgeMs?: number;
   /** The REST transport to filler-gateway; the global fetch by default. */
   fetch?: HttpFetch;
+  /** `openConfirmations` of the stand chain; 1 by default. */
+  openConfirmations?: number | 'safe' | 'finalized';
 }
 
 export interface StandFiller {
@@ -387,7 +389,7 @@ export function standFiller(options: StandFillerOptions = {}): StandFiller {
     quoteSigner: createTestTypedDataSigner(env('STAND_FILLER_MESSAGE_KEY') as Hex),
     fillSigners: { [chain]: createTestFillSigner(env('STAND_FILLER_EVM_KEY') as Hex) },
     rpc: { [chain]: options.rpc ?? [httpRpc(env('EVM_RPC_URL'))] },
-    chains: { [chain]: { router: standRouter(), openConfirmations: 1, maxHeadLagBlocks: 5, minTicketTtlSec: 60, requiredProofWindowSec: options.requiredProofWindowSec ?? proofWindowSec, sendGuardSec: 10, minGasWei: 0n, fillConfirmations: 1 } },
+    chains: { [chain]: { router: standRouter(), openConfirmations: options.openConfirmations ?? 1, maxHeadLagBlocks: 5, minTicketTtlSec: 60, requiredProofWindowSec: options.requiredProofWindowSec ?? proofWindowSec, sendGuardSec: 10, minGasWei: 0n, fillConfirmations: 1 } },
     tickets: { deltaIssueMs: 3_000 },
     canton: {
       party: env('STAND_FILLER_CANTON_PARTY'),
