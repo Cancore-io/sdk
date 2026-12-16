@@ -13,7 +13,7 @@ const SURFACE: Record<string, { module: Record<string, unknown>; names: string[]
     module: root,
     names: [
       'CANTON_DERIVATION_PATH', 'InvalidPrivateKeyError', 'KeyBindingError', 'LEGACY_WALLET_RECORD_VERSION', 'LOGIN_CHALLENGE_PREFIX',
-      'MNEMONIC_LANGUAGES', 'MemoryKeyStore', 'PBKDF2_HASH', 'PBKDF2_ITERATIONS', 'WALLET_PASSWORD_MIN_LENGTH', 'WALLET_RECORD_VERSION',
+      'MNEMONIC_LANGUAGES', 'MemoryKeyStore', 'PBKDF2_HASH', 'PBKDF2_ITERATIONS', 'PRF_OUTPUT_BYTES', 'WALLET_PASSWORD_MIN_LENGTH', 'WALLET_RECORD_VERSION',
       'WRAP_INFO', 'WrongPasswordError', 'assessWalletPassword', 'base64UrlToBuffer', 'binaryStringToBytes', 'bufferToBase64Url',
       'bytesToBinaryString', 'bytesToHex', 'cantonDerivationPath', 'cantonFingerprint', 'changeKeyPasswordWalletPassword',
       'createEd25519Signer', 'createPasskeySigningProvider', 'deriveCandidates', 'deriveKeyFromPassword', 'deriveRecordKeks',
