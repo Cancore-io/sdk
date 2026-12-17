@@ -992,12 +992,12 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw cannot(`insufficient balance — ${decimalOf(held.amount)} does not cover the fee, the send's network fee ${networkFee}` +
         `${debtUnits > 0n ? ` and fee debt ${debt.outstandingCc}` : ''}${need !== undefined ? ' and the trade leg' : ''}`);
     }
-    const party = await ownParty();
+    const party = heldToKey(await ownParty());
     let verified = false;
     // Omitted means CC, whichever alias the order names it by.
     await run('tokens.send', { receiverPartyId: party, amount: feeAmount }, false, async (legs) => {
       const read = legs.filter((l) => l.preparedTransaction).length;
-      if (read === 0 && allowUnverified) return;
+      if (read === 0 && allowUnverified === true) return;
       if (read !== legs.length) {
         throw new Error(read === 0
           ? 'the API returned the send without its transaction bytes, so it cannot be verified (allowUnverified signs it anyway)'
@@ -1219,7 +1219,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     if (!other?.partyId) throw new SettleError(`order ${order.id} does not name the counterparty's party`, swapId, order);
     return {
       swapId: swapId ?? '',
-      party,
+      party: heldToKey(party),
       maker: role === 'maker' ? party : other.partyId,
       taker: role === 'taker' ? party : other.partyId,
       ...(forWithdraw ? { pinnedAdmins: admins } : {}),
@@ -1376,6 +1376,8 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     let order = await swap.get(orderId);
     assertCantonOrder(order);
     const self = await me();
+    if (!self.partyId) throw new Error('the account has no party yet — run onboard()');
+    const party = heldToKey(self.partyId);
     if (order.status === 'open') {
       assertDvpOrder(order, 'was placed without dvp: true, so the venue would settle it as HTLC', 'Nothing was accepted.');
       // The ask is not the route: an off pair becomes HTLC. shortcut: the stand lists instruments, not pairs, so two listed instruments on an off pair still pass; check per pair once the API answers per pair.
@@ -1388,8 +1390,6 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     }
     // Accepted by this account (now, or on an earlier run): from here it is a trade, never called off.
     opts.onAccepted?.();
-    if (!self.partyId) throw new Error('the account has no party yet — run onboard()');
-    const party = self.partyId;
     order = await waitFor(() => swap.get(orderId), (o) => Boolean(o.swapId) || TERMINAL_ORDER_STATUSES.has(o.status), deadline, 'the maker to open the trade', null, opts.signal);
     const swapId = order.swapId;
     if (!swapId) throw new SettleError(`order ${orderId} is ${order.status}`, null, order);
@@ -1474,7 +1474,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw new SettleError(`swap ${swapId} is ${info.swap.status}: an allocation can only be withdrawn once the trade is dvp_expired`, swapId, info.swap);
     }
     const self = await me();
-    const party = self.partyId ?? (await ownParty());
+    const party = heldToKey(self.partyId ?? (await ownParty()));
     const result: Withdrawal = { swapId, withdrawn: [], gone: [], failed: [] };
     const locked = lockedLegs(info, party);
     if (locked.length === 0) return result;
@@ -1559,6 +1559,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     if (!partyId) throw new Error('the account has no party yet — run onboard()');
     return partyId;
   }
+  const heldToKey = (party: string): string => { if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records'); return party; };
 
   async function heldBalance(instrumentId: string) {
     const raw = await http.get<{ balance?: unknown; holdingsCount?: number }>(`/tokens/balance/${encodeURIComponent(await ownParty())}/${encodeURIComponent(instrumentId)}`);

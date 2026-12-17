@@ -3758,3 +3758,79 @@ describe('submit answered 202 pending (CAN-3679)', () => {
     expect(error).toMatchObject({ stage: 'submit' });
   });
 });
+
+describe('BUG-1922 a fee split and every DvP step sign only for the party of this account\'s key', () => {
+  const OTHER_KEY = `1220${'cd'.repeat(32)}`;
+  /** The venue, except that once `turn()` is called `/auth/me` names a party of another key under the same hint. */
+  function recordsForeignParty(api: ReturnType<typeof venue>) {
+    let foreign = false;
+    const fetchImpl: FetchLike = async (url, init) => {
+      const answer = await api.fetchImpl(url, init);
+      if (!foreign || init.method !== 'GET' || new URL(url).pathname !== '/auth/me') return answer;
+      const user = await answer.json() as { partyId: string };
+      return json({ ...user, partyId: `${user.partyId.split('::')[0]}::${OTHER_KEY}` });
+    };
+    return { fetchImpl, turn: () => { foreign = true; } };
+  }
+  const isForeign = (error: unknown) => {
+    expect(error).toBeInstanceOf(ForeignPartyError);
+    expect(error).toMatchObject({ when: 'records', partyId: expect.stringMatching(new RegExp(`::${OTHER_KEY}$`)) });
+  };
+
+  test.each([
+    ['read', { sendBytes: 'honest', twoHoldings: true }, undefined],
+    ['blind', { twoHoldings: true }, { allowUnverified: true }],
+  ] as const)('splitForFee (%s) sends nothing to a party that is not the key\'s', async (_, venueOptions, splitOptions) => {
+    const api = venue(venueOptions);
+    const foreign = recordsForeignParty(api);
+    const { taker } = await tradingPair(api, [1922, 1923], {}, { fetchImpl: foreign.fetchImpl });
+    foreign.turn();
+    isForeign(await taker.splitForFee('CC', '24.8756218905', splitOptions).catch((e: unknown) => e));
+    expect(api.asked).not.toContain('tokens.send');
+  });
+
+  test.each([
+    ["the string 'false'", 'false'],
+    ['the number 1', 1],
+  ])('allowUnverified given as %s is not a decision: a send without bytes is not signed', async (_, value) => {
+    const api = venue({ twoHoldings: true });
+    const { taker } = await tradingPair(api, [1924, 1925]);
+    await expect(taker.splitForFee('CC', '24.8756218905', { allowUnverified: value as unknown as boolean }))
+      .rejects.toThrow(/without its transaction bytes, so it cannot be verified/);
+    expect(api.log.filter((e) => e.type === 'tokens.send')).toEqual([]);
+  });
+
+  test('make() records no trade and signs no DvP step for a party that is not the key\'s', async () => {
+    const api = venue();
+    const foreign = recordsForeignParty(api);
+    const { maker, taker } = await tradingPair(api, [1926, 1927], { fetchImpl: foreign.fetchImpl });
+    await taker.swap.accept('o1');
+    foreign.turn();
+    isForeign(await maker.make('o1', { deadlineMs: 3_000 }).catch((e: unknown) => e));
+    expect(api.proposals).toEqual([]);
+    expect(dvpSteps(api)).toEqual([]);
+  });
+
+  test('take() does not take the order for a party that is not the key\'s', async () => {
+    const api = venue();
+    const foreign = recordsForeignParty(api);
+    const { taker } = await tradingPair(api, [1928, 1929], {}, { fetchImpl: foreign.fetchImpl });
+    foreign.turn();
+    isForeign(await taker.take('o1', { deadlineMs: 3_000 }).catch((e: unknown) => e));
+    expect(api.takes()).toBe(0);
+    expect(dvpSteps(api)).toEqual([]);
+  });
+
+  test('withdrawAllocation() signs no withdraw for a party that is not the key\'s', async () => {
+    const api = venue({ takerFundedThenExpired: 'stillLocked' });
+    const foreign = recordsForeignParty(api);
+    const { maker, taker } = await tradingPair(api, [1930, 1931], {}, { fetchImpl: foreign.fetchImpl });
+    await taker.swap.accept('o1');
+    const making = maker.make('o1', { deadlineMs: 3_000 }).catch((e: unknown) => e);
+    expect(await taker.take('o1', { autoSplitForFee: false }).catch((e: unknown) => e)).toMatchObject({ swapId: 's1', withdrawable: true });
+    await making;
+    foreign.turn();
+    isForeign(await taker.withdrawAllocation('s1').catch((e: unknown) => e));
+    expect(api.log.filter((e) => e.type === 'dvp:dvpWithdrawAllocation')).toEqual([]);
+  });
+});
