@@ -916,7 +916,7 @@ export class Executor {
     const chain = t.driver.chain;
     const validUntil = (t.validUntil ??= await this.validUntilOf(fill));
     const readers = this.options.chains.get(chain);
-    if (validUntil === undefined || !readers || this.options.clock.now() <= Number(validUntil) * 1000) return;
+    if (validUntil === undefined || !readers) return;
     const record = await this.options.store.withOrder(orderHash, (otx) => otx.getFill(attempt));
     if (record?.state !== 'confirmed' && record?.state !== 'failed') {
       const block = await provedUnfilledAfter(t.driver, readers.router, this.requiredFillDepth(chain), orderHash, validUntil);

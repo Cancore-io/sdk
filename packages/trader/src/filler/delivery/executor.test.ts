@@ -636,6 +636,46 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     executor.stop();
   });
 
+  /** A fill priced at the ceiling, then a base fee above it: every replacement and cancel is refused by the ceiling. */
+  async function cappedAtCeiling() {
+    const w = await world({ ttlS: 60, chain: { maxFeePerGasWei: 1_500_000_000n, fillConfirmations: 2 } });
+    const executor = w.executor();
+    await executor.start();
+    await executor.deliver(w.orderHash, 0);
+    w.dst.baseFeePerGas = 2_000_000_000n;
+    return { w, executor };
+  }
+
+  test('BUG-1710-03: with its cancel refused by the ceiling, the fill is failed at the first block fillConfirmations deep stamped after validUntil, never at one stamped validUntil', async () => {
+    const { w, executor } = await cappedAtCeiling();
+    await w.tick(15_000);
+    expect(w.stages('tx.capped')[0]!.detail).toMatchObject({ kind: 'fill', reason: 'ceiling' });
+    await w.tick(47_000);
+    // The head is past validUntil; the block fillConfirmations deep is stamped validUntil itself, where the router still takes the fill.
+    expect(w.dst.timestampOf(w.dst.head)).toBeGreaterThan(w.validUntil);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    await w.tick(1_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
+    expect(w.stages('fill.expired')).toHaveLength(1);
+    expect(w.dst.mempool.size).toBe(1);
+    executor.stop();
+  });
+
+  test('BUG-1710-04: a failing read in the expiry proof does not hold the nonce: the dropped fill is broadcast again', async () => {
+    const { w, executor } = await cappedAtCeiling();
+    await w.tick(15_000);
+    const driver = executor.driver(DST)!;
+    const rawBlock = driver.rawBlock.bind(driver);
+    // Only the proof reads a block by number here; the chain time (`latest`) stays readable.
+    jest.spyOn(driver, 'rawBlock').mockImplementation(async (at) => (typeof at === 'bigint' ? Promise.reject(new Error('rpc down')) : rawBlock(at)));
+    w.dst.mempool.clear();
+    await w.tick(3_000);
+    expect(w.dst.mempool.size).toBe(1);
+    expect(w.logger.entries.some((e) => e.message === 'delivery: expiry proof failed, the nonce is driven on')).toBe(true);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    executor.stop();
+  });
+
   /** A settle of this replica's on the fake chain, priced at the market now and tracked by the executor. */
   async function trackedSettle(w: Awaited<ReturnType<typeof world>>, executor: Executor) {
     const driver = executor.driver(DST)!;
