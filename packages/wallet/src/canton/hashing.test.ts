@@ -135,6 +135,7 @@ describe('hashing scheme V2, ported: the same bytes as @canton-network/core-tx-v
   });
 
   const rollback = (nodeId: string, children: string[]): DamlTransaction_Node => node(nodeId, { oneofKind: 'rollback', rollback: { children } });
+  const fetchLeaf = (nodeId: string): DamlTransaction_Node => ({ ...richTransaction().transaction!.nodes[2]!, nodeId });
   const withNodes = (roots: string[], nodes: DamlTransaction_Node[]): PreparedTransaction => {
     const tx = richTransaction();
     tx.transaction = { version: '2.1', roots, nodes, nodeSeeds: [] };
@@ -143,17 +144,18 @@ describe('hashing scheme V2, ported: the same bytes as @canton-network/core-tx-v
 
   test('a diamond of 30 levels (2^30 paths through 60 nodes) is refused at once, not walked path by path', () => {
     const depth = 30;
-    const level = (i: number) => (i + 1 < depth ? [`${i + 1}a`, `${i + 1}b`] : []);
-    const tx = withNodes(['0a'], Array.from({ length: depth }, (_, i) => [rollback(`${i}a`, level(i)), rollback(`${i}b`, level(i))]).flat());
+    const level = (i: number) => [`${2 * i + 2}`, `${2 * i + 3}`];
+    const pair = (i: number) => (i + 1 < depth ? [rollback(`${2 * i}`, level(i)), rollback(`${2 * i + 1}`, level(i))] : [fetchLeaf(`${2 * i}`), fetchLeaf(`${2 * i + 1}`)]);
+    const tx = withNodes(['0'], Array.from({ length: depth }, (_, i) => pair(i)).flat());
     const startedAt = performance.now();
-    expect(() => hashPreparedTransactionV2(tx)).toThrow(/node 29a is reached twice/);
+    expect(() => hashPreparedTransactionV2(tx)).toThrow(/node 58 is reached twice/);
     expect(performance.now() - startedAt).toBeLessThan(100);
   });
 
   test('a cycle, a child named twice, and a root that is also a node under a rollback or an exercise are refused', () => {
     expect(() => hashPreparedTransactionV2(withNodes(['0'], [rollback('0', ['1']), rollback('1', ['0'])]))).toThrow(/node 0 is reached twice/);
-    expect(() => hashPreparedTransactionV2(withNodes(['0'], [rollback('0', ['1', '1']), rollback('1', [])]))).toThrow(/node 1 is reached twice/);
-    expect(() => hashPreparedTransactionV2(withNodes(['0', '1'], [rollback('0', ['1']), rollback('1', [])]))).toThrow(/node 1 is reached twice/);
+    expect(() => hashPreparedTransactionV2(withNodes(['0'], [rollback('0', ['1', '1']), fetchLeaf('1')]))).toThrow(/node 1 is reached twice/);
+    expect(() => hashPreparedTransactionV2(withNodes(['0', '1'], [rollback('0', ['1']), fetchLeaf('1')]))).toThrow(/node 1 is reached twice/);
     const underExercise = richTransaction();
     underExercise.transaction!.roots = ['0', '4'];
     expect(() => hashPreparedTransactionV2(underExercise)).toThrow(/node 4 is reached twice/);
@@ -358,5 +360,43 @@ describe('the plain view of a decoded transaction', () => {
     const tx = richTransaction();
     tx.transaction!.nodes.push({ ...tx.transaction!.nodes[1]! });
     expect(() => transactionView(tx)).toThrow(/appears twice/);
+  });
+
+  // Each contract differs in its content, so only the contract id makes two of them one: the attack is X and X' under one id.
+  const disclosedUnder = (contractId: string, k: number) => {
+    const copy = structuredClone(richTransaction().metadata!.inputContracts[0]!);
+    if (copy.contract.oneofKind === 'v1')
+      Object.assign(copy.contract.v1, { contractId, packageName: `pkg-${k}`, templateId: { ...template, entityName: `T${k}` }, argument: v.int64(String(k)), signatories: [`s${k}::1220aa`], stakeholders: [`s${k}::1220aa`] });
+    return copy;
+  };
+  const idAt = (n: number) => n.toString(16).padStart(2, '0').repeat(34);
+  const copyPlacements: Array<[string, string[]]> = [];
+  for (let length = 2; length <= 5; length++)
+    for (let first = 0; first < length; first++)
+      for (let second = first + 1; second < length; second++) {
+        const ids = Array.from({ length }, (_, k) => idAt(0x10 + k));
+        ids[second] = ids[first]!;
+        copyPlacements.push([`${length} contracts, copies at ${first} and ${second}`, ids]);
+      }
+
+  test.each(copyPlacements)('BUG-1958: two disclosed contracts under one contract id are refused — %s', (_, ids) => {
+    const tx = richTransaction();
+    tx.metadata!.inputContracts = ids.map(disclosedUnder);
+    expect(() => transactionView(tx)).toThrow(/two disclosed contracts under one contract id/);
+  });
+
+  test('BUG-1958: disclosed contracts under different contract ids are read, even ids that differ only in the last byte', () => {
+    const [a, b] = [idAt(0x06), idAt(0x07)];
+    const nearA = `${a.slice(0, -2)}07`;
+    const tx = richTransaction();
+    tx.metadata!.inputContracts = [a, b, nearA].map(disclosedUnder);
+    expect(transactionView(tx).inputContracts.map((c) => c.contractId)).toEqual([a, b, nearA]);
+  });
+
+  test('BUG-1958: two disclosed contracts of an unknown version are refused for their version', () => {
+    const tx = richTransaction();
+    const unknown = { ...tx.metadata!.inputContracts[0]!, contract: { oneofKind: undefined } };
+    tx.metadata!.inputContracts = [unknown, unknown];
+    expect(() => transactionView(tx)).toThrow(/unsupported input contract version/);
   });
 });
