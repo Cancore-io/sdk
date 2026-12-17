@@ -6,8 +6,8 @@ import { FillerChains, hashFillProof, hashOrder, type ChainConfig, type OpenDept
 import { decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { ChainReadError } from '../chain/client';
 import { RouterReader } from '../chain/router';
-import { Executor } from '../delivery/executor';
-import { LeaseLostError } from '../delivery/transactions';
+import { DEFAULT_DELIVERY, Executor } from '../delivery/executor';
+import { LeaseLostError, TransactionDriver } from '../delivery/transactions';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { EvmRpcRequest } from '../rpc';
@@ -183,7 +183,7 @@ async function world(options: { refundAfterS?: number; proofWindowS?: bigint; fi
     nextSettler.register();
     return { executor: nextExecutor, settler: nextSettler };
   };
-  return { clock, src, router, store, order, orderHash, proof, digestOf, delivery, events, logger, executor, settler, handlers, ready, pulls, tick, push, settles, stages, settlement, attestation, refundAfter, repayTo, restart, signer };
+  return { clock, src, router, store, order, orderHash, proof, digestOf, delivery, events, logger, chains, executor, settler, handlers, ready, pulls, tick, push, settles, stages, settlement, attestation, refundAfter, repayTo, restart, signer };
 }
 
 const payee = (w: Awaited<ReturnType<typeof world>>) => w.src.token(INPUT).balances.get(`0x${w.repayTo.slice(26)}`) ?? 0n;
@@ -799,7 +799,9 @@ describe('write-ahead settlement recovery (CAN-1856 R2)', () => {
     w.executor.stop();
     const [record] = await w.store.nonces.listOpen(SRC, fillSigner.address);
     const tx = record!.transactions[0]!;
-    const driver = w.executor.driver(SRC)!;
+    // The executor is stopped (its tracker stays out of the way) and refuses to send: the recovery runs on a driver of its own.
+    const { feeBumpPercent, gasLimitMarginPercent, nonceLeaseTtlMs } = DEFAULT_DELIVERY;
+    const driver = new TransactionDriver({ chain: SRC, client: w.chains.get(SRC)!.client, signer: w.signer, store: w.store, owner: 'r1', leaseTtlMs: nonceLeaseTtlMs, fees: { feeBumpPercent, gasLimitMarginPercent }, logger: w.logger });
     const settle = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'settle');
     const [order, proof] = decodeParams(settle.inputs!, `0x${tx.data.slice(10)}`);
     const call = { to: tx.to, value: tx.value, data: encodeFunctionCall(settle, [order, proof, []]) };
