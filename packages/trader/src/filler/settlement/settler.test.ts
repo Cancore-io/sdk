@@ -672,6 +672,15 @@ describe('review sdk#66', () => {
     expect(await w.settlement()).toMatchObject({ state: 'confirmed', txHash: retry!.detail!.txHash });
   });
 
+  test.each(['{"proof":{},"signatures":[]}', '{"proof":{},"signatures":[{}],"refundAfter":"soon"}'])('BUG-1916: load() refuses a stored frame (%s) whose fields are malformed before any rule or BigInt reads them, so the next frame replaces it', async (raw) => {
+    const w = await world();
+    await w.store.withOrder(w.orderHash, (tx) => tx.putAttestations({ orderHash: w.orderHash, attempt: 0, channel: 'ws', raw: new TextEncoder().encode(raw), verified: false, receivedAtMs: w.clock.now() }));
+    await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'mismatch' });
+    expect(await w.attestation()).toMatchObject({ reason: expect.stringMatching(/does not parse.*proof\.orderHash is malformed/) });
+    await w.push(w.delivery({}, 'rest'));
+    expect(w.settles()).toHaveLength(1);
+  });
+
   test.each(['{not json', '{"type":"settle.attestations"}', '{"proof":null,"signatures":[]}', '[]'])('load(): a stored frame that does not parse (%s) gets a reason, so the next frame replaces it', async (raw) => {
     const w = await world();
     await w.store.withOrder(w.orderHash, (tx) => tx.putAttestations({ orderHash: w.orderHash, attempt: 0, channel: 'ws', raw: new TextEncoder().encode(raw), verified: false, receivedAtMs: w.clock.now() }));
