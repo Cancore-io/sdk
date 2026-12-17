@@ -1291,7 +1291,7 @@ describe('BUG-1921 a DvP step is read against the clock at signing, not when the
     return { fetchImpl, now: () => Date.now() - lagMs };
   }
 
-  test('maker and taker both sign their allocation after a six-minute wait, and the trade settles', async () => {
+  test('maker and taker both sign their allocation with the terms taken six minutes earlier, and the trade settles', async () => {
     const api = venue();
     const { maker, taker } = await tradingPair(api, [222, 223], lateCounterparty(api), lateCounterparty(api));
     const [made, taken] = await Promise.all([maker.make('o1'), taker.take('o1')]);
