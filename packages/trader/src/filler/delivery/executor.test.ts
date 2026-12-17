@@ -1,4 +1,4 @@
-import { FILL_TICKET_DOMAIN, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketIssuedEvm, type TicketJson } from '@cancore/contracts';
+import { FILL_TICKET_DOMAIN, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketJson } from '@cancore/contracts';
 import { CANCORE_ROUTER_ABI } from '@cancore/contracts';
 import { ChainClient, ChainReadError, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
@@ -1476,13 +1476,12 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
   async function journaledFill(w: World, attempt: number, window: Partial<Pick<TicketJson, 'validFrom' | 'validUntil'>> = {}) {
     const driver = new TransactionDriver({ chain: DST, client: w.chains.get(DST)!.client, signer: fillSigner, store: w.store, owner: 'r1', leaseTtlMs: 5_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger: w.logger });
     const lease = await driver.acquire();
-    const call = { ...GAS, ...fillCall(w, { ...w.ticket, attempt }) };
+    const call = { ...GAS, ...fillCall(w, { ...w.ticket, attempt, ...window }) };
     const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...call });
     const { hash } = decodeSignedTransaction(raw);
     expect(await w.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: w.orderHash, attempt, ...call, sentAtMs: w.clock.now() })).toBe(true);
     await w.store.withOrder(w.orderHash, async (tx) => {
-      const ticket = (await tx.getTicket(0))!;
-      await tx.putTicket({ ...ticket, attempt, state: 'receipted', issued: { ...ticket.issued!, ticket: { ...(ticket.issued as TicketIssuedEvm).ticket, attempt, ...window } } as never });
+      await tx.putTicket({ ...(await tx.getTicket(0))!, attempt, state: 'receipted' });
       await tx.putFill({ orderHash: w.orderHash, attempt, chain: DST, txRef: hash, amount: '100', state: 'sent', nonce: lease.nonce.toString(), sentAtMs: w.clock.now(), updatedAtMs: w.clock.now() });
     });
     return { driver, lease, hash, raw };

@@ -756,12 +756,11 @@ live('Executor against the stand router (make intent-genesis)', () => {
   async function fillNonceTaken(s: Scenario, owner: string, attempt: number, { node = rpc, taker = 'transfer', window = {} }: { node?: EvmRpc; taker?: 'transfer' | 'fill'; window?: Partial<Pick<typeof s.ticket, 'validFrom' | 'validUntil'>> } = {}) {
     const driver = driverFor(s, owner);
     const lease = await driver.acquire();
-    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), { ...s.ticket, attempt }, s.ticketSig]);
+    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), { ...s.ticket, attempt, ...window }, s.ticketSig]);
     const call = { ...transferToSelf(lease.nonce), to: router, data, gasLimit: 200_000n };
     const { hash } = await journal(s, lease, call, { kind: 'fill', orderHash: s.orderHash, attempt });
     await s.store.withOrder(s.orderHash, async (tx) => {
-      const ticket = (await tx.getTicket(0))!;
-      await tx.putTicket({ ...ticket, attempt, state: 'receipted', issued: { ...ticket.issued!, ticket: { ...s.ticket, attempt, ...window } } as never });
+      await tx.putTicket({ ...(await tx.getTicket(0))!, attempt, state: 'receipted' });
       await tx.putFill({ orderHash: s.orderHash, attempt, chain, txRef: hash, amount: s.order.minReceived, state: 'sent', nonce: lease.nonce.toString(), sentAtMs: s.clock.now(), updatedAtMs: s.clock.now() });
     });
     const { nonce, ...fields } = taker === 'fill' ? { ...call, gasLimit: 250_000n, maxFeePerGas: 60n * GWEI } : transferToSelf(lease.nonce, 60n * GWEI);
