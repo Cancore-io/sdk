@@ -1,5 +1,6 @@
 import type { Hex } from '@cancore/contracts';
 import { createFakeFetch, createFakeGatewayLogin, createRecordingLogger, createTestGatewaySigner, createTestTypedDataSigner, FakeClock, type FakeAnswer } from '../testing';
+import { systemClock, type Clock } from '../runtime';
 import { createSealer } from './envelope';
 import { GatewayRest, TICKET_POST_TIMEOUT_MS, TOKEN_MARGIN_MS } from './rest';
 import { DEFAULT_LOGIN_TIMEOUT_MS } from './session';
@@ -14,8 +15,7 @@ const settle = async () => {
   for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
-function harness(loginTimeoutMs?: number) {
-  const clock = new FakeClock();
+function harness<C extends Clock = FakeClock>(loginTimeoutMs?: number, clock: C = new FakeClock() as Clock as C) {
   const gateway = createTestGatewaySigner(GATEWAY_KEY, clock);
   const login = createFakeGatewayLogin(gateway, { fillerId: FILLER, clock, tokenTtlMs: TOKEN_TTL_MS });
   const http = createFakeFetch({ ...login.routes, [`POST /v1/filler/tickets/${ORDER_HASH}/1/receipt`]: () => ({ status: 200, body: {} }) });
@@ -37,7 +37,7 @@ function harness(loginTimeoutMs?: number) {
 }
 
 /** Token held and near expiry, as on a filler whose WebSocket stays `ready` for longer than the token lives. */
-async function expiringToken(h: ReturnType<typeof harness>): Promise<void> {
+async function expiringToken(h: ReturnType<typeof harness<FakeClock>>): Promise<void> {
   expect((await h.rest.validToken()).token).toBe('tok-1');
   h.clock.advance(TOKEN_TTL_MS - TOKEN_MARGIN_MS);
 }
@@ -157,4 +157,12 @@ test('BUG-1913: the second login after a 401 is also bounded for ticket POST', a
   auth.release(0);
   await settle();
   expect(h.http.requests.filter((r) => r.url.includes('/tickets/'))).toHaveLength(1);
+});
+
+test('BUG-1913: an unbounded read on the system clock waits for a slow login instead of failing at once', async () => {
+  const h = harness(undefined, systemClock);
+  h.http.routes['GET /v1/filler/tickets'] = () => ({ status: 200, body: { items: [] } });
+  const answer = h.login.routes['POST /v1/filler/auth']!;
+  h.http.routes['POST /v1/filler/auth'] = (request) => new Promise<FakeAnswer>((resolve) => setTimeout(() => resolve(answer(request) as FakeAnswer), 100));
+  await expect(h.rest.listTickets()).resolves.toEqual([]);
 });
