@@ -1,5 +1,13 @@
 # Changelog — `@cancore/client`
 
+## Unreleased
+
+### Fixed
+
+- `serve()` keeps its `stop()` promise: a loop started on an already aborted `signal` runs no poll, `stop()` resolves only
+  after the poll in flight ends, the poll reads and signs nothing once stopped (no further `acceptIncoming` transfer is
+  signed, no event follows the resolved `stop()`), and `stop()` takes its listener off the caller's `signal` (BUG-1923).
+
 ## 0.13.4
 
 ### Fixed

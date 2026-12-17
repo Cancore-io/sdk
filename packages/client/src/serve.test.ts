@@ -1,5 +1,5 @@
 import { DONE_LIMIT, serve, type ServeEvent, type SettleRun } from './serve';
-import type { SelfCustodyAccount, Settled, SettleOptions, Withdrawal } from './selfcustody';
+import type { IncomingTransfer, SelfCustodyAccount, Settled, SettleOptions, Withdrawal } from './selfcustody';
 import type { Order } from './swap';
 
 /**
@@ -617,4 +617,88 @@ test('a refusal after an earlier accept with an unknown outcome keeps the take i
   expect(handle.untake('twice')).toBe(false);
   expect(handle.mayBeTrade('twice')).toBe(true);
   await handle.stop();
+});
+
+describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, and it waits for the poll in flight', () => {
+  const transfer = (transferId: string) => ({ transferId, executeBefore: '' }) as unknown as IncomingTransfer;
+
+  test('an already aborted signal runs no poll: no read, no incoming accept', async () => {
+    const reads: string[] = [];
+    const { acct } = account([order('a')], async (id) => settledOf(id));
+    Object.assign(acct.swap, { listMine: async () => (reads.push('listMine'), { items: [], page: 1, pageSize: 100, total: 0 }) });
+    Object.assign(acct, { acceptIncoming: async () => (reads.push('acceptIncoming'), { accepted: [], failed: [] }) });
+    const events: ServeEvent[] = [];
+    const handle = serve(acct, { reconcileMs: 5, acceptIncoming: true, signal: AbortSignal.abort(), onEvent: (e) => events.push(e) }, noneLocked);
+    await handle.stop();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(reads).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  test('stop() during the poll’s reads waits for that poll, which then accepts no incoming transfer', async () => {
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => (release = resolve));
+    let listing = false;
+    const accepts: string[] = [];
+    const { acct } = account([], async (id) => settledOf(id));
+    Object.assign(acct.swap, { listMine: async () => {
+      listing = true;
+      await reading;
+      return { items: [], page: 1, pageSize: 100, total: 0 };
+    } });
+    Object.assign(acct, { acceptIncoming: async () => (accepts.push('called'), { accepted: [transfer('t1')], failed: [] }) });
+    const events: ServeEvent[] = [];
+    const handle = serve(acct, { reconcileMs: 5, acceptIncoming: true, onEvent: (e) => events.push(e) }, noneLocked);
+    await until(() => listing);
+
+    let stopped = false;
+    const stopping = handle.stop().then(() => (stopped = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(accepts).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  test('stop() in the middle of acceptIncoming signs no further transfer, and resolves only after the call', async () => {
+    const signed: string[] = [];
+    let handle!: ReturnType<typeof serve>;
+    let stopping: Promise<void> | undefined;
+    let stopped = false;
+    let stoppedBeforeCallEnded: boolean | undefined;
+    const { acct } = account([], async (id) => settledOf(id));
+    Object.assign(acct, { acceptIncoming: async (wanted: (t: IncomingTransfer) => boolean) => {
+      const accepted: IncomingTransfer[] = [];
+      for (const t of [transfer('t1'), transfer('t2')]) {
+        if (!wanted(t)) continue;
+        signed.push(t.transferId);
+        accepted.push(t);
+        stopping ??= handle.stop().then(() => void (stopped = true));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      stoppedBeforeCallEnded = stopped;
+      return { accepted, failed: [] };
+    } });
+    const events: ServeEvent[] = [];
+    handle = serve(acct, { reconcileMs: 5, acceptIncoming: () => true, onEvent: (e) => events.push(e) }, noneLocked);
+    await until(() => stopping !== undefined);
+    await stopping;
+    expect(signed).toEqual(['t1']);
+    expect(stoppedBeforeCallEnded).toBe(false);
+    // What was signed before the stop is still reported, before stop() resolves.
+    expect(events).toEqual([{ type: 'accepted', transfer: transfer('t1') }]);
+  });
+
+  test('stop() takes its listener off the caller’s signal', async () => {
+    const controller = new AbortController();
+    const added = jest.spyOn(controller.signal, 'addEventListener');
+    const removed = jest.spyOn(controller.signal, 'removeEventListener');
+    const { acct } = account([], async (id) => settledOf(id));
+    const handle = serve(acct, { reconcileMs: 3_600_000, signal: controller.signal }, noneLocked);
+    await handle.stop();
+    expect(added).toHaveBeenCalledTimes(1);
+    expect(removed).toHaveBeenCalledWith('abort', added.mock.calls[0]![1]);
+  });
 });

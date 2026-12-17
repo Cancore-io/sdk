@@ -90,7 +90,7 @@ export interface ServeHandle {
    */
   mayBeTrade(orderId: string): boolean;
   /**
-   * Stop: nothing new is started or signed from here on; resolves once the handlers in flight are done — a
+   * Stop: nothing new is started or signed from here on; resolves once the poll and the handlers in flight are done — a
    * step already being signed is finished, a wait ends within one poll interval (`pollMs`, 5 s by default).
    */
   stop(): Promise<void>;
@@ -277,7 +277,7 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
   let olderPage = 2;
   async function reconcile(): Promise<void> {
     for (const statusFilter of IN_FLIGHT) {
-      for (let page = 1; ; page++) {
+      for (let page = 1; !stopper.signal.aborted; page++) {
         const { items, total } = await acct.swap.listMine({ statusFilter, page, pageSize: PAGE });
         for (const order of items) kick(order.id);
         if (items.length < PAGE || page * PAGE >= total) break;
@@ -286,6 +286,7 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
     // dvp_expired is terminal: a swap withdrawn long ago stays listed, so the newest page alone would fill up
     // with finished ones. Each poll reads the newest page and one older page in turn, wrapping at the end, so
     // every expired swap is looked at again within (expired / 100) polls; `done` skips those already clean.
+    if (stopper.signal.aborted) return;
     const newest = await acct.listSwaps({ status: 'dvp_expired', pageSize: PAGE });
     let older: HtlcSwap[] = [];
     if (newest.length === PAGE) {
@@ -294,22 +295,26 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
     }
     for (const swap of [...newest, ...older]) if (swap.orderId) kick(swap.orderId, true);
     for (const orderId of toTake) if (!refused.has(orderId)) kick(orderId);
-    if (acceptIncoming) {
-      const { accepted, failed } = await acct.acceptIncoming(typeof acceptIncoming === 'function' ? acceptIncoming : undefined);
+    if (acceptIncoming && !stopper.signal.aborted) {
+      // Asked right before each accept is signed: a stop() mid-call signs no further transfer.
+      const wanted = (transfer: IncomingTransfer) => !stopper.signal.aborted && (typeof acceptIncoming !== 'function' || acceptIncoming(transfer));
+      const { accepted, failed } = await acct.acceptIncoming(wanted);
       for (const transfer of accepted) emit({ type: 'accepted', transfer });
       for (const { transfer, error } of failed) emit({ type: 'error', swapId: transfer.swapContext?.swapId ?? null, error });
     }
   }
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let ticking: Promise<void> | undefined;
   async function tick(): Promise<void> {
+    if (stopper.signal.aborted) return;
     self = undefined; // `/auth/me` once per poll: a changed party is seen within one tick
     try {
       await reconcile();
     } catch (error) {
       if (!stopper.signal.aborted) emit({ type: 'error', error });
     }
-    if (!stopper.signal.aborted) timer = setTimeout(() => void tick(), reconcileMs);
+    if (!stopper.signal.aborted) timer = setTimeout(() => void (ticking = tick()), reconcileMs);
   }
 
   const onOrder = (payload: unknown) => {
@@ -333,15 +338,17 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
       clearTimeout(timer);
       socket?.off(ORDER_UPDATED_EVENT, onOrder);
       socket?.off(SWAP_UPDATED_EVENT, onSwap);
+      options.signal?.removeEventListener('abort', onAbort);
       again.clear();
-      await Promise.allSettled([...active.values()]);
+      await Promise.allSettled([ticking, ...active.values()]);
     })();
     return stopped;
   }
+  const onAbort = () => void stop();
   if (options.signal?.aborted) void stop();
-  else options.signal?.addEventListener('abort', () => void stop(), { once: true });
+  else options.signal?.addEventListener('abort', onAbort, { once: true });
 
-  void tick();
+  ticking = tick();
   return {
     take(orderId) {
       refused.delete(orderId);
