@@ -32,7 +32,7 @@ import {
   InMemoryFillerStore,
   type FakeSocket,
 } from '../testing';
-import { FillerProtocolClient, isFinalTicketRefusal, type Delivery } from './client';
+import { FillerProtocolClient, isFinalTicketRefusal, TICKET_PULL_TIMEOUT_MS, type Delivery } from './client';
 import { createSealer } from './envelope';
 import { keccakHex } from './frames';
 import { GatewayRest, TICKET_POST_TIMEOUT_MS } from './rest';
@@ -1294,5 +1294,68 @@ describe('createFrameIds', () => {
     expect(new Set(ids).size).toBe(3);
     for (const id of ids) expect(id.length).toBeLessThanOrEqual(64);
     expect(createFrameIds('x'.repeat(200), 1)().length).toBeLessThanOrEqual(64);
+  });
+});
+
+describe('BUG-1975 a ticket pull filler-gateway never answers', () => {
+  /** `GET /v1/filler/tickets?status=OFFERED` never answers; returns how many were sent. */
+  const hangOffered = (h: ReturnType<typeof harness>) => {
+    let sent = 0;
+    h.http.routes['GET /v1/filler/tickets'] = (request) => {
+      if (new URL(request.url).searchParams.get('status') !== 'OFFERED') return { status: 200, body: { items: [], nextCursor: null } };
+      sent++;
+      return new Promise(() => undefined);
+    };
+    return () => sent;
+  };
+
+  test('BUG-1975-01: is given up after TICKET_PULL_TIMEOUT_MS, and the next sync pulls afresh', async () => {
+    const h = harness();
+    const sent = hangOffered(h);
+    void h.client.syncTickets();
+    await settle();
+    h.clock.advance(TICKET_PULL_TIMEOUT_MS - 1);
+    await settle();
+    void h.client.syncTickets();
+    await settle();
+    expect(sent()).toBe(1);
+
+    h.clock.advance(1);
+    await settle();
+    void h.client.syncTickets();
+    await settle();
+    expect(sent()).toBe(2);
+    expect(h.logger.entries).toContainEqual(expect.objectContaining({ level: 'warn', message: 'filler-gateway REST: ticket pull failed', fields: { error: `no answer within ${TICKET_PULL_TIMEOUT_MS} ms` } }));
+  });
+
+  test('BUG-1975-02: the poll while down goes on past it', async () => {
+    const h = harness({ heartbeatIntervalMs: 600_000 });
+    void h.client.start();
+    const socket = await h.login();
+    const sent = hangOffered(h);
+    socket.drop(4003, 'suspended');
+    h.clock.advance(0);
+    await settle();
+    expect(sent()).toBe(1);
+
+    h.clock.advance(TICKET_PULL_TIMEOUT_MS);
+    await settle();
+    h.clock.advance(2_000);
+    await settle();
+    expect(sent()).toBe(2);
+  });
+
+  test('BUG-1975-03: stop() does not wait on it for longer than TICKET_PULL_TIMEOUT_MS', async () => {
+    const h = harness();
+    hangOffered(h);
+    void h.client.syncTickets();
+    await settle();
+    let stopped = false;
+    void h.client.stop().then(() => (stopped = true));
+    await settle();
+    expect(stopped).toBe(false);
+    h.clock.advance(TICKET_PULL_TIMEOUT_MS);
+    await settle();
+    expect(stopped).toBe(true);
   });
 });

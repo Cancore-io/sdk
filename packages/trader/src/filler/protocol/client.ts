@@ -83,6 +83,13 @@ const FINAL_TICKET_REFUSALS: ReadonlySet<string> = new Set([
  */
 export const isFinalTicketRefusal = (error: unknown): boolean => error instanceof GatewayError && FINAL_TICKET_REFUSALS.has(error.code);
 
+/**
+ * Bounds one ticket pull: a `GET /v1/filler/tickets` filler-gateway never
+ * answers would otherwise hold every later pull — the poll while down, the
+ * pull after a reconnect — and `stop()`. Longer than a bounded REST login.
+ */
+export const TICKET_PULL_TIMEOUT_MS = 30_000;
+
 export class FillerProtocolClient implements SessionListener {
   private readonly handlers = new Map<string, FrameHandler>();
   private readonly errorListeners: Array<(error: GatewayError) => void> = [];
@@ -214,20 +221,31 @@ export class FillerProtocolClient implements SessionListener {
     return this.requireRest().getAttestations(orderHash);
   }
 
-  /** Pulls `GET /v1/filler/tickets` (both statuses) and handles every item. One pull at a time. */
+  /** Pulls `GET /v1/filler/tickets` (both statuses) and handles every item. One pull at a time, given up after `TICKET_PULL_TIMEOUT_MS`. */
   syncTickets(): Promise<void> {
-    this.syncing ??= (async () => {
-      try {
-        for (const status of ['OFFERED', 'ISSUED'] as const) {
-          for (const item of await this.requireRest().listTickets(status)) await this.ingest(item, 'rest');
-        }
-      } catch (error) {
-        this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });
-      } finally {
-        this.syncing = undefined;
-      }
-    })();
+    if (this.syncing) return this.syncing;
+    const pull = this.pullTickets();
+    this.syncing = new Promise<void>((resolve) => {
+      const cancel = this.options.clock.schedule(TICKET_PULL_TIMEOUT_MS, () => {
+        this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: `no answer within ${TICKET_PULL_TIMEOUT_MS} ms` });
+        resolve();
+      });
+      void pull.finally(() => {
+        cancel();
+        resolve();
+      });
+    }).finally(() => (this.syncing = undefined));
     return this.syncing;
+  }
+
+  private async pullTickets(): Promise<void> {
+    try {
+      for (const status of ['OFFERED', 'ISSUED'] as const) {
+        for (const item of await this.requireRest().listTickets(status)) await this.ingest(item, 'rest');
+      }
+    } catch (error) {
+      this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });
+    }
   }
 
   // -- SessionListener -------------------------------------------------------
