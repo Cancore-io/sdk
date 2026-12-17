@@ -340,6 +340,8 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
     ['a choice acting as the party', { actingParties: [ME], signatories: [ATTACKER] }],
     ['a choice acting as the party together with another', { actingParties: [ATTACKER, ME], signatories: [ATTACKER] }],
     ['a choice on a contract the party signs', { actingParties: [ATTACKER], signatories: [ME, ATTACKER] }],
+    ['a consuming choice acting as the party together with another', { actingParties: [ATTACKER, ME], signatories: [ATTACKER], consuming: true }],
+    ['a choice on a contract the party signs after another', { actingParties: [ATTACKER], signatories: [ATTACKER, ME] }],
     ['the public fetch of a registry entry other than the party’s', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00other-entry', actingParties: [ME], signatories: [OPERATOR, ME] }],
     ['the fetch of the party’s own entry under a package not named cancore-intent', { packageName: 'evil', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_PublicFetch', contractId: '00en', actingParties: [ME], signatories: [OPERATOR, ME] }],
     ['a cancore-intent choice on the party’s own entry other than its fetch', { packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.FillerRegistry:FillerRegistryEntry`, choice: 'FillerRegistryEntry_Deactivate', contractId: '00en', actingParties: [ME], signatories: [OPERATOR, ME] }],
@@ -370,6 +372,14 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
     expect(() => check(prepared(), [tx])).not.toThrow();
   });
 
+  test('BUG-1906: the fresh payout consumed under the batch by another party, by a choice other than Archive, is not credited', () => {
+    const expire: TransactionNode = { ...(spendPayout as ExerciseNode), choice: 'Holding_Expire', actingParties: [ADMIN], signatories: [ADMIN, G] };
+    const tx = honest();
+    (tx.nodes['3'] as ExerciseNode).children.push('41');
+    Object.assign(tx.nodes, { '41': expire });
+    refused(() => check(prepared(), [tx]), /spends h-10, a holding it credits the party/);
+  });
+
   test('BUG-1906: a fresh holding of another owner spent in the same settle is not the party’s spent payout', () => {
     const spendFee: TransactionNode = {
       nodeId: '40', kind: 'exercise', contractId: 'h-11', packageName: 'cnrx-registry', templateId: `${REG_PKG}:Cnrx.Holding:CnrxHolding`, choice: 'Archive',
@@ -384,10 +394,11 @@ describe('intent.settle: the party’s authority reaches only its entry’s fetc
   test('BUG-1906: the party’s authority in a choice below a choice that does not carry it is still found', () => {
     const outer: TransactionNode = {
       nodeId: '40', kind: 'exercise', contractId: '00book', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.SwapIntent:FillBook`, choice: 'FillBook_RecordWithCutoff',
-      chosenValue: v.record({}), actingParties: [OPERATOR], signatories: [OPERATOR], stakeholders: [OPERATOR], consuming: true, children: ['41'],
+      chosenValue: v.record({}), actingParties: [OPERATOR], signatories: [OPERATOR], stakeholders: [OPERATOR], consuming: true, children: ['42', '41'],
     };
+    const read: TransactionNode = { nodeId: '42', kind: 'fetch', contractId: '00book', packageName: 'cancore-intent', templateId: `${INTENT_PKG}:Intent.SwapIntent:FillBook`, actingParties: [OPERATOR], signatories: [OPERATOR], stakeholders: [OPERATOR] };
     const evil: TransactionNode = { nodeId: '41', kind: 'create', contractId: '00evil', packageName: 'evil', templateId: `${'ee'.repeat(32)}:Evil:FullControl`, argument: v.record({}), signatories: [ME], stakeholders: [ME] };
-    refused(() => check(prepared(), [after(outer, evil)]), /makes the party sign Evil:FullControl/);
+    refused(() => check(prepared(), [after(outer, read, evil)]), /makes the party sign Evil:FullControl/);
   });
 
   test('BUG-1906: a root of a package not named cancore-intent is refused', () => {
