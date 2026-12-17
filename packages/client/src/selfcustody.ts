@@ -818,6 +818,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * The check a token ceremony passes before the key signs it (CAN-2249): every leg came with its
    * bytes and `verify` holds — or the caller said `allowUnverified`, and then nothing is read.
    */
+  const heldToKey = (party: string): string => { if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records'); return party; };
   const reading = (
     operation: TokenOperation, call: TokenCallOptions | undefined,
     verify: (legs: Array<PreparedToSign & { kind: string }>, pins: ReturnType<typeof ccPins>, party: string) => Promise<void>,
@@ -828,8 +829,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw new UnverifiedTransactionError(operation, 'the API returned it without its transaction bytes, so it cannot be read (allowUnverified signs it anyway)');
     }
     // The party the legs are held to is the API's answer; the key signs only for its own, so it is held to the key first.
-    const party = await ownParty();
-    if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records');
+    const party = heldToKey(await ownParty());
     await verify(legs.map((l) => ({ kind: l.kind, preparedTransactionHash: l.hash, preparedTransaction: l.preparedTransaction })), ccPins(), party);
   };
 
@@ -968,8 +968,9 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     const cannot = (why: string) => new SettleError(`cannot split ${feeAmount} ${tokenId} for the platform fee: ${why}`, null);
     const ceiling = units(options.maxSplitCost ?? DEFAULT_MAX_SPLIT_COST);
     if (ceiling < 0n) throw new RangeError(`maxSplitCost must be a decimal of at most ten places, got ${options.maxSplitCost}`);
+    const party = heldToKey(await ownParty());
     const [held, quote, debt] = await Promise.all([
-      heldBalance(tokenId),
+      heldBalance(tokenId, party),
       http.get<{ networkFee?: number }>('/tokens/transfer/estimate-fee', { instrumentId: tokenId, amount: feeAmount }),
       // The API collects the account's fee debt on the same fee leg (CAN-538): it is part of the cost.
       http.get<{ outstandingCc?: string }>('/tokens/fee-debt'),
@@ -992,7 +993,6 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw cannot(`insufficient balance — ${decimalOf(held.amount)} does not cover the fee, the send's network fee ${networkFee}` +
         `${debtUnits > 0n ? ` and fee debt ${debt.outstandingCc}` : ''}${need !== undefined ? ' and the trade leg' : ''}`);
     }
-    const party = heldToKey(await ownParty());
     let verified = false;
     // Omitted means CC, whichever alias the order names it by.
     await run('tokens.send', { receiverPartyId: party, amount: feeAmount }, false, async (legs) => {
@@ -1191,6 +1191,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * to it before the key signs.
    */
   async function dvpTerms(order: Order, swapId: string | null, party: string, role: 'maker' | 'taker', forWithdraw = false): Promise<DvpTerms> {
+    heldToKey(party);
     // A withdraw names the instruments by the order and takes each one's admin from the allocation itself, held to
     // the SDK's pinned list: the stand's current instrument list is not part of it, so a pair switched off after
     // the trade cannot keep an allocation locked.
@@ -1219,7 +1220,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     if (!other?.partyId) throw new SettleError(`order ${order.id} does not name the counterparty's party`, swapId, order);
     return {
       swapId: swapId ?? '',
-      party: heldToKey(party),
+      party,
       maker: role === 'maker' ? party : other.partyId,
       taker: role === 'taker' ? party : other.partyId,
       ...(forWithdraw ? { pinnedAdmins: admins } : {}),
@@ -1530,7 +1531,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     // The party the account has is the address its owner funds and the one this key must control.
     // Held to the key on every call — a party made just now, earlier, or by another client — and
     // before the preapproval: nothing is set up for a party that is not this key's.
-    if (!isPartyOfKey(session.publicKey, user.partyId)) throw new ForeignPartyError(user.partyId, 'records');
+    heldToKey(user.partyId);
     await enablePreapproval(call);
     return user;
   }
@@ -1559,10 +1560,9 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     if (!partyId) throw new Error('the account has no party yet — run onboard()');
     return partyId;
   }
-  const heldToKey = (party: string): string => { if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records'); return party; };
 
-  async function heldBalance(instrumentId: string) {
-    const raw = await http.get<{ balance?: unknown; holdingsCount?: number }>(`/tokens/balance/${encodeURIComponent(await ownParty())}/${encodeURIComponent(instrumentId)}`);
+  async function heldBalance(instrumentId: string, party?: string) {
+    const raw = await http.get<{ balance?: unknown; holdingsCount?: number }>(`/tokens/balance/${encodeURIComponent(party ?? (await ownParty()))}/${encodeURIComponent(instrumentId)}`);
     const amount = units(decimal(raw.balance));
     const malformed = amount < 0n ? `the API's ${instrumentId} balance ${String(raw.balance)} is not a non-negative decimal of at most ten places` : null;
     return { raw, amount, malformed };

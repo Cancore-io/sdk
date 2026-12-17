@@ -3821,7 +3821,7 @@ describe('BUG-1922 a fee split and every DvP step sign only for the party of thi
     expect(dvpSteps(api)).toEqual([]);
   });
 
-  test('withdrawAllocation() signs no withdraw for a party that is not the key\'s', async () => {
+  test('withdrawAllocation() is refused before it reads the legs of a party that is not the key\'s', async () => {
     const api = venue({ takerFundedThenExpired: 'stillLocked' });
     const foreign = recordsForeignParty(api);
     const { maker, taker } = await tradingPair(api, [1930, 1931], {}, { fetchImpl: foreign.fetchImpl });
