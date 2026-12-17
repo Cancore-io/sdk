@@ -57,7 +57,7 @@ import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
 import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '../tickets/terms';
 import { CantonDelivery, isSignedClaim } from './canton';
-import { FILLED, FILLED_TOPIC, locateFill } from './filled';
+import { FILLED, FILLED_TOPIC, locateFill, type FillTrack, type TicketWindow } from './filled';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
@@ -169,15 +169,13 @@ const SPENT_TICKS = 3;
 const tokenOf = (asset: string): Hex | undefined => (/^0x0{24}[0-9a-fA-F]{40}$/.test(asset) ? (`0x${asset.slice(26).toLowerCase()}` as Hex) : undefined);
 
 /** One in-flight nonce this replica drives. */
-interface Tracker {
+interface Tracker extends FillTrack {
   lease: NonceLease;
   driver: TransactionDriver;
   /** Block hash of the inclusion seen last tick; a later tick without it is a reorg. */
   includedIn?: Hex;
   /** Ticks the nonce looked spent with no receipt of ours. */
   spentTicks: number;
-  /** The block the router was first read to hold the fill of this nonce in (`locateFill`). */
-  filledBy?: bigint;
   /** `validUntil` (unix s) of the fill on this nonce, once read. */
   validUntil?: bigint;
   /** The last transaction a replacement was refused for, and whether that refusal was already at urgent pricing. */
@@ -717,7 +715,8 @@ export class Executor {
     const record = await t.driver.record(renewed);
     if (!record || record.transactions.length === 0) return true;
     const txs = record.transactions;
-    for (const tx of [...txs].reverse()) {
+    const adopted = t.ownFill && txs.find((x) => x.kind === 'fill');
+    for (const tx of [...txs, ...(adopted ? [{ ...adopted, hash: t.ownFill! }] : [])].reverse()) {
       const receipt = await t.driver.receipt(tx.hash);
       if (!receipt) continue;
       if (!(await t.driver.isCanonical(receipt))) break; // a reorg is under way: look again next tick
@@ -891,7 +890,7 @@ export class Executor {
 
     const stale = clock.now() - last.sentAtMs >= this.delivery.replaceAfterMs;
     if (fill && last.kind !== 'cancel') {
-      const validUntil = (t.validUntil ??= await this.validUntilOf(fill));
+      const validUntil = (t.validUntil ??= (await this.ticketWindowOf(fill))?.validUntil);
       if (validUntil !== undefined && (await driver.chainTime()) > validUntil) {
         if (await this.cancel(t, txs, fill)) return false;
       } else if (stale && validUntil !== undefined && clock.now() <= Number(validUntil) * 1000) {
@@ -919,7 +918,7 @@ export class Executor {
     const readers = this.options.chains.get(t.driver.chain);
     if (!readers || !(await readers.router.filled(fill.orderHash!, at))) return 'not-filled';
     t.spentTicks = 0;
-    const found = await locateFill(t.driver, readers.router.address, { orderHash: fill.orderHash!, attempt: fill.attempt!, deliveryKey: t.driver.address, fillerId: this.options.fillerId }, at, t);
+    const found = await locateFill(t.driver, readers.router.address, { orderHash: fill.orderHash!, attempt: fill.attempt!, deliveryKey: t.driver.address, fillerId: this.options.fillerId }, at, t, await this.ticketWindowOf(fill), txs.map((x) => x.hash));
     if (found.kind === 'own') return this.included(t, txs.find((x) => x.hash === found.txHash) ?? { ...fill, hash: found.txHash }, found.receipt, found.depth, txs);
     if (found.kind === 'other' && !(await this.deepEnough(t, found.receipt, found.depth))) return false;
     this.options.logger.warn(`delivery: ${found.why}`, { orderHash: fill.orderHash, attempt: fill.attempt, chain: t.driver.chain, ...found.detail });
@@ -1023,10 +1022,10 @@ export class Executor {
     });
   }
 
-  private async validUntilOf(fill: InFlightTransaction): Promise<bigint | undefined> {
+  private async ticketWindowOf(fill: InFlightTransaction): Promise<TicketWindow | undefined> {
     const ticket = await this.options.store.withOrder(fill.orderHash!, (tx) => tx.getTicket(fill.attempt!));
-    const raw = ticket?.issued?.form === 'evm' ? ticket.issued.ticket.validUntil : undefined;
-    return raw === undefined ? undefined : BigInt(raw);
+    const issued = ticket?.issued?.form === 'evm' ? ticket.issued.ticket : undefined;
+    return issued && { validFrom: BigInt(issued.validFrom), validUntil: BigInt(issued.validUntil) };
   }
 
   private async fail(orderHash: Hex, attempt: number, reason: string): Promise<void> {

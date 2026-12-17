@@ -753,14 +753,15 @@ live('Executor against the stand router (make intent-genesis)', () => {
    * receipted; the nonce then taken on `node` by a transaction no store journaled: a transfer to self, or the same fill at
    * other fees (`taker: 'fill'`).
    */
-  async function fillNonceTaken(s: Scenario, owner: string, attempt: number, { node = rpc, taker = 'transfer' }: { node?: EvmRpc; taker?: 'transfer' | 'fill' } = {}) {
+  async function fillNonceTaken(s: Scenario, owner: string, attempt: number, { node = rpc, taker = 'transfer', window = {} }: { node?: EvmRpc; taker?: 'transfer' | 'fill'; window?: Partial<Pick<typeof s.ticket, 'validFrom' | 'validUntil'>> } = {}) {
     const driver = driverFor(s, owner);
     const lease = await driver.acquire();
     const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), { ...s.ticket, attempt }, s.ticketSig]);
     const call = { ...transferToSelf(lease.nonce), to: router, data, gasLimit: 200_000n };
     const { hash } = await journal(s, lease, call, { kind: 'fill', orderHash: s.orderHash, attempt });
     await s.store.withOrder(s.orderHash, async (tx) => {
-      await tx.putTicket({ ...(await tx.getTicket(0))!, attempt, state: 'receipted' });
+      const ticket = (await tx.getTicket(0))!;
+      await tx.putTicket({ ...ticket, attempt, state: 'receipted', issued: { ...ticket.issued!, ticket: { ...s.ticket, attempt, ...window } } as never });
       await tx.putFill({ orderHash: s.orderHash, attempt, chain, txRef: hash, amount: s.order.minReceived, state: 'sent', nonce: lease.nonce.toString(), sentAtMs: s.clock.now(), updatedAtMs: s.clock.now() });
     });
     const { nonce, ...fields } = taker === 'fill' ? { ...call, gasLimit: 250_000n, maxFeePerGas: 60n * GWEI } : transferToSelf(lease.nonce, 60n * GWEI);
@@ -808,7 +809,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
       throw error;
     }
     forks.push(() => child.kill());
-    return { rpc: node, mine: (blocks) => node.request({ method: 'anvil_mine', params: [`0x${blocks.toString(16)}`] }), stop: () => child.kill() };
+    // One second a block, so a block count past a ticket window is a count of seconds.
+    return { rpc: node, mine: (blocks) => node.request({ method: 'anvil_mine', params: [`0x${blocks.toString(16)}`, '0x1'] }), stop: () => child.kill() };
   }
 
   test('BUG-1908-INT-01: attempt 0 filled on the real router, the nonce of attempt 1 taken by a transaction it did not journal: attempt 1 is failed, never confirmed with the fill of attempt 0; one filled, settlement gets attempt 0 only', async () => {
@@ -852,7 +854,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     s.executor.stop();
   }, 30_000);
 
-  test('BUG-1908-INT-03: the Filled of the router fill is past the lookback (on a fork of the stand): the nonce stays tracked while the log could still show, then the attempt is failed and the nonce closed, not tracked forever', async () => {
+  test('BUG-1908-INT-03: the router holds the fill of attempt 0, below the ticket window of attempt 1 (on a fork of the stand): the nonce stays tracked, then the attempt is failed and the nonce closed FILLED_LOOKBACK blocks past the window, not tracked forever', async () => {
     const fork = await forkedStand(8548);
     try {
       const owner = 'int-1908-lookback';
@@ -862,23 +864,24 @@ live('Executor against the stand router (make intent-genesis)', () => {
       await executor.deliver(s.orderHash, 0);
       await fork.mine(2);
       await s.state('confirmed');
-      await fork.mine(5_001); // the Filled of attempt 0 is now more than FILLED_LOOKBACK below the block the fill will be first read in
-      const { driver, lease } = await fillNonceTaken(s, owner, 1, { node: fork.rpc });
+      const head = await fork.rpc.request<{ timestamp: Hex }>({ method: 'eth_getBlockByNumber', params: ['latest', false] });
+      const window = { validFrom: String(BigInt(head.timestamp) + 100n), validUntil: String(BigInt(head.timestamp) + 400n) };
+      const { driver, lease } = await fillNonceTaken(s, owner, 1, { node: fork.rpc, window });
       executor.watch(driver, lease);
       await waitFor(async () => loggedFor(s, 'delivery: the router holds the fill, its receipt is not visible yet')[0], 'the fill read with no Filled log');
       expect(await fillOfAttempt(s, 1)).toMatchObject({ state: 'sent' });
       expect(await s.store.nonces.listOpen(chain, driver.address)).toHaveLength(1);
 
-      await fork.mine(5_001); // FILLED_LOOKBACK blocks have passed since the fill was first read: the log is no longer waited for
+      await fork.mine(400 + 5_002); // past the window, then FILLED_LOOKBACK blocks: the log is no longer waited for
       expect(await failedAttempt(s, 1)).toMatchObject({ reason: 'its nonce was spent by another transaction' });
-      expect(loggedFor(s, 'delivery: the router holds a fill whose Filled log is past the lookback')).toHaveLength(1);
+      expect(loggedFor(s, 'delivery: the router holds a fill with no Filled of this attempt in its ticket window')).toHaveLength(1);
       expect(await s.store.nonces.listOpen(chain, driver.address)).toEqual([]);
       expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
       executor.stop();
     } finally {
       fork.stop();
     }
-  }, 180_000); // anvil mines a fork about 30 times slower than its own chain: 5 001 blocks take seconds
+  }, 180_000); // anvil mines a fork about 30 times slower than its own chain: 5 402 blocks take seconds
 
   test('BUG-1908-INT-04: our own fill of the attempt on its journaled nonce, broadcast at other fees and never journaled, is adopted from its Filled on the real router: confirmed with that transaction, filled once, settlement gets the attempt', async () => {
     const owner = 'int-1908-own';

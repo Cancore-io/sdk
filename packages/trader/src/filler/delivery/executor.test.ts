@@ -1,4 +1,4 @@
-import { FILL_TICKET_DOMAIN, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketJson } from '@cancore/contracts';
+import { FILL_TICKET_DOMAIN, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketIssuedEvm, type TicketJson } from '@cancore/contracts';
 import { CANCORE_ROUTER_ABI } from '@cancore/contracts';
 import { ChainClient, ChainReadError, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
@@ -1472,8 +1472,8 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
   const fillAt = (w: World, attempt: number) => w.store.withOrder(w.orderHash, (tx) => tx.getFill(attempt));
   const filledEvents = (w: World) => w.events.events.filter((e) => e.type === 'filled');
 
-  /** A fill of `attempt` journaled on a fresh nonce of the delivery key and recorded `sent`, never broadcast; its ticket receipted. */
-  async function journaledFill(w: World, attempt: number) {
+  /** A fill of `attempt` journaled on a fresh nonce of the delivery key and recorded `sent`, never broadcast; its ticket receipted, in `window` when given. */
+  async function journaledFill(w: World, attempt: number, window: Partial<Pick<TicketJson, 'validFrom' | 'validUntil'>> = {}) {
     const driver = new TransactionDriver({ chain: DST, client: w.chains.get(DST)!.client, signer: fillSigner, store: w.store, owner: 'r1', leaseTtlMs: 5_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger: w.logger });
     const lease = await driver.acquire();
     const call = { ...GAS, ...fillCall(w, { ...w.ticket, attempt }) };
@@ -1481,10 +1481,11 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     const { hash } = decodeSignedTransaction(raw);
     expect(await w.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: w.orderHash, attempt, ...call, sentAtMs: w.clock.now() })).toBe(true);
     await w.store.withOrder(w.orderHash, async (tx) => {
-      await tx.putTicket({ ...(await tx.getTicket(0))!, attempt, state: 'receipted' });
+      const ticket = (await tx.getTicket(0))!;
+      await tx.putTicket({ ...ticket, attempt, state: 'receipted', issued: { ...ticket.issued!, ticket: { ...(ticket.issued as TicketIssuedEvm).ticket, attempt, ...window } } as never });
       await tx.putFill({ orderHash: w.orderHash, attempt, chain: DST, txRef: hash, amount: '100', state: 'sent', nonce: lease.nonce.toString(), sentAtMs: w.clock.now(), updatedAtMs: w.clock.now() });
     });
-    return { driver, lease, hash };
+    return { driver, lease, hash, raw };
   }
 
   /** Broadcasts a transaction of `signer` on `nonce` that no store journaled. */
@@ -1543,15 +1544,15 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     executor.stop();
   });
 
-  test('BUG-1908-04: the router holds a fill whose Filled log is past the lookback: the nonce stays tracked while the log could still show, then the attempt is failed and the nonce closed, not tracked forever', async () => {
+  test('BUG-1908-04: the router holds a fill with no Filled of our attempt in its ticket window: the nonce stays tracked FILLED_LOOKBACK blocks past the window, then the attempt is failed and the nonce closed, not tracked forever', async () => {
     const w = await world();
     const executor = w.executor();
     await executor.start();
     await executor.deliver(w.orderHash, 0);
     await w.tick(5_000);
     expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed' });
-    w.dst.mine(5_001n); // the Filled of attempt 0 is now below the lookback
-    const { driver, lease } = await journaledFill(w, 1);
+    // Attempt 1 is valid from second 100 to second 400 of the chain, block n being mined at second n: the fill of attempt 0 lies below it.
+    const { driver, lease } = await journaledFill(w, 1, { validFrom: String(w.nowS + 100n), validUntil: String(w.nowS + 400n) });
     await unjournaled(w, fillSigner, lease.nonce, toSelf);
     w.dst.mine();
     executor.watch(driver, lease);
@@ -1560,13 +1561,13 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
     expect(w.logger.entries.some((e) => e.message === 'delivery: the router holds the fill, its receipt is not visible yet' && e.fields?.txHash === undefined)).toBe(true);
 
-    w.dst.mine(5_000n); // the log may still show: FILLED_LOOKBACK blocks after the block the fill was first read in
+    w.dst.mine(400n + 5_000n - w.dst.head); // the log may still show: FILLED_LOOKBACK blocks after the last block of the window
     await w.tick(8_000);
     expect(await fillAt(w, 1)).toMatchObject({ state: 'sent' });
     w.dst.mine();
     await w.tick(8_000);
     expect(await fillAt(w, 1)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
-    expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill whose Filled log is past the lookback', fields: expect.objectContaining({ attempt: 1 }) }));
+    expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill with no Filled of this attempt in its ticket window', fields: expect.objectContaining({ attempt: 1, fillUntil: '400' }) }));
     expect(await w.store.nonces.listOpen(DST, me)).toEqual([]);
     expect(filledEvents(w)).toHaveLength(1);
     executor.stop();
@@ -1586,7 +1587,7 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     executor.stop();
   });
 
-  test('BUG-1908-11: our own Filled that the node indexes only after a window counted back from the head would have passed it is still adopted: the logs are read from below the block the fill was first read in', async () => {
+  test('BUG-1908-11: our own unjournaled fill first read 5 000 blocks after it was mined, its log indexed late, is adopted: the logs are read over the ticket window, not back from the first read', async () => {
     const w = await world();
     const executor = w.executor();
     const { driver, lease } = await journaledFill(w, 0);
@@ -1596,11 +1597,8 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     const answer = w.dst.request.bind(w.dst);
     let indexed = false;
     jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' && !indexed ? Promise.resolve([] as never) : answer(request)));
-    w.dst.mine(4_990n);
+    w.dst.mine(5_000n);
     executor.watch(driver, lease);
-    await w.tick(8_000);
-    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
-    w.dst.mine(3_000n); // the fill is 7 991 blocks deep: below head − FILLED_LOOKBACK, above the first read − FILLED_LOOKBACK
     await w.tick(8_000);
     expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
     indexed = true;
@@ -1610,7 +1608,30 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     executor.stop();
   });
 
-  test('BUG-1908-14: our own unjournaled fill whose fillConfirmations depth takes longer than the lookback is confirmed once deep, never failed', async () => {
+  test('BUG-1908-15: our journaled fill whose receipt and log a lagging node shows only past FILLED_LOOKBACK is confirmed, never failed: the node knows the transaction', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const { driver, lease, raw } = await journaledFill(w, 0);
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    const answer = w.dst.request.bind(w.dst);
+    let indexed = false;
+    jest.spyOn(w.dst, 'request').mockImplementation((request) =>
+      (request.method === 'eth_getLogs' || request.method === 'eth_getTransactionReceipt') && !indexed ? Promise.resolve((request.method === 'eth_getLogs' ? [] : null) as never) : answer(request),
+    );
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    w.dst.mine(300n + 5_001n - w.dst.head); // past the window and FILLED_LOOKBACK
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    indexed = true;
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    executor.stop();
+  });
+
+  test('BUG-1908-14: our own unjournaled fill whose fillConfirmations depth takes longer than the lookback is confirmed once deep, never failed, though the logs read empty after it was seen', async () => {
     const w = await world({ chain: { fillConfirmations: 6_000 } });
     const executor = w.executor();
     const { driver, lease } = await journaledFill(w, 0);
@@ -1619,7 +1640,10 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     w.dst.mine();
     executor.watch(driver, lease);
     await w.tick(8_000, false);
-    w.dst.mine(5_001n); // FILLED_LOOKBACK blocks past the first read, the fill still 997 blocks short of its depth
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'included' });
+    const answer = w.dst.request.bind(w.dst);
+    jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' ? Promise.resolve([] as never) : answer(request)));
+    w.dst.mine(5_401n); // FILLED_LOOKBACK blocks past the window, the node's logs now empty, the fill still short of its depth
     await w.tick(8_000, false);
     expect(await fillAt(w, 0)).not.toMatchObject({ state: 'failed' });
     expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
@@ -1627,6 +1651,7 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     await w.tick(8_000, false);
     expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
     expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    expect(w.stages('fill.reorged')).toEqual([]);
     executor.stop();
   });
 
