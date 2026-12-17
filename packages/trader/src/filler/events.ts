@@ -142,6 +142,8 @@ export type FillerStage =
   | 'fill.reverted'
   /** `validUntil` passed with the fill pending: its nonce was freed by a transfer to self. */
   | 'fill.cancelled'
+  /** `validUntil` passed in a block `fillConfirmations` deep (`detail.block`) with the order unfilled: the fill is failed, its nonce stays tracked (BUG-1710). */
+  | 'fill.expired'
   /** Deep enough: `detail.gasUsed`, `detail.effectiveGasPrice`, `detail.latencyMs` (first broadcast → inclusion seen), `detail.replacements`. */
   | 'fill.confirmed'
   /** Router allowance for an output asset: `detail.token`, `detail.amount`, `detail.txHash`. */

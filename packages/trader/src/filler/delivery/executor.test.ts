@@ -585,6 +585,52 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     executor.stop();
   });
 
+  test('BUG-1710-01: a fill whose cancel cannot be mined under maxFeePerGasWei is failed once validUntil passes fillConfirmations deep with the order unfilled; its nonce stays tracked and is freed later', async () => {
+    const w = await world({ ttlS: 60, chain: { maxFeePerGasWei: 50_000_000_000n, fillConfirmations: 2 } });
+    const executor = w.executor();
+    await executor.start();
+    await executor.deliver(w.orderHash, 0);
+    // Base fee above the ceiling: neither the fill nor any cancel the ceiling allows can be mined.
+    w.dst.baseFeePerGas = 100_000_000_000n;
+    await w.tick(59_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    await w.tick(2_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' }); // past validUntil at the head, not yet 2 deep
+    await w.tick(2_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
+    expect(w.stages('fill.expired')).toHaveLength(1);
+    expect(await openNonce(w)).toBeDefined();
+    expect(w.dst.router(DST_ROUTER).filled.has(w.orderHash)).toBe(false);
+
+    w.dst.baseFeePerGas = 1_000_000_000n;
+    await w.tick(15_000);
+    expect(await openNonce(w)).toBeUndefined();
+    expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
+    expect(w.stages('fill.expired')).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('BUG-1710-02: past validUntil, a fill the router holds while the endpoint shows neither its receipt nor its spent nonce is never failed; it confirms once they show', async () => {
+    const w = await world({ ttlS: 30, chain: { fillConfirmations: 2 } });
+    const executor = w.executor();
+    await executor.start();
+    const sent = await executor.deliver(w.orderHash, 0);
+    w.dst.hideReceipts = true;
+    const request = w.dst.request.bind(w.dst);
+    let lagging = true;
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> =>
+      lagging && req.method === 'eth_getTransactionCount' ? ('0x0' as T) : request<T>(req);
+    await w.tick(40_000);
+    expect(w.dst.router(DST_ROUTER).filled.has(w.orderHash.toLowerCase())).toBe(true);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    expect(w.stages('fill.expired')).toHaveLength(0);
+    lagging = false;
+    w.dst.hideReceipts = false;
+    await w.tick(3_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', txRef: sent.txHash });
+    executor.stop();
+  });
+
   /** A settle of this replica's on the fake chain, priced at the market now and tracked by the executor. */
   async function trackedSettle(w: Awaited<ReturnType<typeof world>>, executor: Executor) {
     const driver = executor.driver(DST)!;

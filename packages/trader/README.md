@@ -284,7 +284,7 @@ receipted ──► pending ──► sent ──► included ──► confirme
   approve in flight on any nonce of the key holds back the next); a token that refuses to change a non-zero
   allowance is approved to zero first.
 - **Events.** `filled { orderHash, attempt, txHash, amount }` once confirmed; stages `fill.sent` (nonce,
-  gas limit, fees), `fill.replaced`, `fill.included`, `fill.reorged`, `fill.reverted`, `fill.cancelled`,
+  gas limit, fees), `fill.replaced`, `fill.included`, `fill.reorged`, `fill.reverted`, `fill.cancelled`, `fill.expired`,
   `fill.confirmed` (`gasUsed`, `effectiveGasPrice`, `latencyMs`, `replacements`), `fill.refused`,
   `approve.sent`, `approve.confirmed`, `tx.capped`, `gas.unpriced`; `gas` for every own transaction.
 - **Gas** (`gas`, `GasSpentEvent`) — the cost of every own EVM transaction once its block is

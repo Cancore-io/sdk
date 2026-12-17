@@ -6,7 +6,7 @@
  * receipted ──► pending ──► sent ──► included ──► confirmed   (ticket → filled, `filled` event)
  *                  │          │  ▲        │
  *                  │          │  └─reorg──┘ (resent while the ticket is live)
- *                  └──────────┴──► failed (reverted; nonce spent elsewhere; cancelled after validUntil)
+ *                  └──────────┴──► failed (reverted; nonce spent elsewhere; cancelled or proved unfilled after validUntil)
  * ```
  *
  * - **No fill without a receipt** (T-22): `deliver` starts only from a ticket
@@ -36,14 +36,13 @@
  * with a limit configured, when it has fallen below half of it.
  */
 import {
-  CANCORE_ROUTER_ABI,
   IBURN_MINT_ERC20_ABI,
   type DecString,
   type Hex,
   type OrderJson,
   type TicketIssuedEvm,
 } from '@cancore/contracts';
-import { decodeEventLog, decodeParams, encodeFunctionCall, entryOf, topicOf, type AbiEntry } from '../chain/abi';
+import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { recoverRecordedSettle } from '../settlement/send-settle';
 import { ChainReadError, toQuantity } from '../chain/client';
 import { erc20Allowance } from '../chain/erc20';
@@ -56,6 +55,7 @@ import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
 import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '../tickets/terms';
 import { CantonDelivery, isSignedClaim } from './canton';
+import { FILL, FILLED_TOPIC, fillRecordOf, provedUnfilledAfter, receivedOf } from './fillOutcome';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { finalApproveFailure, reasonOf, retryableEstimateFailure, revertName } from './reverts';
@@ -155,11 +155,7 @@ export type SettleLostListener = (chain: EvmChainId, tx: InFlightTransaction) =>
 
 // ---------------------------------------------------------------------------
 
-const ROUTER_ABI = CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[];
 const ERC20_ABI = IBURN_MINT_ERC20_ABI as unknown as readonly AbiEntry[];
-const FILL = entryOf(ROUTER_ABI, 'function', 'fill');
-const FILLED = entryOf(ROUTER_ABI, 'event', 'Filled');
-const FILLED_TOPIC = topicOf(FILLED);
 const APPROVE = entryOf(ERC20_ABI, 'function', 'approve');
 const ZERO_HASH: Hex = `0x${'00'.repeat(32)}`;
 /** Ticks in a row a nonce may look spent without a receipt of ours before it is given up (receipts lag the nonce). */
@@ -180,6 +176,8 @@ interface Tracker {
   spentTicks: number;
   /** `validUntil` (unix s) of the fill on this nonce, once read. */
   validUntil?: bigint;
+  /** The fill on this nonce is closed (`failed` or `confirmed`): no more expiry proof to look for. */
+  fillClosed?: true;
   /** The last transaction a replacement was refused for, and whether that refusal was already at urgent pricing. */
   capped?: { hash: Hex; urgent: boolean };
   cancel?: Cancel;
@@ -754,10 +752,10 @@ export class Executor {
       const header = await t.driver.rawBlock(receipt.blockNumber);
       // A node on another fork answers the same number with another block: that header would not prove this receipt.
       if (String(header.hash).toLowerCase() !== receipt.blockHash.toLowerCase()) throw new ChainReadError(chain, 'unavailable', `block ${receipt.blockNumber} is ${String(header.hash)}, the receipt names ${receipt.blockHash}`);
-      const received = this.receivedOf(receipt, orderHash);
+      const received = receivedOf(receipt, orderHash);
       await store.withOrder(orderHash, async (otx) => {
         // No fill record: the replica that sent it died between the nonce journal and the record (N-15).
-        const fill = (await otx.getFill(attempt)) ?? this.fillOf(chain, tx, await store.now());
+        const fill = (await otx.getFill(attempt)) ?? fillRecordOf(chain, tx, await store.now());
         if (fill.state === 'confirmed' || fill.state === 'failed') return;
         await otx.putFill({
           ...fill,
@@ -805,28 +803,6 @@ export class Executor {
     }
     await store.nonces.complete(t.lease, tx.hash);
     return true;
-  }
-
-  /** A fill record rebuilt from the fill on a nonce: the amount is the call's own argument. */
-  private fillOf(chain: EvmChainId, tx: InFlightTransaction, now: number): FillRecord {
-    const [, amount] = decodeParams(FILL.inputs ?? [], `0x${tx.data.slice(10)}`) as [unknown, bigint];
-    return { orderHash: tx.orderHash!, attempt: tx.attempt!, chain, txRef: tx.hash, amount: amount.toString(), state: 'sent', sentAtMs: tx.sentAtMs, updatedAtMs: now };
-  }
-
-  /** `Filled.received` of this order in the receipt, when the pinned ABI decodes it. */
-  private receivedOf(receipt: TransactionReceipt, orderHash: Hex): bigint | undefined {
-    for (const log of receipt.logs) {
-      if (log.topics[0] !== FILLED_TOPIC) continue;
-      try {
-        const args = decodeEventLog(FILLED, { topics: [...log.topics], data: log.data });
-        if (String(args.orderHash).toLowerCase() !== orderHash) continue;
-        const value = args.received ?? args.amount;
-        return typeof value === 'bigint' ? value : undefined;
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
   }
 
   /** The cancel of an expired fill is in: the fill never happened. */
@@ -883,6 +859,7 @@ export class Executor {
       return true;
     }
     t.spentTicks = 0;
+    if (fill && !t.fillClosed) await this.failIfExpired(t, fill);
 
     const stale = clock.now() - last.sentAtMs >= this.delivery.replaceAfterMs;
     if (fill && last.kind !== 'cancel') {
@@ -931,6 +908,22 @@ export class Executor {
     }
     const ours = txs.find((x) => x.hash === hash) ?? { ...fill, hash };
     return this.included(t, ours, receipt, inclusionDepth(head, receipt), txs);
+  }
+
+  /** BUG-1710: past `validUntil` and proved unfilled (`provedUnfilledAfter`), the fill closes `failed`; its nonce stays tracked. */
+  private async failIfExpired(t: Tracker, fill: InFlightTransaction): Promise<void> {
+    const [orderHash, attempt, chain] = [fill.orderHash!, fill.attempt!, t.driver.chain];
+    const validUntil = (t.validUntil ??= await this.validUntilOf(fill));
+    const readers = this.options.chains.get(chain);
+    if (validUntil === undefined || !readers || this.options.clock.now() <= Number(validUntil) * 1000) return;
+    const record = await this.options.store.withOrder(orderHash, (otx) => otx.getFill(attempt));
+    if (record?.state !== 'confirmed' && record?.state !== 'failed') {
+      const block = await provedUnfilledAfter(t.driver, readers.router, this.requiredFillDepth(chain), orderHash, validUntil);
+      if (block === undefined) return;
+      await this.fail(orderHash, attempt, `expired: validUntil ${validUntil} passed in block ${block} with the order unfilled`);
+      this.stage('fill.expired', orderHash, attempt, { chain, block: block.toString(), txHash: fill.hash });
+    }
+    t.fillClosed = true;
   }
 
   /**
