@@ -58,3 +58,29 @@ describe('BUG-1602 restToken(): a REST bearer that never goes stale while nothin
     expect(h.login.challenges()).toBe(1);
   });
 });
+
+describe('BUG-1650 restToken(rejected): a bearer filler-gateway answered 401 to is replaced before its expiry', () => {
+  test('BUG-1650-01: the rejected held token is forgotten and the call logs in again', async () => {
+    const h = harness();
+    expect(await h.filler.restToken()).toBe('tok-1');
+    expect(await h.filler.restToken('tok-1')).toBe('tok-2');
+    expect(await h.filler.restToken()).toBe('tok-2');
+    expect(h.login.issued()).toEqual(['tok-1', 'tok-2']);
+  });
+
+  test('BUG-1650-02: a rejection of an already replaced token keeps the fresh one', async () => {
+    const h = harness();
+    await h.filler.restToken();
+    await h.filler.restToken('tok-1');
+    expect(await h.filler.restToken('tok-1')).toBe('tok-2');
+    expect(h.login.challenges()).toBe(2);
+  });
+
+  test('BUG-1650-03: concurrent callers rejecting the same token share one new login', async () => {
+    const h = harness();
+    await h.filler.restToken();
+    const tokens = await Promise.all([h.filler.restToken('tok-1'), h.filler.restToken('tok-1')]);
+    expect(tokens).toEqual(['tok-2', 'tok-2']);
+    expect(h.login.challenges()).toBe(2);
+  });
+});
