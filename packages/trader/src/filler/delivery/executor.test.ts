@@ -1635,9 +1635,10 @@ describe('BUG-1910: a refused broadcast keeps its nonce tracked; an approve that
     const w = await world();
     const driver = driverOf(w);
     const lease = await driver.acquire();
-    const failed = failOnce(w, broadcastTo(DST_ROUTER));
-    const mixedCase = `0x${DST_ROUTER.slice(2).toUpperCase()}` as Hex;
-    const tx = await driver.sendKeepingRecord(lease, { to: mixedCase, data: '0xabcdef', value: 0n }, 100_000n, FEES, { kind: 'settle', orderHash: w.orderHash, attempt: 0 }, w.clock.now());
+    const failed = failOnce(w, broadcastTo(ME));
+    const mixedCase = `0x${ME.slice(2).toUpperCase()}` as Hex;
+    expect(mixedCase).not.toBe(ME);
+    const tx = await driver.sendKeepingRecord(lease, { to: mixedCase, data: '0x', value: 0n }, 21_000n, FEES, { kind: 'cancel' }, w.clock.now());
     expect(tx.hash).toBe(hashOf(failed));
   });
 
