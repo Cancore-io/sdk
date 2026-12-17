@@ -20,6 +20,7 @@
  */
 import type { Value } from '@canton-network/core-ledger-proto';
 import { instrumentKey } from './dvp-admins';
+import { isoOf } from './instant';
 import { ALLOCATION_FACTORY_INTERFACE, ALLOCATION_INTERFACE, CLOCK_SKEW_MS, decimalOf, fieldsOf, holdingOf, nodeType, numericOf, openLeg, partyOf, refuser, sameId, sameInterface, sameTemplate, sendCost, signedBy, signerBounds, textOf, trusted, units, type Create, type Leg, type Opened, type Refuse } from './dvp-verify';
 
 /** The parties and packages a self-custody HTLC may name, pinned per network (see `dvp-admins.ts`). */
@@ -69,6 +70,7 @@ const REESCROWED = new Set(['allocationCid', 'feeAllocationCid']);
 /** Verify the Flow B ceremony — the escrow request and, unless the instrument has none, its deposit. */
 export async function verifyHtlcFlowBPrepared(legs: Leg[], terms: FlowBTerms): Promise<void> {
   const refuse = refuser('htlc.flow-b-create');
+  checkFlowBTerms(terms, refuse);
   const { request, deposits } = splitFlowBLegs(legs, refuse);
   const what = 'the escrow request';
   const opened = await openLeg(request, what, terms.party, refuse);
@@ -86,6 +88,13 @@ export async function verifyHtlcFlowBPrepared(legs: Leg[], terms: FlowBTerms): P
       maxFee: terms.maxFee, feeRecipients: terms.feeRecipients,
     }, 'htlc.flow-b-create');
   }
+}
+
+/** The account's own bounds, held before any leg: an unreadable one would otherwise compare as equal (`-1n`) or as never exceeded (`NaN`). */
+function checkFlowBTerms(terms: FlowBTerms, refuse: Refuse): void {
+  if (units(terms.amount) <= 0n || units(terms.maxFeeRate) < 0n) refuse('the amount or the fee rate bound is not a decimal of at most ten places');
+  if (!(Number.isFinite(terms.timeoutHours) && terms.timeoutHours > 0)) refuse(`timeoutHours ${String(terms.timeoutHours)} is not a positive number of hours`);
+  if (terms.now !== undefined && !Number.isFinite(terms.now)) refuse(`now ${String(terms.now)} is not an instant`);
 }
 
 function splitFlowBLegs(legs: Leg[], refuse: Refuse): { request: Leg; deposits: Leg[] } {
@@ -119,8 +128,8 @@ function checkFlowBWindowAndRate(fields: Map<string, Value>, what: string, terms
   const now = terms.now ?? Date.now();
   const timeout = timeOf(fields.get('timeout'));
   const due = now + terms.timeoutHours * 3_600_000;
-  if (timeout === undefined || Math.abs(timeout - due) > CLOCK_SKEW_MS) {
-    refuse(`${what} times out at ${timeout === undefined ? 'an unreadable time' : new Date(timeout).toISOString()}, not ${terms.timeoutHours} hours from now`);
+  if (timeout === undefined || !(Math.abs(timeout - due) <= CLOCK_SKEW_MS)) {
+    refuse(`${what} times out at ${timeout === undefined ? 'an unreadable time' : isoOf(timeout)}, not ${terms.timeoutHours} hours from now`);
   }
   const rate = units(numericOf(fields.get('maxFeeRate')));
   if (rate < 0n || rate > units(terms.maxFeeRate)) {
@@ -131,6 +140,8 @@ function checkFlowBWindowAndRate(fields: Map<string, Value>, what: string, terms
 /** Verify the counter accept: one `Proposal_Accept` on the expected counter proposal, creating its HTLC and nothing else of the account's. */
 export async function verifyHtlcAcceptCounterPrepared(legs: Leg[], terms: AcceptCounterTerms): Promise<void> {
   const refuse = refuser('htlc.accept-counter');
+  if (units(terms.amount) <= 0n) refuse('the amount is not a decimal of at most ten places');
+  if (!Number.isFinite(terms.minTimeout)) refuse(`minTimeout ${String(terms.minTimeout)} is not an instant`);
   if (legs.length !== 1) refuse(`expected one transaction, got ${legs.length}`);
   const what = 'the accept';
   const opened = await openLeg(legs[0]!, what, terms.party, refuse);
@@ -140,9 +151,9 @@ export async function verifyHtlcAcceptCounterPrepared(legs: Leg[], terms: Accept
   if (receiver !== terms.party) refuse(`the proposal is to ${String(receiver)}, not to this account`);
   checkLock(params, 'the proposal', terms, refuse);
   const timeout = timeOf(params.get('timeout'));
-  if (timeout === undefined || timeout < terms.minTimeout) {
-    refuse(`the proposal times out at ${timeout === undefined ? 'an unreadable time' : new Date(timeout).toISOString()}, ` +
-      `before ${new Date(terms.minTimeout).toISOString()}, the claim margin this account needs`);
+  if (timeout === undefined || !(timeout >= terms.minTimeout)) {
+    refuse(`the proposal times out at ${timeout === undefined ? 'an unreadable time' : isoOf(timeout)}, ` +
+      `before ${isoOf(terms.minTimeout)}, the claim margin this account needs`);
   }
   checkParties(params, 'the proposal', terms, refuse);
   checkAcceptExpectedAdmin(command.chosenValue, what, terms, refuse);

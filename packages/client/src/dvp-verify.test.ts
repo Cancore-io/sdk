@@ -164,6 +164,10 @@ describe('the whole tree of an allocation, not just its root', () => {
     const past = new Date(Date.now() - 60 * 60_000).toISOString();
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { [field]: past } })], terms(MAKER)), new RegExp(`${field} is .* already in the past`));
   });
+  test('BUG-1919: a settleBefore beyond what a Date holds (a Daml int64) is refused, not thrown as a RangeError', async () => {
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { settleBefore: 9_000_000_000_000_000_000n } })], terms(MAKER)),
+      /settleBefore is 9000000000000000 ms since the epoch, further ahead/);
+  });
   test('an allocation requested ten minutes from now: beyond the clock skew, though well inside the window', async () => {
     const requestedAt = new Date(Date.now() + 10 * 60_000).toISOString();
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { requestedAt } })], terms(MAKER)), /requestedAt is .* further ahead/);

@@ -106,6 +106,23 @@ describe('Flow B: the escrow request and its deposit are signed only as the acco
     await refused([await escrow({ hashLock: OTHER_HASH }), await deposit()], /the escrow request is locked to another hash than the account's/);
   });
 
+  test('BUG-1919: unreadable terms are refused, so -1n never equals -1n and a NaN timeout bound never passes', async () => {
+    const unreadableAmount = field('amount', v.text('10'));
+    for (const amount of ['-1', '1e6', '', '0', '1.12345678901']) {
+      await refused([await escrow({}, unreadableAmount), await deposit()], /the amount or the fee rate bound is not a decimal of at most ten places/, { ...terms, amount });
+    }
+    await refused(await honest(), /the amount or the fee rate bound is not a decimal/, { ...terms, maxFeeRate: 'abc' });
+    for (const timeoutHours of [NaN, Infinity, 0, -2]) {
+      await refused(await honest(), /timeoutHours .* is not a positive number of hours/, { ...terms, timeoutHours });
+    }
+    await refused(await honest(), /now NaN is not an instant/, { ...terms, now: NaN });
+  });
+
+  test('BUG-1919: a timeout beyond what a Date holds is refused, not thrown as a RangeError', async () => {
+    await refused([await escrow({}, field('timeout', v.time(9_000_000_000_000_000_000n))), await deposit()],
+      /the escrow request times out at 9000000000000000 ms since the epoch, not 2 hours from now/);
+  });
+
   test('F8: a timeout outside the hours asked for, give or take the clock skew, is refused', async () => {
     await refused([await escrow({ timeout: iso(NOW + 3 * HOUR) }), await deposit()], /the escrow request times out at .*, not 2 hours from now/);
     await refused([await escrow({ timeout: iso(NOW + 1 * HOUR) }), await deposit()], /the escrow request times out at .*, not 2 hours from now/);
@@ -262,6 +279,16 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
     await refused([await accept({ timeout: iso(NOW + 30 * 60_000) })], /the proposal times out at .*, before .*, the claim margin this account needs/);
     await refused([await accept({}, param('timeout', v.text(iso(NOW + 2 * HOUR))))], /the proposal times out at an unreadable time, before .*, the claim margin this account needs/);
     await expect(verifyHtlcAcceptCounterPrepared([await accept({ timeout: iso(NOW + HOUR) })], terms)).resolves.toBeUndefined();
+  });
+
+  test('BUG-1919: an unreadable amount or a NaN claim margin is refused, even on an expired counter', async () => {
+    await refused([await accept({}, param('amount', v.text('5000')))], /the amount is not a decimal of at most ten places/, { ...terms, amount: '-1' });
+    await refused([await accept({ timeout: iso(NOW - HOUR) })], /minTimeout NaN is not an instant/, { ...terms, minTimeout: NaN });
+  });
+
+  test('BUG-1919: a timeout or claim margin beyond what a Date holds is refused, not thrown as a RangeError', async () => {
+    await refused([await accept({}, param('timeout', v.time(-9_000_000_000_000_000_000n)))], /the proposal times out at -9000000000000000 ms since the epoch, before/);
+    await refused([await accept()], /before 9000000000000000 ms since the epoch, the claim margin/, { ...terms, minTimeout: 9e15 });
   });
 
   test('A9: an escrow, executor or fee party that is not pinned is refused', async () => {

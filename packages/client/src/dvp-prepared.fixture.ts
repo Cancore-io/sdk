@@ -47,7 +47,7 @@ export const v = {
   party: (party: string): Value => ({ sum: { oneofKind: 'party', party } }),
   text: (text: string): Value => ({ sum: { oneofKind: 'text', text } }),
   numeric: (numeric: string): Value => ({ sum: { oneofKind: 'numeric', numeric } }),
-  time: (iso: string): Value => ({ sum: { oneofKind: 'timestamp', timestamp: String(BigInt(Date.parse(iso)) * 1000n) } }),
+  time: (iso: string | bigint): Value => ({ sum: { oneofKind: 'timestamp', timestamp: String(typeof iso === 'bigint' ? iso : BigInt(Date.parse(iso)) * 1000n) } }),
   none: (): Value => ({ sum: { oneofKind: 'optional', optional: {} } }),
   list: (elements: Value[]): Value => ({ sum: { oneofKind: 'list', list: { elements } } }),
   textMap: (entries: Record<string, Value>): Value => ({
@@ -122,7 +122,7 @@ export function proposalAccept(nodeId: string, approver: string, children: strin
 }
 
 export function allocate(nodeId: string, input: { executor: string; swapId: string; legId: string; leg: FixtureLeg; expectedAdmin?: string; factory?: Create; children?: string[]; settleBefore?: string; interfacePackageId?: string; windows?: Window; inputHoldingCids?: string[]; exercisedPackageId?: string; exercisedPackageName?: string }): DamlTransaction_Node {
-  const times: Record<string, string | null> = { requestedAt: at(0), allocateBefore: at(30), settleBefore: input.settleBefore ?? at(60), ...input.windows };
+  const times: Record<string, string | bigint | null> = { requestedAt: at(0), allocateBefore: at(30), settleBefore: input.settleBefore ?? at(60), ...input.windows };
   const settlementTimes = Object.fromEntries(Object.entries(times).flatMap(([k, t]) => (t === null ? [] : [[k, v.time(t)] as const])));
   const factory = input.factory ?? factoryContract(input.leg.instrumentId.admin);
   return node(nodeId, {
@@ -164,7 +164,7 @@ export function allocate(nodeId: string, input: { executor: string; swapId: stri
 export const FACTORY_CID = '22'.repeat(34);
 
 /** Settlement instants to replace; null leaves the field out. */
-export type Window = Partial<Record<'requestedAt' | 'allocateBefore' | 'settleBefore', string | null>>;
+export type Window = Partial<Record<'requestedAt' | 'allocateBefore' | 'settleBefore', string | bigint | null>>;
 
 export const createOf = (contractId: string, packageName: string, packageId: string, moduleName: string, entityName: string, argument: Value, signatories: string[]): Create => ({
   lfVersion: '2.1', contractId, packageName, templateId: template(moduleName, entityName, packageId), argument, signatories, stakeholders: signatories,
