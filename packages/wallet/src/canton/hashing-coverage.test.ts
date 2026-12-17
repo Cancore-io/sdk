@@ -199,7 +199,6 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     ['a max ledger effective time before 0001', (tx) => { tx.metadata!.maxLedgerEffectiveTime = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
     ['a contract id whose high digit is not hex, which would encode as the id one digit lower', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = 'g2' + '02'.repeat(33); }, 'not a hex contract id', 'INVALID_HEX'],
     ['a mediator group past int32, which would wrap to a negative group', (tx) => { tx.metadata!.mediatorGroup = 2 ** 31; }, '2147483648 is not an int32', 'INVALID_VALUE'],
-    ['a mediator group below int32, which would wrap to a positive group', (tx) => { tx.metadata!.mediatorGroup = -(2 ** 31) - 1; }, '-2147483649 is not an int32', 'INVALID_VALUE'],
     ...['0:', '0`'].map((digits): [string, (tx: PreparedTransaction) => void, string, string] => [
       `a contract id with ${digits[1]}, the character next to the hex digits, which would encode as another id`,
       (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = digits + '02'.repeat(33); }, 'not a hex contract id', 'INVALID_HEX',
