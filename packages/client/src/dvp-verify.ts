@@ -23,7 +23,6 @@
 import { decodePreparedTransaction, hashPreparedTransactionV2 } from '@cancore/wallet/canton/proto';
 import type { DamlTransaction_Node, PreparedTransaction, Value } from '@canton-network/core-ledger-proto';
 import { deepFreeze, DEFAULT_HTLC_PACKAGES, instrumentKey } from './dvp-admins';
-import { isoOf } from './instant';
 
 export type DvpOperation = 'dvpCreateProposal' | 'dvpAcceptProposal' | 'dvpAllocateLeg' | 'dvpWithdrawAllocation';
 
@@ -684,11 +683,12 @@ function lateDeadline(record: Map<string, Value> | null, labels: string[], terms
     const value = record?.get(label);
     if (value?.sum.oneofKind !== 'timestamp') return `${label} is missing`;
     const at = Number(BigInt(value.sum.timestamp) / 1000n);
+    const when = new Date(at).toISOString();
     const [lo, hi] = label === 'requestedAt'
       ? [terms.now - terms.maxWindowMs, terms.now + CLOCK_SKEW_MS]
       : [terms.now - CLOCK_SKEW_MS, terms.now + terms.maxWindowMs];
-    if (at > hi) return `${label} is ${isoOf(at)}, further ahead than this account allows`;
-    if (at < lo) return `${label} is ${isoOf(at)}, already in the past`;
+    if (at > hi) return `${label} is ${when}, further ahead than this account allows`;
+    if (at < lo) return `${label} is ${when}, already in the past`;
   }
   return null;
 }

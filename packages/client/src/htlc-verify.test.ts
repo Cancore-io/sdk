@@ -121,9 +121,9 @@ describe('Flow B: the escrow request and its deposit are signed only as the acco
     await expect(verifyHtlcFlowBPrepared([await escrow({ timeout: iso(fresh + 2 * HOUR) }), await deposit()], clockless)).resolves.toBeUndefined();
   });
 
-  test('BUG-1919: a timeout beyond what a Date holds is refused, not thrown as a RangeError', async () => {
+  test('BUG-1919: a timeout beyond what a Date holds is refused at read, never thrown as a RangeError', async () => {
     await refused([await escrow({}, field('timeout', v.time(9_000_000_000_000_000_000n))), await deposit()],
-      /the escrow request times out at 9000000000000000 ms since the epoch, not 2 hours from now/);
+      /cannot be read \(time 9000000000000000000 is outside the range of a Daml timestamp\)/);
   });
 
   test('F8: a timeout outside the hours asked for, give or take the clock skew, is refused', async () => {
@@ -292,7 +292,7 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
   });
 
   test('BUG-1919: a timeout or claim margin beyond what a Date holds is refused, not thrown as a RangeError', async () => {
-    await refused([await accept({}, param('timeout', v.time(-9_000_000_000_000_000_000n)))], /the proposal times out at -9000000000000000 ms since the epoch, before/);
+    await refused([await accept({}, param('timeout', v.time(-9_000_000_000_000_000_000n)))], /cannot be read \(time -9000000000000000000 is outside the range of a Daml timestamp\)/);
     await refused([await accept()], /before 9000000000000000 ms since the epoch, the claim margin/, { ...terms, minTimeout: 9e15 });
   });
 

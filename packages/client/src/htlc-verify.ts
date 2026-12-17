@@ -20,7 +20,6 @@
  */
 import type { Value } from '@canton-network/core-ledger-proto';
 import { instrumentKey } from './dvp-admins';
-import { isoOf } from './instant';
 import { ALLOCATION_FACTORY_INTERFACE, ALLOCATION_INTERFACE, CLOCK_SKEW_MS, decimalOf, fieldsOf, holdingOf, nodeType, numericOf, openLeg, partyOf, refuser, sameId, sameInterface, sameTemplate, sendCost, signedBy, signerBounds, textOf, trusted, units, type Create, type Leg, type Opened, type Refuse } from './dvp-verify';
 
 /** The parties and packages a self-custody HTLC may name, pinned per network (see `dvp-admins.ts`). */
@@ -309,6 +308,9 @@ const isHtlcCode = (c: { packageName: string; templateId?: { packageId: string; 
 
 const isHtlcTemplate = (c: { packageName: string; templateId?: { packageId: string; moduleName: string; entityName: string } }, entity: string, pins: HtlcPins) =>
   trusted(pins.packages as Record<string, string[]>, c.packageName, c.templateId?.packageId) && c.templateId?.moduleName === 'HTLC.HTLC' && c.templateId.entityName === entity;
+
+/** The ledger read refuses a timestamp outside Daml's range, but a caller's `minTimeout` may lie beyond the ±8.64e15 ms a Date holds. */
+const isoOf = (ms: number): string => (Math.abs(ms) <= 8.64e15 ? new Date(ms).toISOString() : `${ms} ms since the epoch`);
 
 /** A Daml timestamp (microseconds) in epoch milliseconds. */
 const timeOf = (value: Value | undefined) => (value?.sum.oneofKind === 'timestamp' ? Number(BigInt(value.sum.timestamp) / 1000n) : undefined);

@@ -164,9 +164,9 @@ describe('the whole tree of an allocation, not just its root', () => {
     const past = new Date(Date.now() - 60 * 60_000).toISOString();
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { [field]: past } })], terms(MAKER)), new RegExp(`${field} is .* already in the past`));
   });
-  test('BUG-1919: a settleBefore beyond what a Date holds (a Daml int64) is refused, not thrown as a RangeError', async () => {
+  test('BUG-1919: a settleBefore beyond what a Date holds (a Daml int64) is refused at read, never thrown as a RangeError', async () => {
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { settleBefore: 9_000_000_000_000_000_000n } })], terms(MAKER)),
-      /settleBefore is 9000000000000000 ms since the epoch, further ahead/);
+      /cannot be read \(time 9000000000000000000 is outside the range of a Daml timestamp\)/);
   });
   test('BUG-1919: a NaN now or settlement window is refused, never a bound every deadline passes', async () => {
     for (const over of [{ now: NaN }, { maxWindowMs: NaN }, { maxWindowMs: Infinity }]) {
