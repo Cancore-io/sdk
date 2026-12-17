@@ -151,8 +151,10 @@ export class Settler {
   start(): void {
     if (this.timer && !this.stopped) return;
     this.stopped = false;
+    // A sweep still running from before a stop() + start() does not loop again: only the current timer does.
     const loop = () => {
-      this.timer = this.options.clock.schedule(this.settings.pullIntervalMs, () => void this.sweep().finally(() => this.stopped || loop()));
+      const timer: Cancel = this.options.clock.schedule(this.settings.pullIntervalMs, () => void this.sweep().finally(() => this.stopped || this.timer !== timer || loop()));
+      this.timer = timer;
     };
     void this.sweep();
     loop();
@@ -527,12 +529,10 @@ export class Settler {
       if (registered.party !== party || registered.registry.state !== 'ACTIVE' || !registered.registry.entryCid) {
         throw new SettleError('not-ready', `the registry entry of the party is ${registered.registry.state}`);
       }
-      if (this.stopped) throw new SettleError('unavailable', 'settlement stopped');
       const submitted = await canton.run(
         'intent.settle',
         { orderHash },
-        checkIntentSettle({ publicKey: canton.publicKey, party, intent, feeBps: BigInt(built.order.feeBps as string), proof: expected, entryCid: registered.registry.entryCid, factories: canton.registries }),
-      );
+        checkIntentSettle({ publicKey: canton.publicKey, party, intent, feeBps: BigInt(built.order.feeBps as string), proof: expected, entryCid: registered.registry.entryCid, factories: canton.registries }), { halted: () => this.stopped });
       updateId = submitted.updateId ?? submitted.operationId;
     } catch (error) {
       await this.release(orderHash);

@@ -1098,4 +1098,46 @@ describe('BUG-1915: Settler start/stop', () => {
     await flush();
     expect(w.clock.pending).toBe(before);
   });
+  test('BUG-1915 stop() + start() during a sweep: the old sweep does not loop again, one loop runs', async () => {
+    const w = await world();
+    let releaseSweep!: () => void;
+    const sweeping = new Promise<void>((resolve) => (releaseSweep = resolve));
+    const list = jest.spyOn(w.store, 'listOpenOrders').mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+      await sweeping;
+      return [];
+    });
+    w.settler.start();
+    w.clock.advance(5_000);
+    await flush();
+    expect(list).toHaveBeenCalledTimes(2);
+    w.settler.stop();
+    w.settler.start();
+    const running = w.clock.pending;
+    releaseSweep();
+    await flush();
+    expect(w.clock.pending).toBe(running);
+    w.settler.stop();
+  });
+
+  test('BUG-1915 stop() while the first open order is swept: the next order is not read', async () => {
+    const w = await world();
+    const other = `0x${'ef'.repeat(32)}` as Hex;
+    jest.spyOn(w.store, 'listOpenOrders').mockResolvedValue([w.orderHash, other]);
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+    const withOrder = w.store.withOrder.bind(w.store);
+    const read: Hex[] = [];
+    jest.spyOn(w.store, 'withOrder').mockImplementation(async (hash, work) => {
+      read.push(hash);
+      if (hash === w.orderHash && read.length === 1) await first;
+      return withOrder(hash, work);
+    });
+    const sweeping = w.settler.sweep();
+    await flush();
+    expect(read).toEqual([w.orderHash]);
+    w.settler.stop();
+    releaseFirst();
+    await sweeping;
+    expect(read).not.toContain(other);
+  });
 });

@@ -23,7 +23,7 @@ import {
 } from '@cancore/contracts';
 import { CantonRefusal, RegistryTransferRefusal } from '../canton/legs';
 import { CantonSubmitUnknown, type RunHooks } from '../canton/operations';
-import { GatewayError } from '../errors';
+import { FillerStoppedError, GatewayError } from '../errors';
 import type { FillRecord, TicketRecord } from '../store';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, FakeClock, InMemoryFillerStore } from '../testing';
 import { FillerChains } from '../chain';
@@ -69,6 +69,7 @@ function harness(opts: { validUntilSec?: number; validFromSec?: number; script: 
   const asked: unknown[] = [];
   const operations = {
     fill: async (expectation: unknown, hooks: RunHooks = {}) => {
+      if (hooks.halted?.()) throw new FillerStoppedError('delivery.fill: stopped, nothing is submitted');
       calls.push(clock.now());
       asked.push(expectation);
       const step = script.shift() ?? 'closed-at-prepare';
@@ -371,5 +372,26 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     await expect(h.run(stopped)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('another replica') });
     await h.advance(10_001);
     expect(h.calls).toHaveLength(0);
+  });
+  test('BUG-1915 a delivery stopped once its claim is written prepares nothing, frees the claim and refuses nothing', async () => {
+    const h = harness({ script: ['commit'] });
+    await h.seed(h.ticket);
+    const stopped = h.make('replica-1');
+    stopped.stop();
+    await expect(h.run(stopped)).resolves.toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
+    expect(h.calls).toHaveLength(0);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(h.events.events).not.toContainEqual(expect.objectContaining({ stage: 'fill.refused' }));
+  });
+
+  test('BUG-1915 an Executor started again after stop() delivers Canton tickets again', async () => {
+    const h = harness({ script: ['commit'] });
+    const w = wired(h);
+    await w.executor.start();
+    w.executor.stop();
+    await w.executor.start();
+    await h.seed(receipted(h));
+    await expect(w.executor.deliver(ORDER_HASH, 0)).resolves.toMatchObject({ status: 'sent', txHash: cantonFillRef('upd-1') });
+    w.executor.stop();
   });
 });

@@ -30,6 +30,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { evmChainNumber, type EvmChainId } from '../chains';
 import { ChainReadError, quantity, toQuantity, type ChainClient } from '../chain/client';
+import { FillerStoppedError } from '../errors';
 import type { Logger } from '../runtime';
 import type { TransactionSigner } from '../signer';
 import type { FillerStore, InFlightKind, InFlightTransaction, NonceLease, NonceRecord } from '../store';
@@ -151,6 +152,8 @@ export interface TransactionDriverOptions {
   logger: Logger;
   /** Called when `pending` looks inflated; the allocation goes on with the bound. */
   onSuspectNonce?: (suspect: SuspectNonce) => void;
+  /** True once the delivery is stopped: nothing is signed or broadcast after that. */
+  halted?: () => boolean;
 }
 
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
@@ -370,6 +373,7 @@ export class TransactionDriver {
    * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
   async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
+    this.refuseHalted();
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
     const tx: InFlightTransaction = {
@@ -395,6 +399,8 @@ export class TransactionDriver {
 
   /** `eth_sendRawTransaction`; an answer that the node already has it, or that its nonce is spent, is not an error. */
   async broadcast(tx: InFlightTransaction): Promise<void> {
+    // A transaction recorded before the stop stays on its nonce: the tracker of the next start broadcasts it.
+    this.refuseHalted();
     try {
       await this.options.client.request('eth_sendRawTransaction', [tx.raw]);
     } catch (error) {
@@ -405,6 +411,10 @@ export class TransactionDriver {
       }
       throw error;
     }
+  }
+
+  private refuseHalted(): void {
+    if (this.options.halted?.()) throw new FillerStoppedError(`${this.chain}: delivery stopped, nothing is signed or broadcast`);
   }
 
   // -- reading ------------------------------------------------------------------

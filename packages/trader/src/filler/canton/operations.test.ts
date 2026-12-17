@@ -1,7 +1,7 @@
 import type { Hex } from '@cancore/contracts';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
-import { GatewayError } from '../errors';
+import { FillerStoppedError, GatewayError } from '../errors';
 import {
   createFakeFetch,
   createFakeGatewayLogin,
@@ -147,6 +147,37 @@ describe('other operations', () => {
     await expect(run).rejects.toThrow(/payee is not the filler/);
     expect(seen).toEqual(['legs-test']);
     expect(h.signer.signed).toEqual([]);
+  });
+
+  test('BUG-1915 halted before the run: nothing is prepared, signed or submitted', async () => {
+    const h = harness({ prepared: () => settle(h.clock) });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => true })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.http.requests.filter((r) => r.url.includes('/canton/'))).toEqual([]);
+    expect(h.signer.signed).toEqual([]);
+  });
+
+  test('BUG-1915 halted between the prepare and the signature: nothing is signed or submitted', async () => {
+    const h = harness({ prepared: () => settle(h.clock) });
+    let stopped = false;
+    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => void (stopped = true), { halted: () => stopped });
+    await expect(run).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.signer.signed).toEqual([]);
+    expect(h.submits).toEqual([]);
+  });
+
+  test('BUG-1915 halted while the legs are signed: the signed operation is not submitted and onSigned is not called', async () => {
+    const h = harness({ prepared: () => settle(h.clock) });
+    let stopped = false;
+    const signHash = h.signer.signHash.bind(h.signer);
+    h.signer.signHash = async (hash) => {
+      stopped = true;
+      return signHash(hash);
+    };
+    const onSigned = jest.fn();
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.signer.signed).toHaveLength(1);
+    expect(h.submits).toEqual([]);
+    expect(onSigned).not.toHaveBeenCalled();
   });
 
   test('a topology leg outside party.allocate is refused', async () => {

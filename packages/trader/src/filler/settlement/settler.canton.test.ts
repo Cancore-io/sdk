@@ -7,7 +7,7 @@ import { NODE_KEY, party } from '../canton/fixtures';
 import { CantonRefusal } from '../canton/legs';
 import type { CantonOperations } from '../canton/operations';
 import { Executor } from '../delivery/executor';
-import { GatewayError } from '../errors';
+import { FillerStoppedError, GatewayError } from '../errors';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { FillRecord, TicketRecord } from '../store';
@@ -81,7 +81,8 @@ async function world(options: { canton?: boolean; refundAfterS?: number } = {}) 
     registries: CANTON_TRANSFER_FACTORIES,
     intent: jest.fn(async () => structuredClone(intent)),
     party: jest.fn(async () => registered),
-    run: jest.fn(async (op: string, params: unknown, check: (prepared: never, txs: never[]) => unknown) => {
+    run: jest.fn(async (op: string, params: unknown, check: (prepared: never, txs: never[]) => unknown, hooks?: { halted?: () => boolean }) => {
+      if (hooks?.halted?.()) throw new FillerStoppedError(`${op}: stopped, nothing is submitted`);
       runs.push({ op, params, check });
       return { type: 'canton.submitted', op, operationId: 'op-1', updateId: '1220abcd', result: {} };
     }),
@@ -358,5 +359,31 @@ describe('Settler on a Canton source: the settle window, as on an EVM source (BU
     await w.settler.sweep();
     expect(w.pulls).toHaveLength(0);
     expect(w.canton.intent).not.toHaveBeenCalled();
+  });
+});
+
+// BUG-1915: a stop() that lands while the intent and the party are read submits no SwapIntent_SettleWithProof and frees the claim.
+describe('BUG-1915: Settler on a Canton source after stop()', () => {
+  test('BUG-1915 stop() while the intent is read: nothing is submitted, the settlement claim is released, nothing is refused', async () => {
+    const w = await world();
+    let releaseIntent!: () => void;
+    const reading = new Promise<void>((resolve) => (releaseIntent = resolve));
+    const intent = w.canton.intent.getMockImplementation()!;
+    w.canton.intent.mockImplementationOnce(async () => {
+      await reading;
+      return intent();
+    });
+    const settling = w.handlers.get('settle.attestations')!(w.delivery());
+    await flush();
+    expect(w.canton.intent).toHaveBeenCalledTimes(1);
+    w.settler.stop();
+    releaseIntent();
+    await settling;
+    await flush();
+    expect(w.canton.run).toHaveBeenCalledTimes(1);
+    expect(w.runs).toEqual([]);
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(w.stages('settle.confirmed')).toEqual([]);
+    expect(w.stages('settle.refused')).toEqual([]);
   });
 });

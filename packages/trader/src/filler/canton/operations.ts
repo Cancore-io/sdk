@@ -33,7 +33,7 @@ import type {
 import { encodeCantonAmount } from '@cancore/contracts';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { GatewayError } from '../errors';
-import { FillerConfigError } from '../errors';
+import { FillerConfigError, FillerStoppedError } from '../errors';
 import { createSealer, type Sealer, type Unsealed } from '../protocol/envelope';
 import { GatewayRest } from '../protocol/rest';
 import { silentLogger, systemClock, type Clock, type HttpFetch, type Logger } from '../runtime';
@@ -61,6 +61,8 @@ export interface RunHooks {
    * submit is thrown as `CantonSubmitUnknown` (the cause inside it).
    */
   onSigned?: (operationId: string) => void | Promise<void>;
+  /** True once the caller is stopped: then nothing is prepared, and nothing signed is submitted. */
+  halted?: () => boolean;
 }
 
 /**
@@ -200,6 +202,10 @@ export class CantonOperations {
    */
   async run<K extends CantonOp>(op: K, params: CantonOpParams[K], check: CantonOpCheck<K>, hooks: RunHooks = {}): Promise<SubmittedOf<K>> {
     const { clock, logger } = this.options;
+    const refuseHalted = () => {
+      if (hooks.halted?.()) throw new FillerStoppedError(`${op}: stopped, nothing is submitted`);
+    };
+    refuseHalted();
     const request = await this.options.seal<CantonPrepare>({ type: 'canton.prepare', id: this.options.nextId(), op, params } as Unsealed<CantonPrepare>);
     const prepared = (await this.options.rest.postCanton('prepare', request)).frame as unknown as PreparedOf<K>;
     const operationId = prepared.operationId;
@@ -231,6 +237,7 @@ export class CantonOperations {
       }
     }
     await check(prepared, transactions);
+    refuseHalted();
 
     const signatures = [];
     for (const leg of prepared.legs) {
@@ -239,6 +246,7 @@ export class CantonOperations {
       signatures.push({ legId: leg.legId, signature });
     }
     logger.info('canton: signed', { op, operationId, legs: prepared.legs.length });
+    refuseHalted();
     if (!hooks.onSigned) return this.submit(op, operationId, signatures);
     // From here a submit may reach the ledger: whatever fails after this point leaves the outcome unknown.
     await hooks.onSigned(operationId);

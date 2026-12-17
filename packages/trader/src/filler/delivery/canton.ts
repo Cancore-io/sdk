@@ -45,7 +45,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { CantonRefusal, RegistryTransferRefusal } from '../canton/legs';
 import { CantonSubmitUnknown, type CantonOperations } from '../canton/operations';
-import { GatewayError } from '../errors';
+import { FillerStoppedError, GatewayError } from '../errors';
 import type { EventSink, FillerEvent } from '../events';
 import type { Clock, Logger } from '../runtime';
 import type { FillerStore, FillRecord, TicketRecord } from '../store';
@@ -88,6 +88,10 @@ export class CantonDelivery {
   private stopped = false;
 
   constructor(private readonly options: CantonDeliveryOptions) {}
+
+  start(): void {
+    this.stopped = false;
+  }
 
   stop(): void {
     this.stopped = true;
@@ -134,10 +138,6 @@ export class CantonDelivery {
         if (fill?.state === 'pending' && fill.owner === instanceId && fill.sentAtMs === undefined) await tx.putFill({ ...fill, sentAtMs, updatedAtMs: await store.now() });
       });
     };
-    if (this.stopped) {
-      await this.release(orderHash, attempt);
-      return { status: 'waiting', detail: 'delivery stopped' };
-    }
     let submitted: Awaited<ReturnType<CantonOperations['fill']>>;
     try {
       submitted = await this.options.operations.fill({
@@ -150,8 +150,10 @@ export class CantonDelivery {
         repayTo: identity.repayTo,
         order: { recipient: offer.order.recipient, outputAsset: offer.order.outputAsset, minReceived: offer.order.minReceived, fillDeadline: offer.order.fillDeadline },
         amountOut: offer.amountOut,
-      }, { onSigned });
+      }, { onSigned, halted: () => this.stopped });
     } catch (error) {
+      // Stopped before the submit: nothing reached the ledger, the attempt is free for the next start.
+      if (error instanceof FillerStoppedError) return this.release(orderHash, attempt).then(() => ({ status: 'waiting', detail: 'delivery stopped' }));
       return this.failed(ticket, error, signedNow || signedBefore, validUntilMs, again);
     }
 
