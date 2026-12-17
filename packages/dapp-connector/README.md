@@ -121,9 +121,9 @@ The stream is SSE, authenticated by a one-shot ticket, and reopened with a fresh
 the connection drops: 3 s after the drop, then doubling up to 30 s between attempts while the
 wallet stays unreachable, and back to 3 s once a stream is up (the stream has no replay buffer,
 and a reconnect storm would only make that worse). A revoked or expired grant (`4100` on
-`connect`, `disconnect`, `status`, `isConnected`, `getActiveNetwork` or the stream ticket) is
-dropped: the retries end, and the next `connect` asks the user again, as it does after
-`disconnect`. `disconnect` lets go of the grant even when the wallet refuses it or cannot be
+`connect`, `status`, `isConnected`, `getActiveNetwork` or the stream ticket) is dropped: the
+retries end, every other method answers `4900` until the next `connect`, and that `connect` asks
+the user again, as it does after `disconnect`. `disconnect` lets go of the grant even when the wallet refuses it or cannot be
 reached; after a `4900` the wallet never heard it, so the grant stays valid there until it
 expires or the user revokes it in the wallet. A `4100` on any other method may mean only that
 the grant lacks that method's scope, so the grant is kept; the next `connect` or `status` tells

@@ -688,24 +688,27 @@ describe('BUG-1925: CancoreProvider recovers from a dead grant and keeps the one
     },
   );
 
-  it.each(['connect', 'status'])('BUG-1925: a 4100 on %s itself drops the grant', async (method) => {
-    const answers: Answer[] =
-      method === 'connect' ? [{ body: { result: { ticket: 't' } } }, REVOKED] : [REVOKED];
-    const { fetchImpl } = transport(answers);
-    const win = consentingWindow('cs_fresh');
-    const provider = new CancoreProvider({
-      host: 'https://app-dev.cancore.app',
-      session: SESSION,
-      fetchImpl,
-      openStream: () => fakeStream(),
-      win,
-    });
+  it.each(['connect', 'status', 'isConnected', 'getActiveNetwork'])(
+    'BUG-1925: a 4100 on %s itself drops the grant',
+    async (method) => {
+      const answers: Answer[] =
+        method === 'connect' ? [{ body: { result: { ticket: 't' } } }, REVOKED] : [REVOKED];
+      const { fetchImpl } = transport(answers);
+      const win = consentingWindow('cs_fresh');
+      const provider = new CancoreProvider({
+        host: 'https://app-dev.cancore.app',
+        session: SESSION,
+        fetchImpl,
+        openStream: () => fakeStream(),
+        win,
+      });
 
-    expect((await failure(provider.request({ method }))).code).toBe(RpcCode.UNAUTHORIZED);
-    await provider.request({ method: 'connect' });
+      expect((await failure(provider.request({ method }))).code).toBe(RpcCode.UNAUTHORIZED);
+      await provider.request({ method: 'connect' });
 
-    expect(win.open).toHaveBeenCalledTimes(1);
-  });
+      expect(win.open).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('BUG-1925: a new grant starts the stream backoff over', async () => {
     let online = true;
@@ -770,6 +773,45 @@ describe('BUG-1925: CancoreProvider recovers from a dead grant and keeps the one
 
     expect((await first).code).toBe(RpcCode.UNAUTHORIZED);
     expect(log).not.toContain('cancore_streamTicket cs_fresh');
+  });
+
+  // `close()` keeps the grant by contract: a stream retry refused on the old
+  // grant after close must not wipe the grant a later connect obtained.
+  it('BUG-1925: a stream retry refused on the old grant after close keeps the new grant', async () => {
+    let release!: () => void;
+    const ticketHeld = new Promise<void>((resolve) => (release = resolve));
+    let tickets = 0;
+    const fetchImpl = jest.fn(async (_url: string, init: RequestInitLike) => {
+      const { method } = JSON.parse(init.body) as { method: string };
+      if (method === 'cancore_streamTicket' && ++tickets === 2) {
+        await ticketHeld;
+        return { ok: false, status: 401, json: async () => REVOKED.body };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: { ticket: 't' } }) };
+    });
+    const first = fakeStream();
+    const { scheduled, schedule } = retries();
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      session: SESSION,
+      fetchImpl,
+      openStream: () => first,
+      schedule,
+      win: consentingWindow('cs_fresh'),
+    });
+
+    await provider.request({ method: 'connect' });
+    first.fire('error', '');
+    scheduled[0]!.run();
+    await flush();
+    provider.close();
+    await provider.request({ method: 'disconnect' });
+    await provider.request({ method: 'connect' });
+    release();
+    await flush();
+
+    await provider.request({ method: 'status' });
+    expect(fetchImpl.mock.calls.at(-1)![1].headers.Authorization).toBe('Bearer cs_fresh');
   });
 
   it('BUG-1925: keeps a grant that only lacks the scope of the method called', async () => {

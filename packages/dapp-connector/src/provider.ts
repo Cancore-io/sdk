@@ -72,7 +72,6 @@ const BASE_SCOPE_METHODS: ReadonlySet<string> = new Set([
   'status',
   'connect',
   'isConnected',
-  'disconnect',
   'getActiveNetwork',
   'cancore_streamTicket',
 ]);
