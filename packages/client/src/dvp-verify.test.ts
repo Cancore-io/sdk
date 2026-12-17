@@ -1086,6 +1086,25 @@ describe('what a second, hostile reading of these verifiers found (CAN-2249)', (
     await refusedWith(verifySendPrepared([inDisclosed], sendTerms), /leg 0 carries a record that names a field twice/);
   });
 
+  test('BUG-1920 a node id said twice is refused: the tree is read by id, and the second node would go unread', async () => {
+    const twice = await remade(await ccTransfer(), (decoded) => {
+      decoded.transaction!.nodes.push(decoded.transaction!.nodes.find((n) => n.nodeId === '0')!);
+    });
+    await refusedWith(verifySendPrepared([twice], sendTerms), /leg 0 carries two nodes under one node id/);
+  });
+
+  test('BUG-1920 a text map that names a key twice is refused, at any depth: read as an object, the last entry would hide the first', async () => {
+    const doubled = { sum: { oneofKind: 'textMap' as const, textMap: { entries: [{ key: 'leg', value: v.numeric('1000.0000000000') }, { key: 'leg', value: v.numeric('0.5000000000') }] } } };
+    for (const value of [doubled, v.list([doubled]), v.record({ inner: doubled })]) {
+      const inChoice = await remade(await ccTransfer(), (decoded) => {
+        const argument = exerciseIn(decoded, '0').chosenValue!.sum;
+        if (argument.oneofKind !== 'record') throw new Error('the choice argument is a record');
+        argument.record.fields.push({ label: 'extra', value });
+      });
+      await refusedWith(verifySendPrepared([inChoice], sendTerms), /leg 0 carries a record or a text map that names a field twice/);
+    }
+  });
+
   test.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])('a name the transaction supplies — %s — finds no pin and is refused as any unpinned name is', async (name) => {
     // An instrument id and a package name are the API's words: looked up as an own entry of the pins, they are just unknown.
     await refusedWith(verifyAcceptPrepared([await acceptTransferLeg({ party: BOT, sender: OWNER, instrument: { id: name, admin: CBTC.admin }, amount: '0.5' })], acceptTerms), /which is not an admin this SDK pins for it/);
