@@ -706,6 +706,7 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     const stopping = handle.stop();
     release();
     await stopping;
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(pages).toEqual([undefined]);
   });
 
