@@ -1,7 +1,7 @@
 import { type Create, type DamlTransaction_Node, Metadata, PreparedTransaction, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { concat, decodePreparedTransaction, hashPreparedTransactionV2, multiHashInput } from './hashing';
+import { concat, decodePreparedTransaction, hashPreparedTransactionV2, int32, multiHashInput } from './hashing';
 import { readPreparedTransaction } from './prepared';
 
 type NodeType = Extract<DamlTransaction_Node['versionedNode'], { oneofKind: 'v1' }>['v1']['nodeType'];
@@ -86,6 +86,7 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
 
   test.each<[string, (tx: PreparedTransaction) => void]>([
     ['metadata.maxRecordTime', (tx) => { tx.metadata!.maxRecordTime = 1n; }],
+    ['metadata.maxRecordTime of 0', (tx) => { tx.metadata!.maxRecordTime = 0n; }],
     ['create.key', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.key = key; }],
     ['exercise.key', (tx) => { const t = v1(tx, '0'); if (t.oneofKind === 'exercise') t.exercise.key = key; }],
     ['exercise.byKey', (tx) => { const t = v1(tx, '0'); if (t.oneofKind === 'exercise') t.exercise.byKey = true; }],
@@ -198,6 +199,11 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     ['a max ledger effective time before 0001', (tx) => { tx.metadata!.maxLedgerEffectiveTime = 2n ** 64n - 62_135_596_800_000_001n; }, 'is outside the range of a Daml timestamp', 'INVALID_VALUE'],
     ['a contract id whose high digit is not hex, which would encode as the id one digit lower', (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = 'g2' + '02'.repeat(33); }, 'not a hex contract id', 'INVALID_HEX'],
     ['a mediator group past int32, which would wrap to a negative group', (tx) => { tx.metadata!.mediatorGroup = 2 ** 31; }, '2147483648 is not an int32', 'INVALID_VALUE'],
+    ['a mediator group below int32, which would wrap to a positive group', (tx) => { tx.metadata!.mediatorGroup = -(2 ** 31) - 1; }, '-2147483649 is not an int32', 'INVALID_VALUE'],
+    ...['0:', '0`'].map((digits): [string, (tx: PreparedTransaction) => void, string, string] => [
+      `a contract id with ${digits[1]}, the character next to the hex digits, which would encode as another id`,
+      (tx) => { const t = v1(tx, '1'); if (t.oneofKind === 'create') t.create.contractId = digits + '02'.repeat(33); }, 'not a hex contract id', 'INVALID_HEX',
+    ]),
   ])('TC-SDK-1903-09: %s is refused, as the library refuses it', async (_what, edit, message, code) => {
     const tx = edited(edit);
     expect(() => hashPreparedTransactionV2(tx)).toThrow(message);
@@ -225,6 +231,10 @@ describe('BUG-1903: hashing scheme V2 hashes every field it is given, or refuses
     tx.transaction!.nodes[10_000]!.nodeId = '0';
     expect(() => readPreparedTransaction(b64(PreparedTransaction.toBinary(tx)))).toThrow('the transaction has 10001 nodes, more than 10000');
   }, 30_000);
+
+  test.each([1.5, Number.NaN, -(2 ** 31) - 1, 2 ** 31])('TC-SDK-1903-13: int32(%p) is refused, not truncated or wrapped', (value) => {
+    expect(() => int32(value)).toThrow(`${value} is not an int32`);
+  });
 
   test('TC-SDK-1903-12: the topology multihash input of 300 000 hashes is built without a stack overflow', () => {
     const hashes = Array.from({ length: 300_000 }, (_, i) => Uint8Array.of(i >> 16, (i >> 8) & 0xff, i & 0xff));
