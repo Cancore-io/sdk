@@ -129,3 +129,32 @@ describe('BUG-1913 GatewayRest: a hung login neither blocks REST for ever nor ov
     expect(h.login.challenges()).toBe(3);
   });
 });
+
+test('BUG-1913: an unbounded read can wait longer than a ticket for login', async () => {
+  const h = harness();
+  h.http.routes['GET /v1/filler/tickets'] = () => ({ status: 200, body: { items: [] } });
+  const auth = h.holdAuth();
+  const read = expect(h.rest.listTickets()).resolves.toEqual([]);
+  await settle();
+  h.clock.advance(TICKET_POST_TIMEOUT_MS + 1);
+  await settle();
+  auth.release(0);
+  await read;
+});
+
+test('BUG-1913: the second login after a 401 is also bounded for ticket POST', async () => {
+  const h = harness();
+  await h.rest.validToken();
+  const auth = h.holdAuth();
+  h.http.routes[`POST /v1/filler/tickets/${ORDER_HASH}/1/receipt`] = () => ({ status: 401, body: {} });
+  let failure: unknown;
+  void h.rest.postTicket({ action: 'receipt', message: h.receipt }).catch((error: unknown) => (failure = error));
+  await settle();
+  expect(auth.count()).toBe(1);
+  h.clock.advance(TICKET_POST_TIMEOUT_MS);
+  await settle();
+  expect(String(failure)).toContain('waiting for a token');
+  auth.release(0);
+  await settle();
+  expect(h.http.requests.filter((r) => r.url.includes('/tickets/'))).toHaveLength(1);
+});
