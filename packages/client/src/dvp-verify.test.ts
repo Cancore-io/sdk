@@ -1272,3 +1272,36 @@ describe('BUG-1899: the signers the ledger holds a node to are the ones the disc
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf([ISSUER])], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
   });
 });
+
+describe('BUG-1917: a lock is what leaves the account, so it never pays for a burn as well', () => {
+  const extra = (legId: 'leg-main' | 'leg-counter', nodes: (id: (n: number) => string) => { nodes: DamlTransaction_Node[]; inputs?: Create[] }) =>
+    fund(legId, undefined, VENUE, { extra: nodes });
+  const counter = LEGS['leg-counter']!;
+
+  test('BUG-1917 an allocation of CBTC that locks the leg and burns another holding of the leg’s amount', async () => {
+    const other = holding('77'.repeat(34), MAKER, CBTC, LEGS['leg-main']!.amount);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-main', (id) => ({ nodes: [spend(id(0), other, MAKER)], inputs: [other] }))], terms(MAKER)), /spends more CBTC than the leg locks/);
+  });
+  test('BUG-1917 an allocation of CC that locks the leg and burns another Amulet of the leg’s amount', async () => {
+    const other = holding('77'.repeat(34), TAKER, CC, counter.amount);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-counter', (id) => ({ nodes: [spend(id(0), other, TAKER)], inputs: [other] }))], terms(TAKER)), /spends more Amulet than the leg locks/);
+  });
+  test('BUG-1917 a CC allocation may burn the holding fee its inputs accrued since their round, and not a unit more', async () => {
+    // An input of round 1 at 0.001 CC a round, spent into change of round 11: 0.01 CC accrued (the honest input's 10 units besides).
+    const old = holding('77'.repeat(34), TAKER, CC, '1', { round: 1, rate: '0.001' });
+    const tree = (change: string) => extra('leg-counter', (id) => {
+      const back = holding('78'.repeat(34), TAKER, CC, change, { round: 11 });
+      return { nodes: [spend(id(0), old, TAKER), createNode(id(1), back)], inputs: [old] };
+    });
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.99')], terms(TAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.9899999989')], terms(TAKER)), /spends more Amulet than the leg locks/);
+  });
+  test('BUG-1917 an Amulet look-alike the DSO does not sign, of a far-off round, frees no holding fee', async () => {
+    const old = holding('77'.repeat(34), TAKER, CC, counter.amount, { round: 1, rate: '1' });
+    const fake = { ...holding('78'.repeat(34), TAKER, CC, '0', { round: 1_000_000_000 }), signatories: [TAKER] };
+    await refused(
+      verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-counter', (id) => ({ nodes: [spend(id(0), old, TAKER), createNode(id(1), fake)], inputs: [old] }))], terms(TAKER)),
+      /spends more Amulet than the leg locks|signed by this account/,
+    );
+  });
+});
