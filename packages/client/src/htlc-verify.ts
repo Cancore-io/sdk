@@ -20,7 +20,7 @@
  */
 import type { Value } from '@canton-network/core-ledger-proto';
 import { instrumentKey } from './dvp-admins';
-import { CLOCK_SKEW_MS, decimalOf, fieldsOf, holdingOf, nodeType, numericOf, openLeg, partyOf, refuser, sameTemplate, sendCost, signerBounds, textOf, trusted, units, type Create, type Leg, type Opened, type Refuse } from './dvp-verify';
+import { ALLOCATION_FACTORY_INTERFACE, ALLOCATION_INTERFACE, CLOCK_SKEW_MS, decimalOf, fieldsOf, holdingOf, nodeType, numericOf, openLeg, partyOf, refuser, sameId, sameInterface, sameTemplate, sendCost, signedBy, signerBounds, textOf, trusted, units, type Create, type Leg, type Opened, type Refuse } from './dvp-verify';
 
 /** The parties and packages a self-custody HTLC may name, pinned per network (see `dvp-admins.ts`). */
 export interface HtlcPins {
@@ -233,8 +233,17 @@ function checkAcceptTree(
   for (const node of nodes.values()) checkAcceptNoAccountSpend(node, opened, what, terms, refuse);
   const htlc = checkCreatedHtlcContract(created, params, what, terms, refuse);
 
-  // The parties of the proposal, and those of the admin's own contracts the accept re-escrows through.
-  const adminContracts = [...inputs.values(), ...created.values()].filter((c) => c.signatories.some((p) => terms.admins.includes(p)));
+  // The parties of the proposal, and those of the admin's own contracts the accept re-escrows through: the factory it names and
+  // the proposal's allocations, each only when a node runs the standard's choice on it. Any other contract is the API's word alone.
+  const root = opened.root?.oneofKind === 'exercise' ? fieldsOf(opened.root.exercise.chosenValue) : undefined;
+  const runs = (cid: string | undefined, choices: string[], pinned: (id: { packageId: string; moduleName: string; entityName: string } | undefined) => boolean) =>
+    cid !== undefined && [...nodes.values()].some((n) => ((t) => t?.oneofKind === 'exercise' && t.exercise.contractId === cid && choices.includes(t.exercise.choiceId) && pinned(t.exercise.interfaceId))(nodeType(n)));
+  const factory = contractIdIn(root?.get('acceptFactoryCid'));
+  const anchors = [
+    ...(runs(factory, ['AllocationFactory_Allocate'], (id) => sameId(id, ALLOCATION_FACTORY_INTERFACE)) ? [factory] : []),
+    ...[params.get('allocationCid'), params.get('feeAllocationCid')].map(contractIdIn).filter((cid) => runs(cid, ['Allocation_ExecuteTransfer', 'Allocation_Withdraw'], (id) => sameInterface(id, ALLOCATION_INTERFACE))),
+  ].map((cid) => inputs.get(cid!));
+  const adminContracts = anchors.filter((c): c is Create => !!c && c.signatories.some((p) => terms.admins.includes(p)));
   const allowed = new Set([
     terms.party, ...terms.admins, ...[...params.values()].flatMap((v) => partiesOf(v)),
     ...adminContracts.flatMap((c) => [...c.signatories, ...c.stakeholders]),
@@ -247,11 +256,17 @@ function checkAcceptNodeOrigin(node: { nodeId: string } & Parameters<typeof node
   const type = nodeType(node)!;
   if (type === root) return;
   const on = type.oneofKind === 'create' ? type.create : inputs.get(contractOf(type)) ?? created.get(contractOf(type));
-  const fromHtlc = !!on && trusted(terms.packages as Record<string, string[]>, on.packageName, on.templateId?.packageId) && on.templateId?.moduleName === 'HTLC.HTLC';
-  if (!fromHtlc && !on?.signatories.some((p) => terms.admins.includes(p))) {
+  if (!on || !runsTrustedCode(type, on, terms)) {
     refuse(`node ${node.nodeId} runs on a ${on?.templateId?.entityName ?? 'contract'} that is neither the HTLC package's nor the instrument admin's`);
   }
   if (type.oneofKind === 'exercise' && type.exercise.actingParties.includes(terms.party)) refuse(`this account acts below the accept, in node ${node.nodeId}`);
+}
+
+/** An exercise or fetch runs the code of its own node's package, under the signatories its node names: both are held, not only the contract's. */
+function runsTrustedCode(type: NonNullable<ReturnType<typeof nodeType>>, on: Create, terms: AcceptCounterTerms): boolean {
+  const command = type.oneofKind === 'exercise' ? type.exercise : type.oneofKind === 'fetch' ? type.fetch : undefined;
+  if (isHtlcCode(on, terms) && (!command || isHtlcCode(command, terms))) return true;
+  return command ? sameTemplate(on, command) && signedBy(on, command, terms.admins) : on.signatories.some((p) => terms.admins.includes(p));
 }
 
 function checkAcceptNoAccountSpend(node: Parameters<typeof nodeType>[0], { root, inputs, created }: Opened, what: string, terms: AcceptCounterTerms, refuse: Refuse): void {
@@ -272,8 +287,14 @@ function checkCreatedHtlcContract(created: Map<string, Create>, params: Map<stri
   return htlc;
 }
 
+const contractIdIn = (value: Value | undefined): string | undefined =>
+  value?.sum.oneofKind === 'optional' ? contractIdIn(value.sum.optional.value) : value?.sum.oneofKind === 'contractId' ? value.sum.contractId : undefined;
+
 const contractOf = (type: NonNullable<ReturnType<typeof nodeType>>) =>
   type.oneofKind === 'exercise' ? type.exercise.contractId : type.oneofKind === 'fetch' ? type.fetch.contractId : '';
+
+const isHtlcCode = (c: { packageName: string; templateId?: { packageId: string; moduleName: string } }, pins: HtlcPins) =>
+  trusted(pins.packages as Record<string, string[]>, c.packageName, c.templateId?.packageId) && c.templateId?.moduleName === 'HTLC.HTLC';
 
 const isHtlcTemplate = (c: { packageName: string; templateId?: { packageId: string; moduleName: string; entityName: string } }, entity: string, pins: HtlcPins) =>
   trusted(pins.packages as Record<string, string[]>, c.packageName, c.templateId?.packageId) && c.templateId?.moduleName === 'HTLC.HTLC' && c.templateId.entityName === entity;
