@@ -11,7 +11,9 @@ export interface ReadPreparedTransaction {
 
 export function readPreparedTransaction(preparedTransactionB64: string): ReadPreparedTransaction {
   const prepared = decodePreparedTransaction(preparedTransactionB64);
-  return { transaction: transactionView(prepared), hash: hashPreparedTransactionV2(prepared) };
+  // The hash first: its limits refuse what the unbounded view would otherwise walk.
+  const hash = hashPreparedTransactionV2(prepared);
+  return { transaction: transactionView(prepared), hash };
 }
 
 const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((byte, i) => byte === b[i]);
