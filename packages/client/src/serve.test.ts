@@ -662,9 +662,33 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     release();
     await stopping;
     await new Promise((resolve) => setTimeout(resolve, 20));
-    // Only the read in flight at stop(): no next page or status, no expired list, no accept.
     expect(calls).toEqual(['listMine:accepted']);
     expect(events).toEqual([]);
+  });
+
+  test('stop() during a later, timer-started poll waits for it, and that poll accepts no incoming transfer', async () => {
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => (release = resolve));
+    let polls = 0;
+    let accepts = 0;
+    const { acct } = account([], async (id) => settledOf(id));
+    Object.assign(acct, {
+      listSwaps: async () => {
+        if (++polls === 2) await reading;
+        return [];
+      },
+      acceptIncoming: async () => (accepts++, { accepted: [], failed: [] }),
+    });
+    const handle = serve(acct, { reconcileMs: 5, acceptIncoming: true }, noneLocked);
+    await until(() => polls === 2);
+    let stopped = false;
+    const stopping = handle.stop().then(() => (stopped = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+    expect(accepts).toBe(1);
+    expect(polls).toBe(2);
   });
 
   test('stop() during the newest expired page reads no older page', async () => {

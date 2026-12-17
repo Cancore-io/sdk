@@ -310,7 +310,6 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
   let timer: ReturnType<typeof setTimeout> | undefined;
   let ticking: Promise<void> | undefined;
   async function tick(): Promise<void> {
-    if (stopper.signal.aborted) return;
     self = undefined; // `/auth/me` once per poll: a changed party is seen within one tick
     try {
       await reconcile();
