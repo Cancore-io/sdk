@@ -605,6 +605,9 @@ live('Executor against the stand router (make intent-genesis)', () => {
       await rpc.request({ method: 'evm_setNextBlockTimestamp', params: [`0x${(BigInt(s.ticket.validUntil) + 1n).toString(16)}`] });
       jumpMs = 61_000;
       await mine(2); // the stamped block is fillConfirmations (2) deep; the base fee stays above the ceiling
+      await waitFor(async () => (await s.store.nonces.listOpen(chain, delivery.address.toLowerCase() as Hex)).flatMap((r) => r.transactions).find((t) => t.kind === 'cancel'), 'the cancel');
+      expect((await s.fill())?.state).toBe('sent');
+      jumpMs = 122_000; // the cancel is stale (replaceAfterMs) and still out of every block
       const failed = await s.state('failed');
       expect(failed.reason).toMatch(/^expired: validUntil/);
       expect(s.stages('fill.expired')).toHaveLength(1);
@@ -615,11 +618,14 @@ live('Executor against the stand router (make intent-genesis)', () => {
       await rpc.request({ method: 'evm_setAutomine', params: [true] });
       await mine(1);
     }
-    await mine(3);
-    await waitFor(async () => ((await open()) === 0 ? true : (await mine(1), undefined)), 'the nonce freed');
-    expect((await s.fill())?.state).toBe('failed');
-    expect(await s.filled()).toBe(false);
-    s.executor.stop();
+    try {
+      await waitFor(async () => ((await open()) === 0 ? true : (await mine(1), undefined)), 'the nonce freed');
+      expect((await s.fill())?.state).toBe('failed');
+      expect(s.stages('fill.cancelled')).toHaveLength(0);
+      expect(await s.filled()).toBe(false);
+    } finally {
+      s.executor.stop();
+    }
   });
 
   /**

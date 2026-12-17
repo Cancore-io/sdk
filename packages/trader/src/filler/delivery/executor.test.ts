@@ -585,7 +585,7 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     executor.stop();
   });
 
-  test('BUG-1710-01: a fill whose cancel cannot be mined under maxFeePerGasWei is failed once validUntil passes fillConfirmations deep with the order unfilled; its nonce stays tracked and is freed later', async () => {
+  test('BUG-1710-01: a fill whose cancel cannot be mined under maxFeePerGasWei is failed once the cancel is stale and validUntil passed fillConfirmations deep with the order unfilled; its nonce stays tracked and is freed later, with one final stage', async () => {
     const w = await world({ ttlS: 60, chain: { maxFeePerGasWei: 50_000_000_000n, fillConfirmations: 2 } });
     const executor = w.executor();
     await executor.start();
@@ -594,9 +594,11 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     w.dst.baseFeePerGas = 100_000_000_000n;
     await w.tick(59_000);
     expect(await fillOf(w)).toMatchObject({ state: 'sent' });
-    await w.tick(2_000);
-    expect(await fillOf(w)).toMatchObject({ state: 'sent' }); // past validUntil at the head, not yet 2 deep
-    await w.tick(2_000);
+    await w.tick(4_000);
+    // Past validUntil, fillConfirmations deep: the cancel just sent may still free the nonce, so the fill waits for it.
+    expect([...w.dst.mempool.values()][0]).toMatchObject({ to: ME, data: '0x' });
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    await w.tick(12_000);
     expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
     expect(w.stages('fill.expired')).toHaveLength(1);
     expect(await openNonce(w)).toBeDefined();
@@ -607,6 +609,7 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     expect(await openNonce(w)).toBeUndefined();
     expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
     expect(w.stages('fill.expired')).toHaveLength(1);
+    expect(w.stages('fill.cancelled')).toHaveLength(0);
     executor.stop();
   });
 

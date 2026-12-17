@@ -772,8 +772,7 @@ export class Executor {
     if (!(await this.deepEnough(t, receipt, depth))) return false;
     await this.gas.report(t, tx, receipt, txs);
     if (receipt.status === 0) {
-      await this.fail(orderHash, attempt, `reverted in block ${receipt.blockNumber}`);
-      this.stage('fill.reverted', orderHash, attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString(), gasUsed: receipt.gasUsed.toString() });
+      if (await this.fail(orderHash, attempt, `reverted in block ${receipt.blockNumber}`)) this.stage('fill.reverted', orderHash, attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString(), gasUsed: receipt.gasUsed.toString() });
       await store.nonces.complete(t.lease, tx.hash);
       return true;
     }
@@ -809,8 +808,7 @@ export class Executor {
   private async cancelled(chain: EvmChainId, tx: InFlightTransaction, txs: readonly InFlightTransaction[], receipt: TransactionReceipt): Promise<void> {
     const fill = txs.find((x) => x.kind === 'fill' && x.orderHash);
     if (!fill?.orderHash || fill.attempt === undefined) return;
-    await this.fail(fill.orderHash, fill.attempt, 'cancelled: validUntil passed before the fill was included');
-    this.stage('fill.cancelled', fill.orderHash, fill.attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString() });
+    if (await this.fail(fill.orderHash, fill.attempt, 'cancelled: validUntil passed before the fill was included')) this.stage('fill.cancelled', fill.orderHash, fill.attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString() });
   }
 
   /** No transaction of the nonce is in a block: resend, replace or cancel. */
@@ -859,9 +857,10 @@ export class Executor {
       return true;
     }
     t.spentTicks = 0;
-    if (fill && !t.fillClosed) await this.failIfExpired(t, fill);
 
     const stale = clock.now() - last.sentAtMs >= this.delivery.replaceAfterMs;
+    // Only once nothing newer can free the nonce: a cancel that keeps up with the fee closes the fill as `cancelled`.
+    if (fill && !t.fillClosed && (t.capped?.hash === last.hash || (last.kind === 'cancel' && stale))) await this.failIfExpired(t, fill);
     if (fill && last.kind !== 'cancel') {
       const validUntil = (t.validUntil ??= await this.validUntilOf(fill));
       if (validUntil !== undefined && (await driver.chainTime()) > validUntil) {
@@ -912,7 +911,9 @@ export class Executor {
 
   /** BUG-1710: past `validUntil` and proved unfilled (`provedUnfilledAfter`), the fill closes `failed`; its nonce stays tracked. */
   private async failIfExpired(t: Tracker, fill: InFlightTransaction): Promise<void> {
-    const [orderHash, attempt, chain] = [fill.orderHash!, fill.attempt!, t.driver.chain];
+    const orderHash = fill.orderHash!;
+    const attempt = fill.attempt!;
+    const chain = t.driver.chain;
     const validUntil = (t.validUntil ??= await this.validUntilOf(fill));
     const readers = this.options.chains.get(chain);
     if (validUntil === undefined || !readers || this.options.clock.now() <= Number(validUntil) * 1000) return;
@@ -920,8 +921,7 @@ export class Executor {
     if (record?.state !== 'confirmed' && record?.state !== 'failed') {
       const block = await provedUnfilledAfter(t.driver, readers.router, this.requiredFillDepth(chain), orderHash, validUntil);
       if (block === undefined) return;
-      await this.fail(orderHash, attempt, `expired: validUntil ${validUntil} passed in block ${block} with the order unfilled`);
-      this.stage('fill.expired', orderHash, attempt, { chain, block: block.toString(), txHash: fill.hash });
+      if (await this.fail(orderHash, attempt, `expired: validUntil ${validUntil} passed in block ${block} with the order unfilled`)) this.stage('fill.expired', orderHash, attempt, { chain, block: block.toString(), txHash: fill.hash });
     }
     t.fillClosed = true;
   }
@@ -1021,13 +1021,14 @@ export class Executor {
     return raw === undefined ? undefined : BigInt(raw);
   }
 
-  /** Closes the attempt `failed`; with `claimOf`, not when another replica took the claim over (false then). */
+  /** Closes the attempt `failed`: true when this call closed it. With `claimOf`: false only when another replica took the claim over. */
   private async fail(orderHash: Hex, attempt: number, reason: string, claimOf?: string): Promise<boolean> {
     return this.options.store.withOrder(orderHash, async (otx) => {
       const fill = await otx.getFill(attempt);
       const takenOver = !!fill && claimOf !== undefined && (fill.state !== 'pending' || fill.owner !== claimOf);
-      if (fill && !takenOver && fill.state !== 'confirmed' && fill.state !== 'failed') await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
-      return !takenOver;
+      const open = !!fill && fill.state !== 'confirmed' && fill.state !== 'failed';
+      if (open && !takenOver) await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
+      return claimOf === undefined ? open : !takenOver;
     });
   }
 
