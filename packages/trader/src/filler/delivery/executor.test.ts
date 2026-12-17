@@ -950,6 +950,45 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
   const deadClaim = (w: Awaited<ReturnType<typeof world>>, leaseUntilMs: number) =>
     w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '100', state: 'pending', owner: 'r2', leaseUntilMs, updatedAtMs: w.clock.now() }));
 
+  test('a claim lost inside the signer publishes neither a nonce transaction nor a broadcast', async () => {
+    const w = await world();
+    const sign = fillSigner.signTransaction.bind(fillSigner);
+    const signer = { ...fillSigner, signTransaction: async (request: Parameters<typeof sign>[0]) => {
+      await deadClaim(w, w.clock.now() + 5_000);
+      return sign(request);
+    } };
+    const executor = w.executor('r1', TIMING, { fillSigners: { 'eip155:56': fillSigner, [DST]: signer } });
+    expect((await executor.deliver(w.orderHash, 0)).status).toBe('tracking');
+    expect(w.fills()).toHaveLength(0);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+    expect((await w.store.nonces.listOpen(DST, fillSigner.address.toLowerCase() as Hex)).flatMap((n) => n.transactions)).toHaveLength(0);
+    executor.stop();
+  });
+
+  test('a slow replica returning from nonce RPC cannot replace a confirmed takeover', async () => {
+    const w = await world();
+    const first = w.executor('r1');
+    const second = w.executor('r2');
+    const request = w.dst.request.bind(w.dst);
+    let held = false;
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+      if (!held && req.method === 'eth_getTransactionCount') {
+        held = true;
+        expect((await fillOf(w))?.owner).toBe('r1');
+        await second.deliver(w.orderHash, 0);
+        await w.tick(10_000);
+        expect((await fillOf(w))?.state).toBe('confirmed');
+      }
+      return request<T>(req);
+    };
+    expect((await first.deliver(w.orderHash, 0)).status).toBe('tracking');
+    expect(held).toBe(true);
+    expect(w.fills()).toHaveLength(1);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', txRef: w.fills()[0]!.hash });
+    first.stop();
+    second.stop();
+  });
+
   test('TC-SDK-BUG-1911-01: its lease still runs → tracked, looked at again when it ends, and the fill goes out', async () => {
     const w = await world();
     await deadClaim(w, w.clock.now() + 5_000);

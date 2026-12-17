@@ -57,7 +57,7 @@ import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRe
 import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '../tickets/terms';
 import { CantonDelivery, isSignedClaim } from './canton';
 import { GasReporter, lateReceipt } from './gas';
-import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
+import { FeeCeilingError, inclusionDepth, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
 import type { FillRefusal } from './refusal';
 import { awaitValidFrom } from './validFrom';
@@ -185,6 +185,8 @@ interface Tracker {
   capped?: { hash: Hex; urgent: boolean };
   cancel?: Cancel;
 }
+
+class ClaimLostError extends Error {}
 
 export class Executor {
   private readonly delivery: Required<Omit<DeliveryOptions, 'approvals' | 'fillAmount'>> & Pick<DeliveryOptions, 'approvals' | 'fillAmount'>;
@@ -514,6 +516,7 @@ export class Executor {
       if (!(await holdClaim(this.options, this.delivery.nonceLeaseTtlMs, orderHash, attempt))) return this.takeover.track(this.options, orderHash, attempt, 'another replica took the attempt over');
       ({ lease, tx } = await this.acquire(driver, async (taken) => ({ lease: taken, tx: await this.sendRecorded(driver, taken, call, gasLimit, await driver.marketFees(), orderHash, attempt) })));
     } catch (error) {
+      if (error instanceof ClaimLostError) return this.takeover.track(this.options, orderHash, attempt, 'another replica took the attempt over');
       if (error instanceof FeeCeilingError) return this.refuse(orderHash, attempt, 'fee-ceiling', error.message, true);
       // Nothing was recorded on a nonce: the attempt is tried again (a held empty nonce is reused).
       return this.retry(orderHash, attempt, validUntilMs, readers, reasonOf(error));
@@ -539,26 +542,27 @@ export class Executor {
   private async sendRecorded(driver: TransactionDriver, lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, orderHash: Hex, attempt: number): Promise<InFlightTransaction> {
     const { store, clock } = this.options;
     const sentAtMs = clock.now();
-    const sending = driver.send(lease, call, gasLimit, fees, { kind: 'fill', orderHash, attempt }, sentAtMs);
-    // The record on the nonce is written before the broadcast; the fill record follows it, whatever the broadcast answered.
-    let tx: InFlightTransaction | undefined;
-    let broadcastError: unknown;
+    if (!(await holdClaim(this.options, this.delivery.nonceLeaseTtlMs, orderHash, attempt))) throw new ClaimLostError();
+    // Signing may outlive the claim. Serialize publication with takeover, keeping signer and RPC outside the lock.
+    let recorded: InFlightTransaction | undefined;
     try {
-      tx = await sending;
+      return await driver.send(lease, call, gasLimit, fees, { kind: 'fill', orderHash, attempt }, sentAtMs, async (signed) => {
+        const accepted = await store.withOrder(orderHash, async (otx) => {
+          const fill = await otx.getFill(attempt);
+          if (fill?.state !== 'pending' || fill.owner !== this.options.instanceId) throw new ClaimLostError();
+          if (!(await store.nonces.recordTransaction(lease, signed))) return false;
+          const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
+          await otx.putFill({ ...rest, txRef: signed.hash, nonce: lease.nonce.toString(), sentAtMs, state: 'sent', updatedAtMs: await store.now() });
+          return true;
+        });
+        if (accepted) recorded = signed;
+        return accepted;
+      });
     } catch (error) {
-      if (error instanceof LeaseLostError) throw error;
-      broadcastError = error;
-      tx = (await driver.record(lease))?.transactions.at(-1);
-      if (!tx) throw error;
+      if (!recorded) throw error;
+      this.options.logger.warn('delivery: broadcast refused, the tracker retries it', { orderHash, attempt, txHash: recorded.hash, error: reasonOf(error) });
+      return recorded;
     }
-    const sent = tx;
-    await store.withOrder(orderHash, async (otx) => {
-      const fill = await otx.getFill(attempt);
-      const { owner: _o, leaseUntilMs: _l, ...rest } = fill ?? ({} as FillRecord);
-      await otx.putFill({ ...rest, orderHash, attempt, chain: driver.chain, amount: fill?.amount ?? '0', txRef: sent.hash, nonce: lease.nonce.toString(), sentAtMs, state: 'sent', updatedAtMs: await store.now() });
-    });
-    if (broadcastError) this.options.logger.warn('delivery: broadcast refused, the tracker retries it', { orderHash, attempt, txHash: sent.hash, error: reasonOf(broadcastError) });
-    return sent;
   }
 
   /** The amount to send: the hook's, or the offer's `amountOut`. */

@@ -28,14 +28,17 @@ export async function holdClaim({ store, instanceId }: ClaimOptions, leaseMs: nu
  * fill reached a nonce is taken over — the nonce sweep never sees such a claim (BUG-1911). One timer per attempt.
  */
 export class ClaimTakeover {
+  private generation = 0;
   private readonly timers = new Map<string, Cancel>();
 
   constructor(private readonly redeliver: (orderHash: Hex, attempt: number) => void) {}
 
   async track({ store, instanceId, clock }: ClaimOptions, orderHash: Hex, attempt: number, detail?: string): Promise<DeliveryResult> {
+    const generation = this.generation;
     const fill = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
     if (fill?.state === 'pending' && fill.owner !== instanceId) {
       const now = await store.now();
+      if (generation !== this.generation) return { status: 'tracking' };
       const key = `${orderHash}:${attempt}`;
       this.timers.get(key)?.();
       this.timers.set(key, clock.schedule(Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1, () => {
@@ -47,6 +50,7 @@ export class ClaimTakeover {
   }
 
   stop(): void {
+    this.generation++;
     for (const cancel of this.timers.values()) cancel();
     this.timers.clear();
   }

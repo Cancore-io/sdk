@@ -369,7 +369,7 @@ export class TransactionDriver {
    * recorded or sent. A broadcast the node refuses is thrown after the record:
    * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
-  async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
+  async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number, record?: (tx: InFlightTransaction) => Promise<boolean>): Promise<InFlightTransaction> {
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
     const tx: InFlightTransaction = {
@@ -385,7 +385,7 @@ export class TransactionDriver {
       ...fees,
       sentAtMs,
     };
-    const recorded = await this.options.store.nonces.recordTransaction(lease, tx);
+    const recorded = record ? await record(tx) : await this.options.store.nonces.recordTransaction(lease, tx);
     // Only a definite answer ends the turn: after a store error the nonce may still be empty.
     if (this.turn?.nonce === lease.nonce) this.endTurn(this.turn);
     if (!recorded) throw new LeaseLostError(lease);
