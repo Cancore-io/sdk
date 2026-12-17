@@ -92,7 +92,8 @@ export interface ServeHandle {
   /**
    * Stop: nothing new is started or signed from here on; resolves once the poll and the handlers in flight are done — a
    * step already being signed is finished, a wait ends within one poll interval (`pollMs`, 5 s by default), and the
-   * poll in flight ends after its current read or, with `acceptIncoming`, after the transfer being accepted.
+   * poll in flight ends after its current read or, with `acceptIncoming`, after the transfer being accepted. The API
+   * reads carry no timeout, so a caller that must stop by a deadline races this promise against its own timer.
    */
   stop(): Promise<void>;
 }
