@@ -112,7 +112,7 @@ export function assertNever(value: never): never {
 
 export function payloadFrom(value: object): SettleAttestationsPayload {
   const parsed = settleAttestationsPayload(value);
-  // Valid JSON is not yet a frame: without a proof object and a signature list every later rule throws a TypeError.
+  // Valid JSON is not yet a frame: without every field in its type and width every later rule, BigInt or digest throws.
   const malformed = settleAttestationsShapeErrors(parsed);
   if (malformed.length > 0) throw new TypeError(malformed.slice(0, 3).join('; '));
   return parsed;

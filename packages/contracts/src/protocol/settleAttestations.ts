@@ -97,27 +97,29 @@ export const isCantonSource = (sourceChainId: string): boolean => sourceChainId.
 type FieldCheck = (value: unknown) => boolean;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const hexOf = (bytes?: number): FieldCheck => (value) => typeof value === 'string' && (bytes === undefined ? /^0x([0-9a-fA-F]{2})*$/ : new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`)).test(value);
+const hexOf = (bytes?: number): FieldCheck => {
+  const pattern = bytes === undefined ? /^0x([0-9a-fA-F]{2})*$/ : new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`);
+  return (value) => typeof value === 'string' && pattern.test(value);
+};
 const uintOf = (bits: number): FieldCheck => (value) => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) < 2 ** bits;
 const decimalOf = (bits: number): FieldCheck => (value) => typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) < 1n << BigInt(bits);
 const isText: FieldCheck = (value) => typeof value === 'string';
 
-// The widths of messages.schema.json: a wider value passes the rules but makes hashFillProof throw.
+// The uint and bytes widths hashFillProof and the router take (the schema bounds decimals by digit count only): a wider value passes the rules but makes hashFillProof throw.
 const bytes32 = hexOf(32);
 const PAYLOAD_FIELDS: Record<string, FieldCheck> = { orderHash: bytes32, attempt: uintOf(32), sourceChainId: isText, setId: uintOf(32), threshold: uintOf(32), refundAfter: decimalOf(64) };
 const PROOF_FIELDS: Record<string, FieldCheck> = {
   kind: uintOf(8), orderHash: bytes32, destination: bytes32, fillRef: bytes32, recipient: bytes32, outputAsset: bytes32,
   amountDelivered: decimalOf(256), filledAt: decimalOf(64), fillerId: bytes32, repayTo: bytes32, attempt: uintOf(32), setId: uintOf(32),
 };
-const SIGNATURE_FIELDS: Record<string, FieldCheck> = { signer: hexOf(20), signature: hexOf() };
+const EVM_SIGNATURE_FIELDS: Record<string, FieldCheck> = { signer: hexOf(20), signature: hexOf() };
+const CANTON_SIGNATURE_FIELDS: Record<string, FieldCheck> = { ...EVM_SIGNATURE_FIELDS, pubKey: hexOf() };
 
 const fieldErrors = (record: Record<string, unknown>, at: string, fields: Record<string, FieldCheck>): string[] =>
   Object.entries(fields).filter(([key, ok]) => !ok(record[key])).map(([key]) => `${at}${key} is malformed`);
 
-const signatureErrors = (entry: unknown, at: string): string[] => {
-  if (!isObject(entry)) return [`${at} is not an object`];
-  return fieldErrors(entry, `${at}.`, 'pubKey' in entry ? { ...SIGNATURE_FIELDS, pubKey: hexOf() } : SIGNATURE_FIELDS);
-};
+const signatureErrors = (entry: unknown, at: string, fields: Record<string, FieldCheck>): string[] =>
+  isObject(entry) ? fieldErrors(entry, `${at}.`, fields) : [`${at} is not an object`];
 
 /**
  * Whether a parsed `settle.attestations` payload holds every field the rules
@@ -132,7 +134,9 @@ export function settleAttestationsShapeErrors(payload: unknown): string[] {
   const errors = fieldErrors(payload, '', PAYLOAD_FIELDS);
   if (isObject(payload.proof)) errors.push(...fieldErrors(payload.proof, 'proof.', PROOF_FIELDS));
   else errors.push('proof is not an object');
-  if (Array.isArray(payload.signatures)) errors.push(...payload.signatures.flatMap((entry, i) => signatureErrors(entry, `signatures[${i}]`)));
+  // As the schema, sourceChainId picks the entry form: cantonSigEntries reads pubKey of every Canton entry.
+  const entryFields = typeof payload.sourceChainId === 'string' && isCantonSource(payload.sourceChainId) ? CANTON_SIGNATURE_FIELDS : EVM_SIGNATURE_FIELDS;
+  if (Array.isArray(payload.signatures)) errors.push(...payload.signatures.flatMap((entry, i) => signatureErrors(entry, `signatures[${i}]`, entryFields)));
   else errors.push('signatures is not a list');
   return errors;
 }

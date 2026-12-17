@@ -228,6 +228,7 @@ describe('invalid payloads a filler MUST refuse (T-7)', () => {
 
 describe('BUG-1916: a payload the rules cannot read is refused, never thrown on', () => {
   const valid = settleAttestationsPayload(evm.ws);
+  const cantonValid = settleAttestationsPayload(canton.ws);
   test('BUG-1916: threshold 0 or missing with no signatures is an error, not an empty list', () => {
     expect(settleAttestationsErrors({ ...valid, threshold: 0, signatures: [] })).toContainEqual('threshold 0 is below 1');
     expect(settleAttestationsErrors({ ...valid, threshold: undefined as never, signatures: [] })).toContainEqual('threshold is malformed');
@@ -243,13 +244,17 @@ describe('BUG-1916: a payload the rules cannot read is refused, never thrown on'
     ['proof.filledAt beyond uint64', { ...valid, proof: { ...valid.proof, filledAt: '18446744073709551616' } }, 'proof.filledAt is malformed'],
     ['proof.kind beyond uint8', { ...valid, proof: { ...valid.proof, kind: 256 } }, 'proof.kind is malformed'],
     ['a signer shorter than an address', { ...valid, signatures: [{ ...valid.signatures[0]!, signer: '0x01' }] }, 'signatures[0].signer is malformed'],
+    ['signatures not a list', { ...valid, signatures: {} }, 'signatures is not a list'],
+    ['a Canton entry with a malformed pubKey', { ...cantonValid, signatures: [{ ...cantonValid.signatures[0]!, pubKey: 1 }] }, 'signatures[0].pubKey is malformed'],
+    ['a Canton entry without pubKey', { ...cantonValid, signatures: [valid.signatures[0]] }, 'signatures[0].pubKey is malformed'],
   ])('BUG-1916: %s', (_, payload, message) => {
     expect(() => settleAttestationsErrors(payload as never)).not.toThrow();
     expect(settleAttestationsErrors(payload as never)).toContainEqual(message);
     expect(settleAttestationsShapeErrors(payload)).toContainEqual(message);
   });
-  test('BUG-1916: both vector payloads have the shape', () => {
+  test('BUG-1916: both vector payloads have the shape; a non-object payload has none', () => {
     expect(settleAttestationsShapeErrors(valid)).toEqual([]);
-    expect(settleAttestationsShapeErrors(settleAttestationsPayload(canton.ws))).toEqual([]);
+    expect(settleAttestationsShapeErrors(cantonValid)).toEqual([]);
+    expect(settleAttestationsShapeErrors(null)).toEqual(['payload is not an object']);
   });
 });
