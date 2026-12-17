@@ -61,7 +61,7 @@ import { FeeCeilingError, inclusionDepth, ReplacementCapError, TransactionDriver
 import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
 import type { FillRefusal } from './refusal';
 import { awaitValidFrom } from './validFrom';
-import { ClaimTakeover, holdClaim } from './claim';
+import { ClaimLostError, ClaimTakeover, holdClaim, recordClaimedFill } from './claim';
 
 // ---------------------------------------------------------------------------
 // Options
@@ -185,8 +185,6 @@ interface Tracker {
   capped?: { hash: Hex; urgent: boolean };
   cancel?: Cancel;
 }
-
-class ClaimLostError extends Error {}
 
 export class Executor {
   private readonly delivery: Required<Omit<DeliveryOptions, 'approvals' | 'fillAmount'>> & Pick<DeliveryOptions, 'approvals' | 'fillAmount'>;
@@ -510,6 +508,11 @@ export class Executor {
     }
     if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`, true);
 
+    return this.sendClaimed(driver, readers, orderHash, attempt, validUntilMs, call, gasLimit);
+  }
+
+  private async sendClaimed(driver: TransactionDriver, readers: ChainReaders, orderHash: Hex, attempt: number, validUntilMs: number, call: TransactionCall, gasLimit: bigint): Promise<DeliveryResult> {
+    const chain = driver.chain;
     let lease: NonceLease;
     let tx: InFlightTransaction;
     try {
@@ -540,21 +543,13 @@ export class Executor {
    * rebroadcasts or replaces it.
    */
   private async sendRecorded(driver: TransactionDriver, lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }, orderHash: Hex, attempt: number): Promise<InFlightTransaction> {
-    const { store, clock } = this.options;
-    const sentAtMs = clock.now();
+    const sentAtMs = this.options.clock.now();
     if (!(await holdClaim(this.options, this.delivery.nonceLeaseTtlMs, orderHash, attempt))) throw new ClaimLostError();
     // Signing may outlive the claim. Serialize publication with takeover, keeping signer and RPC outside the lock.
     let recorded: InFlightTransaction | undefined;
     try {
       return await driver.send(lease, call, gasLimit, fees, { kind: 'fill', orderHash, attempt }, sentAtMs, async (signed) => {
-        const accepted = await store.withOrder(orderHash, async (otx) => {
-          const fill = await otx.getFill(attempt);
-          if (fill?.state !== 'pending' || fill.owner !== this.options.instanceId) throw new ClaimLostError();
-          if (!(await store.nonces.recordTransaction(lease, signed))) return false;
-          const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
-          await otx.putFill({ ...rest, txRef: signed.hash, nonce: lease.nonce.toString(), sentAtMs, state: 'sent', updatedAtMs: await store.now() });
-          return true;
-        });
+        const accepted = await recordClaimedFill(this.options, orderHash, attempt, lease, signed);
         if (accepted) recorded = signed;
         return accepted;
       });

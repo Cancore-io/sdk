@@ -1,6 +1,6 @@
 import type { Hex } from '@cancore/contracts';
 import type { Cancel, Clock } from '../runtime';
-import type { FillerStore } from '../store';
+import type { FillerStore, InFlightTransaction, NonceLease } from '../store';
 import type { DeliveryResult } from './executor';
 
 interface ClaimOptions {
@@ -54,4 +54,18 @@ export class ClaimTakeover {
     for (const cancel of this.timers.values()) cancel();
     this.timers.clear();
   }
+}
+
+export class ClaimLostError extends Error {}
+
+/** Order locking excludes a concurrent takeover between the ownership check and publication. */
+export function recordClaimedFill({ store, instanceId }: ClaimOptions, orderHash: Hex, attempt: number, lease: NonceLease, signed: InFlightTransaction): Promise<boolean> {
+  return store.withOrder(orderHash, async (otx) => {
+    const fill = await otx.getFill(attempt);
+    if (fill?.state !== 'pending' || fill.owner !== instanceId) throw new ClaimLostError();
+    if (!(await store.nonces.recordTransaction(lease, signed))) return false;
+    const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
+    await otx.putFill({ ...rest, txRef: signed.hash, nonce: lease.nonce.toString(), sentAtMs: signed.sentAtMs, state: 'sent', updatedAtMs: await store.now() });
+    return true;
+  });
 }
