@@ -23,12 +23,16 @@
  *   allocations, run with the party's authority) is on a factory of the
  *   instrument's registry (CAN-3352);
  * - the party is credited exactly the payout in unlocked holdings of the
- *   instrument.
+ *   instrument, none of which the settle spends again;
+ * - the party's authority reaches nothing else (BUG-1906): below the root it
+ *   acts only in its registry entry's public fetch and the pinned registry's
+ *   factories, and signs nothing outside them.
  *
  * The summary states the same economics; it is checked, never trusted alone.
  */
 import { cantonInclusiveFeeSplit, type CantonIntent, type FillProofJson, type Hex } from '@cancore/contracts';
 import { isRegistryFactory, registryGuardiansOf, registryPackagesOf } from '@cancore/wallet/canton';
+import { INTENT_PACKAGE_NAME } from './delivery-check';
 import { CANTON_TRANSFER_FACTORIES, holdingTemplateOf, isCnrxRegistry, type CantonTransferFactory } from './factories';
 import { canonicalDecimal, decimal, field, holdingOf, isOwnParty, namesFactoryPin, optionalParty, qualified, refuse, requireCreatingPackage, requirePinnedFactory, sameSet, scaled, soleRoot, subtree, textOf } from './checks';
 import type { CantonOpCheck } from './operations';
@@ -38,6 +42,9 @@ const SWAP_INTENT = 'Intent.SwapIntent:SwapIntent';
 const SETTLE_WITH_PROOF = 'SwapIntent_SettleWithProof';
 const SETTLE_BATCH = 'SettlementFactory_SettleBatch';
 const ALLOCATE = 'AllocationFactory_Allocate';
+const SETTLEMENT_FACTORY = 'Splice.Api.Token.AllocationV2:SettlementFactory';
+/** cancore-intent choices below the settle that run with the party as an actor (`assertFillerEntry`), as `<module>:<entity>.<choice>`. */
+const PAYEE_INTENT_CHOICES: ReadonlySet<string> = new Set(['Intent.FillerRegistry:FillerRegistryEntry.FillerRegistryEntry_PublicFetch']);
 
 export interface IntentSettleExpectation {
   /** The party's Ed25519 public key: the party is in its namespace. */
@@ -107,8 +114,8 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
 
     const { tx, root } = soleRoot(transactions);
     if (!sameSet(tx.actAs, [payee])) refuse('the transaction acts as another party');
-    if (root.templateId !== intent.templateId || qualified(root.templateId) !== SWAP_INTENT || root.choice !== SETTLE_WITH_PROOF) {
-      refuse(`the root is ${qualified(root.templateId)}.${root.choice}, not ${SETTLE_WITH_PROOF} of the intent`);
+    if (root.packageName !== INTENT_PACKAGE_NAME || root.templateId !== intent.templateId || qualified(root.templateId) !== SWAP_INTENT || root.choice !== SETTLE_WITH_PROOF) {
+      refuse(`the root is ${root.packageName} ${qualified(root.templateId)}.${root.choice}, not ${SETTLE_WITH_PROOF} of the intent`);
     }
     if (root.contractId !== intent.intentCid) refuse('the settle is on another contract than the intent');
     requireCreatingPackage(tx, root, 'the settle runs under another package than the one that created the intent');
@@ -142,13 +149,40 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
     // What the party ends up with: unlocked holdings of the instrument, exactly the payout.
     const guardian = registryGuardiansOf(pinned)[intent.asset.admin];
     if (guardian === undefined && isCnrxRegistry(registry)) refuse(`the pin names no guardian for the CNRX registry of ${intent.asset.admin}: nothing tells its holdings from a G' supply's`);
-    // BUG-1613: a batch the admin or G does not sign is a G' supply's factory of the same package.
-    if (isCnrxRegistry(registry) && !isRegistryFactory(batch, intent.asset.admin, registryPackagesOf(pinned), registryGuardiansOf(pinned))) {
-      refuse(`the settlement factory ${batch.templateId} lacks the signature of its admin or guardian`);
-    }
+    checkBatchFactory(batch, intent.asset.admin, pinned);
+    checkPayeeReach(tx, root, payee, expect.entryCid);
     const credited = creditedTo(nodes, payee, intent, registry, guardian);
     if (credited !== payout) refuse(`the party is credited ${decimal(credited)}, not ${decimal(payout)}`);
   };
+}
+
+/** The batch runs on the registry's own settlement factory, of whichever registry (BUG-1906): through the interface, signed by its admin. */
+function checkBatchFactory(batch: ExerciseNode, admin: string, pinned: Readonly<Record<string, readonly CantonTransferFactory[]>>): void {
+  if (qualified(batch.interfaceId) !== SETTLEMENT_FACTORY) refuse('the batch does not exercise the SettlementFactory interface');
+  // BUG-1613: a batch the admin or G does not sign is a G' supply's factory of the same package.
+  if (!isRegistryFactory(batch, admin, registryPackagesOf(pinned), registryGuardiansOf(pinned))) {
+    refuse(`the settlement factory ${batch.templateId} lacks the signature of its admin or guardian`);
+  }
+}
+
+/**
+ * Where the party's authority goes below the settle (BUG-1906), whatever code the root runs: an action that acts as the
+ * party or that it signs is the public fetch of its own registry entry, or a factory of the pinned registry — every
+ * `AllocationFactory_Allocate` and the one `SettlementFactory_SettleBatch`, which the caller has checked as such before —
+ * whose own subtree is the registry's code. A transfer of the payout away, or a contract the party would sign, is refused.
+ */
+function checkPayeeReach(tx: CantonTransaction, root: ExerciseNode, payee: string, entryCid: string): void {
+  const pending = [...root.children];
+  while (pending.length > 0) {
+    const n = tx.nodes[pending.pop() as string] as TransactionNode;
+    if (n.kind === 'create' && n.signatories.includes(payee)) refuse(`the settle makes the party sign ${qualified(n.templateId)} ${n.contractId}`);
+    if (n.kind !== 'exercise' || n.choice === ALLOCATE || n.choice === SETTLE_BATCH) continue;
+    const name = `${qualified(n.templateId)}.${n.choice}`;
+    const lendsPayeeAuthority = n.actingParties.includes(payee) || n.signatories.includes(payee);
+    const readsOwnEntry = n.packageName === INTENT_PACKAGE_NAME && PAYEE_INTENT_CHOICES.has(name) && n.contractId === entryCid;
+    if (lendsPayeeAuthority && !readsOwnEntry) refuse(`the party's authority reaches ${name} ${n.contractId}`);
+    pending.push(...n.children);
+  }
 }
 
 /**
@@ -156,11 +190,13 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
  * G accounts for (CAN-3132): a G' holding of the same template is another supply's.
  */
 function creditedTo(nodes: readonly TransactionNode[], payee: string, intent: CantonIntent, registry: CantonTransferFactory, guardian: string | undefined): bigint {
+  const consumed = new Set(nodes.flatMap((n) => (n.kind === 'exercise' && n.consuming ? [n.contractId] : [])));
   let credited = 0n;
   for (const n of nodes) {
     if (n.kind !== 'create' || n.templateId !== holdingTemplateOf(registry)) continue;
     const h = holdingOf(n.argument, registry);
     if (h.owner !== payee) continue;
+    if (consumed.has(n.contractId)) refuse(`the settle spends ${n.contractId}, a holding it credits the party`);
     if (h.admin !== intent.asset.admin || h.id !== intent.asset.id || h.locked) refuse('the party is credited a locked holding or another instrument');
     if (guardian !== undefined && (h.guardian !== guardian || !n.signatories.includes(guardian))) refuse(`the party is credited ${n.contractId}, which the registry’s guardian ${guardian} does not account for`);
     credited += h.amount;
