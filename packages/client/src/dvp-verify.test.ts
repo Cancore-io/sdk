@@ -1086,11 +1086,11 @@ describe('what a second, hostile reading of these verifiers found (CAN-2249)', (
     await refusedWith(verifySendPrepared([inDisclosed], sendTerms), /leg 0 carries a record that names a field twice/);
   });
 
-  test('BUG-1920 a node id said twice is refused: the tree is read by id, and the second node would go unread', async () => {
+  test('BUG-1920 a node id said twice is refused before the tree is read by id: the hash itself will not take it (BUG-1898)', async () => {
     const twice = await remade(await ccTransfer(), (decoded) => {
       decoded.transaction!.nodes.push(decoded.transaction!.nodes.find((n) => n.nodeId === '0')!);
     });
-    await refusedWith(verifySendPrepared([twice], sendTerms), /leg 0 carries two nodes under one node id/);
+    await refusedWith(verifySendPrepared([twice], sendTerms), /leg 0 cannot be read \(a node id appears twice\)/);
   });
 
   test('BUG-1920 a text map that names a key twice is refused, at any depth: read as an object, the last entry would hide the first', async () => {

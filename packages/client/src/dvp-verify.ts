@@ -191,7 +191,8 @@ export async function verifyDvpPrepared(operation: DvpOperation, prepared: Prepa
  */
 async function readPrepared(tx: PreparedToSign, what: string, party: string, refuse: (reason: string) => never): Promise<PreparedTransaction> {
   if (!tx.preparedTransaction) refuse(`${what} came without its bytes, so its hash cannot be checked`);
-  let recomputed: string, decoded: PreparedTransaction;
+  let recomputed: string;
+  let decoded: PreparedTransaction;
   try {
     decoded = decodePreparedTransaction(tx.preparedTransaction!);
     recomputed = btoa(String.fromCharCode(...hashPreparedTransactionV2(decoded)));
@@ -201,7 +202,6 @@ async function readPrepared(tx: PreparedToSign, what: string, party: string, ref
   if (recomputed !== tx.preparedTransactionHash) refuse(`${what} does not hash to the hash it came with`);
   const actAs = decoded.metadata?.submitterInfo?.actAs ?? [];
   if (actAs.length !== 1 || actAs[0] !== party) refuse(`${what} acts as ${actAs.join(', ') || 'nobody'}, not as this account`);
-  if (new Set(decoded.transaction?.nodes.map((n) => n.nodeId)).size !== (decoded.transaction?.nodes.length ?? 0)) refuse(`${what} carries two nodes under one node id, and the tree is read by id`);
   // One contract id, one contract: every check below reads a disclosed contract by its id, and with
   // two under the same id it would read one while the ledger runs the other.
   const disclosed = (decoded.metadata?.inputContracts ?? []).map((c) => (c.contract.oneofKind === 'v1' ? c.contract.v1.contractId : ''));
