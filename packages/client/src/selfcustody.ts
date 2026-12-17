@@ -394,7 +394,7 @@ export interface TokenCallOptions {
 /** This SDK's default ceiling on the platform fee rate (1.5%): a policy of the SDK, not of the platform. */
 export const DEFAULT_MAX_FEE_RATE = '0.015';
 const DEFAULT_SETTLEMENT_WINDOW_MS = 3 * 60 * 60_000;
-/** A trade's terms without the clock: each prepared step is read against the time it is signed at (BUG-1921). */
+/** A trade's terms without the clock: each prepared step is read against the time it is signed at. */
 type TradeTerms = Omit<DvpTerms, 'now'>;
 /** What `GET /htlc/fee-config` answers; its `maxFeeRate` is not read: the ceiling is this account's `maxFeeRate`. */
 export type FeeConfig = { feeRate?: string; feeRecipient?: string; venue?: string; maxFeeRate?: string };
