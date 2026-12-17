@@ -206,6 +206,18 @@ describe('transaction legs', () => {
     await refusedWith(verifyTransactionLeg(await transactionLeg({ preparedTransaction: b64(new Uint8Array([0xff, 0xff, 0xff])) })), /does not decode/);
   });
 
+  test('BUG-1958: two disclosed contracts under one contract id are refused', async () => {
+    const disclosed = {
+      contract: { oneofKind: 'v1' as const, v1: { lfVersion: '2.1', contractId: '00'.repeat(34), packageName: 'test-pkg', templateId: { packageId: 'aa'.repeat(32), moduleName: 'M', entityName: 'T' }, argument: { sum: { oneofKind: 'unit' as const, unit: {} } }, signatories: [party()], stakeholders: [party()] } },
+      createdAt: 1000000000000000n,
+      eventBlob: new Uint8Array(),
+    };
+    const forgedUnderSameId = structuredClone(disclosed);
+    Object.assign(forgedUnderSameId.contract.v1, { packageName: 'other-pkg', templateId: { packageId: 'bb'.repeat(32), moduleName: 'N', entityName: 'U' }, argument: { sum: { oneofKind: 'text' as const, text: 'forged' } }, signatories: ['other::1220aa'], stakeholders: ['other::1220aa'] });
+    await refusedWith(verifyTransactionLeg(await transactionLeg({}, { inputContracts: [disclosed, forgedUnderSameId] })), /does not decode/);
+    await expect(verifyTransactionLeg(await transactionLeg({}, { inputContracts: [disclosed] }))).resolves.toMatchObject({ inputContracts: [{ contractId: '00'.repeat(34) }] });
+  });
+
   test('the leg kind is closed', () => {
     expect(legKind({ legId: 'a', kind: 'transaction' } as never)).toBe('transaction');
     expect(legKind({ legId: 'b', kind: 'topology' } as never)).toBe('topology');
