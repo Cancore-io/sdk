@@ -3187,6 +3187,43 @@ describe('take: onAccepted marks the trade', () => {
   });
 });
 
+describe('BUG-1924 take: an order cancelled before the take is never marked as this account\'s trade', () => {
+  const create = { sourceNetwork: 'canton', sourceTokenAddress: 'CBTC', sourceTokenName: 'CBTC', sourceAmount: '0.01', targetNetwork: 'canton', targetTokenAddress: 'CC', targetTokenName: 'CC', targetAmount: '5000' };
+
+  test('take() of a cancelled order with no opponent rejects without onAccepted and sends no accept', async () => {
+    const api = venue();
+    const { maker, taker } = await tradingPair(api, [86, 87]);
+    await maker.swap.create(create);
+    Object.assign(api.order, { status: 'cancelled', opponentUserId: null, swapId: null });
+    const mine = jest.fn();
+    await expect(taker.take('o1', { deadlineMs: 1_000, onAccepted: mine } as never)).rejects.toThrow('order o1 is cancelled');
+    expect(mine).not.toHaveBeenCalled();
+    expect(api.takes()).toBe(0);
+  });
+
+  test('serve(): the maker cancels between the daemon\'s look and the take\'s own read; mayBeTrade is false and untake succeeds', async () => {
+    const api = venue();
+    let reads = 0;
+    const fetchImpl: typeof api.fetchImpl = async (url, init) => {
+      // The first read is serve.look (still open); the second is takeOnce's own, after the maker cancelled.
+      if (init.method === 'GET' && new URL(url).pathname === '/orders/o1' && ++reads === 2) {
+        Object.assign(api.order, { status: 'cancelled', opponentUserId: null, swapId: null });
+      }
+      return api.fetchImpl(url, init);
+    };
+    const { maker, taker } = await tradingPair(api, [88, 89], {}, { fetchImpl });
+    await maker.swap.create(create);
+    const events: ServeEvent[] = [];
+    const handle = taker.serve({ reconcileMs: 3_600_000, onEvent: (e) => events.push(e) });
+    handle.take('o1');
+    await until(() => events.some((e) => e.type === 'error'));
+    expect(api.takes()).toBe(0);
+    expect(handle.mayBeTrade('o1')).toBe(false);
+    expect(handle.untake('o1')).toBe(true);
+    await handle.stop();
+  });
+});
+
 describe('serve(): an untake is honoured up to the accept request itself', () => {
   test('the take preflight GET is held past serve.look, untake lands, and no POST accept is ever sent', async () => {
     const api = venue();
