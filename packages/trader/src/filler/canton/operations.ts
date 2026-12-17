@@ -33,7 +33,7 @@ import type {
 import { encodeCantonAmount } from '@cancore/contracts';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { GatewayError } from '../errors';
-import { FillerConfigError } from '../errors';
+import { FillerConfigError, FillerStoppedError } from '../errors';
 import { createSealer, type Sealer, type Unsealed } from '../protocol/envelope';
 import { GatewayRest } from '../protocol/rest';
 import { silentLogger, systemClock, type Clock, type HttpFetch, type Logger } from '../runtime';
@@ -61,6 +61,8 @@ export interface RunHooks {
    * submit is thrown as `CantonSubmitUnknown` (the cause inside it).
    */
   onSigned?: (operationId: string) => void | Promise<void>;
+  /** True once the caller is stopped: then nothing is prepared, and nothing signed is submitted. */
+  halted?: () => boolean;
 }
 
 /**
@@ -91,6 +93,7 @@ export type SubmittedOf<K extends CantonOp> = Extract<CantonSubmitted, { op: K }
 export type CantonOpCheck<K extends CantonOp> = (prepared: PreparedOf<K>, transactions: readonly CantonTransaction[]) => void | Promise<void>;
 
 export interface CantonOperationsOptions {
+  /** Also covers direct calls through filler.canton, which have no delivery or settlement hooks. */
   stopped?: () => boolean;
   rest: Pick<GatewayRest, 'postCanton' | 'getCantonParty' | 'listCantonHoldings' | 'listCantonDeliveryOrders' | 'getCantonIntent' | 'getCantonRecipientReadiness'>;
   /** Seals every filler → filler-gateway message with the message key. */
@@ -114,10 +117,6 @@ const retryable = (error: unknown): boolean => (error instanceof GatewayError ? 
 const lower = (hex: string): Hex => (hex.startsWith('0x') ? hex : `0x${hex}`).toLowerCase() as Hex;
 
 export class CantonOperations {
-  private assertRunning(): void {
-    if (this.options.stopped?.()) throw new Error('Canton operations stopped');
-  }
-
   constructor(private readonly options: CantonOperationsOptions) {}
 
   /** The pinned registries every operation's check holds the registry contracts to. */
@@ -205,7 +204,12 @@ export class CantonOperations {
    */
   async run<K extends CantonOp>(op: K, params: CantonOpParams[K], check: CantonOpCheck<K>, hooks: RunHooks = {}): Promise<SubmittedOf<K>> {
     const { clock, logger } = this.options;
+    const refuseHalted = () => {
+      if (this.options.stopped?.() || hooks.halted?.()) throw new FillerStoppedError(`${op}: stopped, nothing is submitted`);
+    };
+    refuseHalted();
     const request = await this.options.seal<CantonPrepare>({ type: 'canton.prepare', id: this.options.nextId(), op, params } as Unsealed<CantonPrepare>);
+    refuseHalted();
     const prepared = (await this.options.rest.postCanton('prepare', request)).frame as unknown as PreparedOf<K>;
     const operationId = prepared.operationId;
     const refuse = (detail: string): never => {
@@ -239,30 +243,32 @@ export class CantonOperations {
 
     const signatures = [];
     for (const leg of prepared.legs) {
-      this.assertRunning();
+      refuseHalted();
       const signature = lower(await this.options.signer.signHash(hexToBytes(lower(leg.hash).slice(2))));
       if (!HEX.test(signature) || signature.length !== 2 + 128) refuse('the party signer returned no 64-byte signature');
       signatures.push({ legId: leg.legId, signature });
     }
     logger.info('canton: signed', { op, operationId, legs: prepared.legs.length });
-    if (!hooks.onSigned) return this.submit(op, operationId, signatures);
-    // From here a submit may reach the ledger: whatever fails after this point leaves the outcome unknown.
+    refuseHalted();
+    if (!hooks.onSigned) return this.submit(op, operationId, signatures, refuseHalted);
     await hooks.onSigned(operationId);
+    refuseHalted();
+    // Once a submit attempt starts, a stop before a retry cannot rule out an earlier commit.
     try {
-      return await this.submit(op, operationId, signatures);
+      return await this.submit(op, operationId, signatures, refuseHalted);
     } catch (error) {
       throw new CantonSubmitUnknown(op, operationId, error);
     }
   }
 
   /** `canton.submit`, idempotent per operationId: retried on a retryable refusal while attempts last. */
-  private async submit<K extends CantonOp>(op: K, operationId: string, signatures: CantonSubmit['signatures']): Promise<SubmittedOf<K>> {
+  private async submit<K extends CantonOp>(op: K, operationId: string, signatures: CantonSubmit['signatures'], refuseHalted: () => void): Promise<SubmittedOf<K>> {
     const attempts = this.options.submitAttempts ?? 3;
     for (let attempt = 1; ; attempt++) {
-      this.assertRunning();
+      if (attempt > 1) refuseHalted();
       const message = await this.options.seal<CantonSubmit>({ type: 'canton.submit', id: this.options.nextId(), operationId, signatures });
+      refuseHalted();
       try {
-        this.assertRunning();
         const submitted = (await this.options.rest.postCanton('submit', message)).frame as unknown as SubmittedOf<K>;
         if (submitted.operationId !== operationId || submitted.op !== op) throw new CantonRefusal('-', `${op}: the answer is for another operation`);
         this.options.logger.info('canton: submitted', { op, operationId, ...(submitted.updateId ? { updateId: submitted.updateId } : {}) });

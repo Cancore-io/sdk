@@ -5,6 +5,7 @@ import {
   cantonFingerprint,
   createFiller,
   FillerConfigError,
+  FillerStoppedError,
   NotImplementedError,
   type CantonConfig,
   type EscrowVerification,
@@ -217,6 +218,14 @@ describe('the skeleton of sdk.md §3.6', () => {
       expect(filler.canton).toBeInstanceOf(CantonOperations);
       expect(filler.canton?.publicKey).toBe(KEY);
       expect(createFiller(baseConfig()).canton).toBeUndefined();
+    });
+
+    test('BUG-1915 direct Canton operations stop with the filler even without delivery hooks', async () => {
+      const fetch = jest.fn();
+      const filler = createFiller({ ...baseConfig(), canton: canton(), fetch });
+      await filler.stop();
+      await expect(filler.canton!.allocateParty()).rejects.toBeInstanceOf(FillerStoppedError);
+      expect(fetch).not.toHaveBeenCalled();
     });
 
     test('canton.registries replaces the published pins for a network with its own registrar (CAN-1863)', () => {

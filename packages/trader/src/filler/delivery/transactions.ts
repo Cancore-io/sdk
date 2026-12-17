@@ -30,6 +30,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { evmChainNumber, type EvmChainId } from '../chains';
 import { ChainReadError, quantity, toQuantity, type ChainClient } from '../chain/client';
+import { FillerStoppedError } from '../errors';
 import type { Logger } from '../runtime';
 import type { TransactionSigner } from '../signer';
 import type { FillerStore, InFlightKind, InFlightTransaction, NonceLease, NonceRecord } from '../store';
@@ -140,7 +141,6 @@ export interface ReplacementOptions {
 }
 
 export interface TransactionDriverOptions {
-  stopped?: () => boolean;
   chain: EvmChainId;
   client: ChainClient;
   signer: TransactionSigner;
@@ -152,6 +152,8 @@ export interface TransactionDriverOptions {
   logger: Logger;
   /** Called when `pending` looks inflated; the allocation goes on with the bound. */
   onSuspectNonce?: (suspect: SuspectNonce) => void;
+  /** True once the delivery is stopped: nothing is signed or broadcast after that. */
+  halted?: () => boolean;
 }
 
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
@@ -212,7 +214,9 @@ export class TransactionDriver {
   async withNonce<T>(use: (lease: NonceLease) => Promise<T>): Promise<T> {
     const turn = await this.nextTurn();
     try {
-      return await use(this.holdTurn(turn, await this.acquire()));
+      const lease = this.holdTurn(turn, await this.acquire());
+      this.refuseHalted();
+      return await use(lease);
     } finally {
       this.endTurn(turn);
     }
@@ -371,9 +375,11 @@ export class TransactionDriver {
    * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
   async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
-    if (this.options.stopped?.()) throw new Error('delivery stopped');
+    this.refuseHalted();
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
+    // A stop during a slow (remote) signature: the raw is dropped, the nonce stays empty and is reused.
+    this.refuseHalted();
     const tx: InFlightTransaction = {
       hash: `0x${bytesToHex(keccak_256(hexToBytes(raw.slice(2))))}`,
       raw: raw.toLowerCase() as Hex,
@@ -387,7 +393,6 @@ export class TransactionDriver {
       ...fees,
       sentAtMs,
     };
-    if (this.options.stopped?.()) throw new Error('delivery stopped');
     const recorded = await this.options.store.nonces.recordTransaction(lease, tx);
     // Only a definite answer ends the turn: after a store error the nonce may still be empty.
     if (this.turn?.nonce === lease.nonce) this.endTurn(this.turn);
@@ -398,7 +403,8 @@ export class TransactionDriver {
 
   /** `eth_sendRawTransaction`; an answer that the node already has it, or that its nonce is spent, is not an error. */
   async broadcast(tx: InFlightTransaction): Promise<void> {
-    if (this.options.stopped?.()) throw new Error('delivery stopped');
+    // A transaction recorded before the stop stays on its nonce: the tracker of the next start broadcasts it.
+    this.refuseHalted();
     try {
       await this.options.client.request('eth_sendRawTransaction', [tx.raw]);
     } catch (error) {
@@ -409,6 +415,10 @@ export class TransactionDriver {
       }
       throw error;
     }
+  }
+
+  private refuseHalted(): void {
+    if (this.options.halted?.()) throw new FillerStoppedError(`${this.chain}: delivery stopped, nothing is signed or broadcast`);
   }
 
   // -- reading ------------------------------------------------------------------

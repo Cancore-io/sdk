@@ -3,6 +3,7 @@ import { CANCORE_ROUTER_ABI } from '@cancore/contracts';
 import { ChainClient, ChainReadError, FillerChains, fillDepth, hashOrder, readAtDepth, type ChainConfig, type OpenDepth } from '../chain';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import type { FillerEvent, GasSpentEvent, StageEvent } from '../events';
+import { stoppableClock } from '../runtime';
 import type { FillerStore, TicketRecord } from '../store';
 import {
   createRecordingEventSink,
@@ -958,6 +959,7 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(held).toBe(true);
     w.clock.advance(elapsedMs);
     executor.stop();
+    const claims = jest.spyOn(w.store.nonces, 'claimExpired');
     releaseEstimate();
     expect(await delivering).toMatchObject({ status: 'waiting' });
     await w.tick(5_000);
@@ -966,6 +968,7 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(w.stages('fill.refused')).toEqual([]);
     expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
+    expect(claims).not.toHaveBeenCalled();
   });
 
   test('BUG-1915 stop() while an approve already sent is stuck: the allowance wait ends at once, the fill stays pending and its claim is released', async () => {
@@ -993,6 +996,234 @@ describe('BUG-1915: Executor after stop()', () => {
     executor.stop();
     await flush();
     expect(w.clock.pending).toBe(before);
+  });
+
+  /** Holds the first `method` call to the destination until the returned release is called. */
+  const holdRpc = (w: Awaited<ReturnType<typeof world>>, method: string) => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const request = w.dst.request.bind(w.dst);
+    const state = { held: false, release };
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+      if (req.method === method && !state.held) {
+        state.held = true;
+        await gate;
+      }
+      return request<T>(req);
+    };
+    return state;
+  };
+  const sentAnything = (w: Awaited<ReturnType<typeof world>>) => [...w.dst.mempool.values(), ...w.dst.minedTransactions.values()].map((t) => ({ hash: t.hash, to: t.to }));
+
+  test('BUG-1915 stop during fee lookup prevents signing', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const driver = executor.driver(DST)!;
+    const fees = driver.marketFees.bind(driver);
+    jest.spyOn(driver, 'marketFees').mockImplementationOnce(async () => {
+      executor.stop();
+      return fees();
+    });
+    const sign = jest.spyOn(fillSigner, 'signTransaction');
+    try {
+      await executor.deliver(w.orderHash, 0);
+      expect(driver.marketFees).toHaveBeenCalled();
+      expect(sign).not.toHaveBeenCalled();
+      expect(w.fills()).toHaveLength(0);
+    } finally {
+      sign.mockRestore();
+    }
+  });
+
+  test('BUG-1915 stop() while the nonce is taken: the fill is neither signed nor broadcast, it stays pending and its claim is released', async () => {
+    const w = await world();
+    const nonce = holdRpc(w, 'eth_getTransactionCount');
+    const executor = w.executor();
+    const fees = jest.spyOn(executor.driver(DST)!, 'marketFees');
+    const delivering = executor.deliver(w.orderHash, 0);
+    await flush();
+    expect(nonce.held).toBe(true);
+    executor.stop();
+    nonce.release();
+    expect(await delivering).toMatchObject({ status: 'waiting' });
+    expect(fees).not.toHaveBeenCalled();
+    await w.tick(5_000);
+    expect(sentAnything(w)).toEqual([]);
+    expect(w.stages('fill.sent')).toEqual([]);
+    expect(w.stages('fill.refused')).toEqual([]);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+  });
+
+  test('BUG-1915 stop() after the fill is recorded on its nonce: it is not broadcast; the next start broadcasts it', async () => {
+    const w = await world();
+    let releaseRecord!: () => void;
+    const recordWritten = new Promise<void>((resolve) => (releaseRecord = resolve));
+    const record = w.store.nonces.recordTransaction;
+    let recorded = false;
+    w.store.nonces.recordTransaction = async (lease, tx) => {
+      const ok = await record(lease, tx);
+      recorded = true;
+      await recordWritten;
+      return ok;
+    };
+    const executor = w.executor();
+    const delivering = executor.deliver(w.orderHash, 0);
+    await flush();
+    expect(recorded).toBe(true);
+    executor.stop();
+    releaseRecord();
+    expect(await delivering).toMatchObject({ status: 'sent' });
+    await flush();
+    expect(sentAnything(w)).toEqual([]);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    w.store.nonces.recordTransaction = record;
+    const next = w.executor();
+    await next.start();
+    await w.tick(3_000);
+    expect(w.fills()).toHaveLength(1);
+    next.stop();
+  });
+
+  test('BUG-1915 stop() while the lease sweep claims the first chain: the next chain is not claimed', async () => {
+    const w = await world();
+    const src = new FakeChain(56n, 'bsc');
+    const chains = new FillerChains({ 'eip155:56': [src], [DST]: [w.dst] }, { 'eip155:56': { ...POLICY, router: SRC_ROUTER }, [DST]: POLICY }, w.logger);
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+    const claimExpired = w.store.nonces.claimExpired;
+    const claimed: string[] = [];
+    w.store.nonces.claimExpired = async (request) => {
+      claimed.push(request.chain);
+      if (request.chain === 'eip155:56') await first;
+      return claimExpired(request);
+    };
+    const executor = w.executor('r1', undefined, { chains });
+    const starting = executor.start();
+    await flush();
+    expect(claimed).toEqual(['eip155:56']);
+    executor.stop();
+    releaseFirst();
+    await starting;
+    await flush();
+    expect(claimed).toEqual(['eip155:56']);
+  });
+
+  test('BUG-1915 stop() while the first nonce gap is filled: the next gap is not touched', async () => {
+    const w = await world();
+    const address = fillSigner.address.toLowerCase() as Hex;
+    for (let i = 0; i < 2; i++) await w.store.nonces.allocate({ chain: DST, address, owner: 'r2', ttlMs: 5_000, chainNonce: 0n });
+    const executor = w.executor();
+    await executor.start();
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'sent' });
+    expect(w.fills().map((t) => t.nonce)).toEqual([2n]);
+    const driver = executor.driver(DST)!;
+    const withEmptyNonce = driver.withEmptyNonce.bind(driver);
+    let releaseGap!: () => void;
+    const gap = new Promise<void>((resolve) => (releaseGap = resolve));
+    const gaps = jest.spyOn(driver, 'withEmptyNonce').mockImplementation(async (record, use) => {
+      await gap;
+      return withEmptyNonce(record, use);
+    });
+    await w.tick(TIMING.nonceLeaseTtlMs!);
+    expect(gaps).toHaveBeenCalledTimes(1);
+    executor.stop();
+    releaseGap();
+    await flush();
+    expect(gaps).toHaveBeenCalledTimes(1);
+    expect(sentAnything(w).filter((t) => t.to === address)).toEqual([]);
+  });
+
+  test('BUG-1915 recoverSettlement() after stop() claims no lease and signs nothing', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const driver = executor.driver(DST)!;
+    executor.stop();
+    const claimExpired = jest.spyOn(w.store.nonces, 'claimExpired');
+    await expect(executor.recoverSettlement(driver, w.orderHash, 0, { to: DST_ROUTER, data: '0x', value: 0n })).rejects.toThrow('stopped');
+    expect(claimExpired).not.toHaveBeenCalled();
+    expect(sentAnything(w)).toEqual([]);
+  });
+
+  test('BUG-1915 stop() + start() during the lease sweep: the old sweep does not loop again, one loop runs', async () => {
+    const w = await world();
+    const executor = w.executor();
+    await executor.start();
+    let releaseSweep!: () => void;
+    const sweeping = new Promise<void>((resolve) => (releaseSweep = resolve));
+    const claimExpired = w.store.nonces.claimExpired;
+    let held = false;
+    w.store.nonces.claimExpired = async (request) => {
+      if (!held) {
+        held = true;
+        await sweeping;
+      }
+      return claimExpired(request);
+    };
+    w.clock.advance(TIMING.nonceLeaseTtlMs!);
+    await flush();
+    expect(held).toBe(true);
+    executor.stop();
+    await executor.start();
+    const running = w.clock.pending;
+    releaseSweep();
+    await flush();
+    expect(w.clock.pending).toBe(running);
+    executor.stop();
+  });
+
+  test('BUG-1915 on the clock createFiller() stops: stop() during the allowance wait ends it at once and releases the claim', async () => {
+    const w = await world({ allowance: 0n, ttlS: 60 });
+    w.dst.minTip = 10n ** 12n;
+    const timers = stoppableClock(w.clock);
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 }, { clock: timers });
+    const delivering = executor.deliver(w.orderHash, 0);
+    await w.tick(2_000);
+    expect(w.stages('approve.sent')).toHaveLength(1);
+    timers.stop();
+    executor.stop();
+    expect(await Promise.race([delivering, flush().then(() => 'still waiting')])).toMatchObject({ status: 'waiting' });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(w.fills()).toEqual([]);
+  });
+
+  test('BUG-1915 on the clock createFiller() stops: a stop() that lands while the allowance is read again ends the wait at once', async () => {
+    const w = await world({ allowance: 0n, ttlS: 60 });
+    w.dst.minTip = 10n ** 12n;
+    const timers = stoppableClock(w.clock);
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 }, { clock: timers });
+    const delivering = executor.deliver(w.orderHash, 0);
+    await w.tick(2_000);
+    expect(w.stages('approve.sent')).toHaveLength(1);
+    const read = holdRpc(w, 'eth_call');
+    w.clock.advance(TIMING.pollIntervalMs!);
+    await flush();
+    expect(read.held).toBe(true);
+    timers.stop();
+    executor.stop();
+    read.release();
+    expect(await Promise.race([delivering, flush().then(() => 'still waiting')])).toMatchObject({ status: 'waiting' });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+  });
+
+  test('BUG-1915 stop() while the fill is signed: the signed fill is neither recorded nor broadcast, the nonce stays empty', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const sign = fillSigner.signTransaction.bind(fillSigner);
+    let signed = false;
+    const signing = jest.spyOn(fillSigner, 'signTransaction').mockImplementationOnce(async (tx) => {
+      signed = true;
+      executor.stop();
+      return sign(tx);
+    });
+    try {
+      expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting' });
+    } finally {
+      signing.mockRestore();
+    }
+    expect(signed).toBe(true);
+    expect(sentAnything(w)).toEqual([]);
+    expect((await w.store.nonces.listOpen(DST, fillSigner.address.toLowerCase() as Hex)).map((r) => r.transactions.length)).toEqual([0]);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
   });
 });
 
@@ -1520,65 +1751,4 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
     expect(await fillOf(w)).toMatchObject({ state: 'confirmed', inclusion: { header: { hash: included!.inclusion!.blockHash } } });
     executor.stop();
   });
-});
-
-test('BUG-1915 stop during fee lookup prevents signing', async () => {
-  const w = await world();
-  const executor = w.executor();
-  const driver = executor.driver(DST)!;
-  const fees = driver.marketFees.bind(driver);
-  jest.spyOn(driver, 'marketFees').mockImplementationOnce(async () => {
-    executor.stop();
-    return fees();
-  });
-  const sign = jest.spyOn(fillSigner, 'signTransaction');
-  try {
-    await executor.deliver(w.orderHash, 0);
-    expect(driver.marketFees).toHaveBeenCalled();
-    expect(sign).not.toHaveBeenCalled();
-    expect(w.fills()).toHaveLength(0);
-  } finally {
-    sign.mockRestore();
-  }
-});
-
-test('BUG-1915 stopped executor never attempts recovery of a recorded settle', async () => {
-  const w = await world();
-  const executor = w.executor();
-  const driver = executor.driver(DST)!;
-  const call = { to: driver.address, data: '0x' as const, value: 0n };
-  await driver.send(await driver.acquire(), call, 21_000n, await driver.marketFees(), { kind: 'settle', orderHash: w.orderHash, attempt: 0 }, w.clock.now());
-  executor.stop();
-  const recover = jest.spyOn(driver, 'withNonceWork');
-  await expect(executor.recoverSettlement(driver, w.orderHash, 0, { ...call, data: '0x01' })).rejects.toThrow('stopped');
-  expect(recover).not.toHaveBeenCalled();
-});
-
-test('BUG-1915 stop during first nonce gap skips the second', async () => {
-  const w = await world();
-  const executor = w.executor();
-  const driver = executor.driver(DST)!;
-  for (const owner of ['r2', 'r3']) await w.store.nonces.allocate({ chain: DST, address: driver.address, owner, ttlMs: 500, chainNonce: 0n });
-  await executor.start();
-  await executor.deliver(w.orderHash, 0);
-  const gaps = jest.spyOn(driver, 'withEmptyNonce').mockImplementationOnce(async () => {
-    executor.stop();
-    return undefined;
-  });
-  await w.tick(6_000);
-  expect(gaps).toHaveBeenCalledTimes(1);
-});
-
-test('BUG-1915 restart during a nonce sweep keeps only one timer', async () => {
-  const w = await world();
-  const executor = w.executor();
-  jest.spyOn(executor, 'resume').mockResolvedValue(undefined);
-  await executor.start();
-  const running = w.clock.pending;
-  w.clock.advance(TIMING.nonceLeaseTtlMs!);
-  executor.stop();
-  await executor.start();
-  await flush();
-  expect(w.clock.pending).toBe(running);
-  executor.stop();
 });

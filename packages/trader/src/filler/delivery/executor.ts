@@ -50,7 +50,7 @@ import { erc20Allowance } from '../chain/erc20';
 import { fillDepth, type ChainReaders, type FillerChains } from '../chain';
 import type { EvmChainId } from '../chains';
 import type { EventSink, FillerEvent, FillerStage } from '../events';
-import { repeatSweep, type Cancel, type Clock, type Logger } from '../runtime';
+import type { Cancel, Clock, Logger } from '../runtime';
 import type { CantonOperations } from '../canton/operations';
 import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
@@ -196,6 +196,8 @@ export class Executor {
   private settleLostListener: SettleLostListener | undefined;
   private started = false;
   private stopped = false;
+  /** Resolves the allowance waits under way, so a stop() ends them at once: a stoppable clock drops their timers. */
+  private readonly wakers = new Set<() => void>();
   private readonly canton: CantonDelivery | undefined;
   private readonly gas: GasReporter;
 
@@ -237,28 +239,18 @@ export class Executor {
     const readers = this.options.chains.get(chain);
     if (!driver && signer && readers) {
       driver = new TransactionDriver({
-        chain,
-        client: readers.client,
-        signer,
+        chain, client: readers.client, signer,
         store: this.options.store,
         owner: this.options.instanceId,
         leaseTtlMs: this.delivery.nonceLeaseTtlMs,
-        stopped: () => this.stopped,
         fees: {
           feeBumpPercent: this.delivery.feeBumpPercent,
           gasLimitMarginPercent: this.delivery.gasLimitMarginPercent,
           ...(readers.config.maxFeePerGasWei !== undefined ? { maxFeePerGasWei: readers.config.maxFeePerGasWei } : {}),
         },
         logger: this.options.logger,
-        onSuspectNonce: (suspect) =>
-          this.stage('nonce.suspect', undefined, undefined, {
-            chain: suspect.chain,
-            address: suspect.address,
-            pending: suspect.pending.toString(),
-            latest: suspect.latest.toString(),
-            open: suspect.open,
-            used: suspect.used.toString(),
-          }),
+        halted: () => this.stopped,
+        onSuspectNonce: ({ pending, latest, used, ...rest }) => this.stage('nonce.suspect', undefined, undefined, { ...rest, pending: pending.toString(), latest: latest.toString(), used: used.toString() }),
       });
       this.drivers.set(chain, driver);
     }
@@ -286,10 +278,13 @@ export class Executor {
     if (this.started && !this.stopped) return;
     this.started = true;
     this.stopped = false;
-    this.sweep = repeatSweep(this.options.clock, this.delivery.nonceLeaseTtlMs, async () => {
-      await this.claim();
-      if (!this.stopped) await this.topUpConfigured();
-    });
+    this.canton?.start();
+    // A sweep still running from before a stop() + start() does not loop again: only the current timer does.
+    const sweep = () => {
+      const timer: Cancel = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => void this.claim().then(() => this.topUpConfigured()).finally(() => this.stopped || this.sweep !== timer || sweep()));
+      this.sweep = timer;
+    };
+    sweep();
     await this.resume();
   }
 
@@ -298,6 +293,7 @@ export class Executor {
     this.stopped = true;
     this.canton?.stop();
     this.sweep?.();
+    for (const wake of this.wakers) wake();
     for (const tracker of this.trackers.values()) tracker.cancel?.();
     this.trackers.clear();
   }
@@ -385,10 +381,7 @@ export class Executor {
   async acquire<T>(driver: TransactionDriver, use: (lease: NonceLease) => Promise<T>): Promise<T> {
     if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
     await this.claimChain(driver);
-    return driver.withNonce((lease) => {
-      if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
-      return use(lease);
-    });
+    return driver.withNonce(use);
   }
 
   /** Recovers an unlinked settle before a new nonce can be allocated, fenced by the current nonce lease. */
@@ -402,6 +395,8 @@ export class Executor {
     }
     return undefined;
   }
+
+  // -- delivery -------------------------------------------------------------------
 
   /**
    * Delivers a receipted attempt: one worker per attempt in this process;
@@ -609,7 +604,12 @@ export class Executor {
       } catch (error) {
         return this.stopped ? 'retry' : `approve failed: ${reasonOf(error)}`;
       }
-      await new Promise<void>((resolve) => (this.stopped ? resolve() : this.options.clock.schedule(this.delivery.pollIntervalMs, resolve)));
+      await new Promise<void>((resolve) => {
+        const wake = () => this.wakers.delete(wake) && resolve();
+        if (this.stopped) return resolve();
+        this.wakers.add(wake);
+        this.options.clock.schedule(this.delivery.pollIntervalMs, wake);
+      });
     }
   }
 

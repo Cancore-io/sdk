@@ -62,7 +62,7 @@ import type { Executor } from '../delivery/executor';
 import { FeeCeilingError, LeaseLostError, type TransactionCall, type TransactionReceipt } from '../delivery/transactions';
 import type { EventSink, FillerEvent, FillerStage } from '../events';
 import type { Delivery, FillerProtocolClient } from '../protocol/client';
-import { repeatSweep, type Cancel, type Clock, type Logger } from '../runtime';
+import type { Cancel, Clock, Logger } from '../runtime';
 import { type FillRecord, type FillerStore, type InFlightTransaction, isCantonUnknown, type NonceLease, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
 import { cantonFillRef } from '../delivery/canton';
 import { CANTON_ORIGIN_FLOOR, chainsOf, orderOf } from '../tickets/terms';
@@ -151,8 +151,13 @@ export class Settler {
   start(): void {
     if (this.timer && !this.stopped) return;
     this.stopped = false;
-    this.timer = repeatSweep(this.options.clock, this.settings.pullIntervalMs, () => this.sweep());
+    // A sweep still running from before a stop() + start() does not loop again: only the current timer does.
+    const loop = () => {
+      const timer: Cancel = this.options.clock.schedule(this.settings.pullIntervalMs, () => void this.sweep().finally(() => this.stopped || this.timer !== timer || loop()));
+      this.timer = timer;
+    };
     void this.sweep();
+    loop();
   }
 
   stop(): void {
@@ -524,12 +529,10 @@ export class Settler {
       if (registered.party !== party || registered.registry.state !== 'ACTIVE' || !registered.registry.entryCid) {
         throw new SettleError('not-ready', `the registry entry of the party is ${registered.registry.state}`);
       }
-      if (this.stopped) throw new SettleError('unavailable', 'settlement stopped');
       const submitted = await canton.run(
         'intent.settle',
         { orderHash },
-        checkIntentSettle({ publicKey: canton.publicKey, party, intent, feeBps: BigInt(built.order.feeBps as string), proof: expected, entryCid: registered.registry.entryCid, factories: canton.registries }),
-      );
+        checkIntentSettle({ publicKey: canton.publicKey, party, intent, feeBps: BigInt(built.order.feeBps as string), proof: expected, entryCid: registered.registry.entryCid, factories: canton.registries }), { halted: () => this.stopped });
       updateId = submitted.updateId ?? submitted.operationId;
     } catch (error) {
       await this.release(orderHash);
