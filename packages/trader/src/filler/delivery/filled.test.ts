@@ -71,7 +71,7 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
     expect(await locate(restarted)).toEqual({ kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: '5000', fillUntil: '9500' } });
     expect(restarted.ranges).toEqual(closed.ranges);
     expect(await locate(node(14_501n, { known: [tx(9)] }), track)).toMatchObject({ kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet' });
-    expect(await locateFill(node(40_000n).driver, ROUTER, own, AT, {}, undefined, [])).toMatchObject({ kind: 'unseen', why: 'the router holds the fill, the store holds no EVM ticket to bound its Filled log by' });
+    expect(await locateFill(node(40_000n).driver, ROUTER, own, AT, {}, undefined, [])).toMatchObject({ kind: 'unseen', why: 'the router holds the fill, the journaled fill carries no ticket to bound its Filled log by' });
   });
 
   test('BUG-1908-10: a Filled of another attempt counts only with a canonical, successful receipt; our own goes on with its receipt and depth', async () => {
@@ -85,12 +85,15 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
     expect(await located({ logs: [filled(tx(2))], receipt: receiptOf(tx(2), 1), canonical: false })).toMatchObject({ kind: 'unseen', why: 'the fill receipt is not canonical yet' });
   });
 
-  test('BUG-1908-13: once the Filled of our own attempt shows, an empty log read past FILLED_LOOKBACK does not lose it: its receipt is waited for; a Filled of another fill read later still counts', async () => {
+  test('BUG-1908-13: once the Filled of our own attempt shows, an empty log read past FILLED_LOOKBACK does not lose it while the node knows its transaction; a Filled of another fill read later still counts; a reorg that dropped it ends the wait', async () => {
     const track: FillTrack = {};
     expect(await locate(node(10_000n, { logs: [filled(tx(2))] }), track)).toMatchObject({ kind: 'unseen', detail: { txHash: tx(2) } });
     expect(track.ownFill).toBe(tx(2));
-    expect(await locate(node(40_000n), track)).toMatchObject({ kind: 'unseen', detail: { txHash: tx(2) } });
-    expect(await locate(node(40_000n, { receipt: receiptOf(tx(2), 1) }), track)).toMatchObject({ kind: 'own', txHash: tx(2), depth: 31_001n });
+    expect(await locate(node(40_000n, { known: [tx(2)] }), track)).toMatchObject({ kind: 'unseen', detail: { txHash: tx(2) } });
+    expect(await locate(node(40_000n, { known: [tx(2)], receipt: receiptOf(tx(2), 1) }), track)).toMatchObject({ kind: 'own', txHash: tx(2), depth: 31_001n });
     expect(await locate(node(40_000n, { logs: [filled(tx(1), { attempt: 0 })], receipt: receiptOf(tx(1), 1) }), track)).toMatchObject({ kind: 'other', detail: { txHash: tx(1) } });
+    expect(track.ownFill).toBe(tx(2));
+    expect(await locate(node(40_000n), track)).toMatchObject({ kind: 'lost' });
+    expect(track.ownFill).toBeUndefined();
   });
 });

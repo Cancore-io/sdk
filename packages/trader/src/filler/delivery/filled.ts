@@ -1,9 +1,10 @@
 import { CANCORE_ROUTER_ABI, fillerIdHash, type Hex } from '@cancore/contracts';
-import { decodeEventLog, entryOf, topicOf, type AbiEntry } from '../chain/abi';
+import { decodeEventLog, decodeParams, entryOf, selectorOf, topicOf, type AbiEntry } from '../chain/abi';
 import type { ChainClient } from '../chain/client';
 import { inclusionDepth, type TransactionDriver, type TransactionReceipt } from './transactions';
 
 export const FILLED = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'event', 'Filled');
+const FILL_CALL = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill');
 export const FILLED_TOPIC = topicOf(FILLED);
 /**
  * Blocks after the last block of the ticket window that the `Filled` log may take to show (a log index lags the state)
@@ -27,13 +28,24 @@ export interface TicketWindow {
   validUntil: bigint;
 }
 
+/** The window of the ticket a `fill` call carries, the one the router checks it against; undefined for other calldata. */
+export function ticketWindowOf(data: Hex): TicketWindow | undefined {
+  if (!data.startsWith(selectorOf(FILL_CALL))) return undefined;
+  try {
+    const ticket = decodeParams(FILL_CALL.inputs ?? [], `0x${data.slice(10)}`)[2] as Record<string, unknown>;
+    return { validFrom: BigInt(String(ticket.validFrom)), validUntil: BigInt(String(ticket.validUntil)) };
+  } catch {
+    return undefined;
+  }
+}
+
 /** What `locateFill` keeps on a tracked nonce between ticks: none of it depends on when the nonce was first read. */
 export interface FillTrack {
   /** The first block whose timestamp is at or after `validFrom`. */
   fillFrom?: bigint;
   /** The last block whose timestamp is at or before `validUntil`, once the chain is past it. */
   fillUntil?: bigint;
-  /** The transaction the `Filled` of our own attempt, key and filler named: an empty log read later does not undo it. */
+  /** The transaction the `Filled` of our own attempt, key and filler named, or the record's inclusion after a restart: an empty log read later does not undo it. */
   ownFill?: Hex;
 }
 
@@ -122,6 +134,14 @@ async function givenUp(driver: Located, track: FillTrack, to: bigint, journaled:
   return true;
 }
 
+/** Our own fill seen before, while the node knows its transaction: a reorg that dropped it ends the wait for it. */
+async function remembered(driver: Located, track: FillTrack, own: OwnFill): Promise<FilledSeen | undefined> {
+  if (!track.ownFill) return undefined;
+  if (await driver.known(track.ownFill)) return { txHash: track.ownFill, own: true, attempt: own.attempt, deliveryKey: own.deliveryKey.toLowerCase() };
+  track.ownFill = undefined;
+  return undefined;
+}
+
 /**
  * The router held a fill for `own.orderHash` in block `at`. A fill of `own` is mined inside its ticket window, so the
  * logs are read over the blocks of that window, whenever the nonce is first read and across restarts. The attempt is
@@ -130,13 +150,13 @@ async function givenUp(driver: Located, track: FillTrack, to: bigint, journaled:
  * shows, its transaction is kept on `track`: its receipt and depth are waited for however long they take.
  */
 export async function locateFill(driver: Located, router: Hex, own: OwnFill, at: { blockHash: Hex }, track: FillTrack, ticket: TicketWindow | undefined, journaled: readonly Hex[]): Promise<LocatedFill> {
-  if (!ticket) return { kind: 'unseen', why: 'the router holds the fill, the store holds no EVM ticket to bound its Filled log by', detail: {} };
+  if (!ticket) return { kind: 'unseen', why: 'the router holds the fill, the journaled fill carries no ticket to bound its Filled log by', detail: {} };
   const to = await driver.client.resolve(at);
   const window = await windowBlocks(driver, ticket, to, track);
   const logged = filledSeen(await filledLogs(driver.client, router, own.orderHash, window.from, window.to), own);
-  const seen = logged ?? (track.ownFill && { txHash: track.ownFill, own: true, attempt: own.attempt, deliveryKey: own.deliveryKey.toLowerCase() });
-  if (seen && seen.own) track.ownFill = seen.txHash;
-  else if (await givenUp(driver, track, to, journaled)) return { kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: window.from.toString(), fillUntil: track.fillUntil?.toString() } };
+  const seen = logged ?? (await remembered(driver, track, own));
+  if (seen?.own) track.ownFill = seen.txHash;
+  else if (!track.ownFill && (await givenUp(driver, track, to, journaled))) return { kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: window.from.toString(), fillUntil: track.fillUntil?.toString() } };
   const receipt = seen && (await driver.receipt(seen.txHash));
   if (!seen || !receipt) return { kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet', detail: { txHash: seen?.txHash } };
   if (!(await driver.isCanonical(receipt))) return { kind: 'unseen', why: 'the fill receipt is not canonical yet', detail: { txHash: seen.txHash, block: receipt.blockNumber.toString() } };
