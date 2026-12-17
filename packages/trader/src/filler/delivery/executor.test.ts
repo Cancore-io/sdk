@@ -638,11 +638,11 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
 
   /** A fill priced at the ceiling, then a base fee above it: every replacement and cancel is refused by the ceiling. */
   async function cappedAtCeiling() {
-    const w = await world({ ttlS: 60, chain: { maxFeePerGasWei: 1_500_000_000n, fillConfirmations: 2 } });
+    const w = await world({ ttlS: 60, chain: { maxFeePerGasWei: 2_500_000_000n, fillConfirmations: 2 } });
     const executor = w.executor();
     await executor.start();
     await executor.deliver(w.orderHash, 0);
-    w.dst.baseFeePerGas = 2_000_000_000n;
+    w.dst.baseFeePerGas = 3_000_000_000n;
     return { w, executor };
   }
 
@@ -650,9 +650,10 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     const { w, executor } = await cappedAtCeiling();
     await w.tick(15_000);
     expect(w.stages('tx.capped')[0]!.detail).toMatchObject({ kind: 'fill', reason: 'ceiling' });
-    await w.tick(47_000);
+    await w.tick(46_000);
     // The head is past validUntil; the block fillConfirmations deep is stamped validUntil itself, where the router still takes the fill.
     expect(w.dst.timestampOf(w.dst.head)).toBeGreaterThan(w.validUntil);
+    expect(w.dst.timestampOf(w.dst.head - 1n)).toBe(w.validUntil);
     expect(await fillOf(w)).toMatchObject({ state: 'sent' });
     await w.tick(1_000);
     expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
