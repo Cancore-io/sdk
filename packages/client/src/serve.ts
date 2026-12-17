@@ -91,7 +91,8 @@ export interface ServeHandle {
   mayBeTrade(orderId: string): boolean;
   /**
    * Stop: nothing new is started or signed from here on; resolves once the poll and the handlers in flight are done — a
-   * step already being signed is finished, a wait ends within one poll interval (`pollMs`, 5 s by default).
+   * step already being signed is finished, a wait ends within one poll interval (`pollMs`, 5 s by default), and the
+   * poll in flight ends after its current read or, with `acceptIncoming`, after the transfer being accepted.
    */
   stop(): Promise<void>;
 }
@@ -275,6 +276,17 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
   }
 
   let olderPage = 2;
+  // dvp_expired is terminal: a swap withdrawn long ago stays listed, so the newest page alone would fill up
+  // with finished ones. Each poll reads the newest page and one older page in turn, wrapping at the end, so
+  // every expired swap is looked at again within (expired / 100) polls; `done` skips those already clean.
+  async function expiredSwaps(): Promise<HtlcSwap[]> {
+    const newest = await acct.listSwaps({ status: 'dvp_expired', pageSize: PAGE });
+    if (newest.length < PAGE || stopper.signal.aborted) return newest;
+    const older = await acct.listSwaps({ status: 'dvp_expired', page: olderPage, pageSize: PAGE });
+    olderPage = older.length < PAGE ? 2 : olderPage + 1;
+    return [...newest, ...older];
+  }
+
   async function reconcile(): Promise<void> {
     for (const statusFilter of IN_FLIGHT) {
       for (let page = 1; !stopper.signal.aborted; page++) {
@@ -283,17 +295,8 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
         if (items.length < PAGE || page * PAGE >= total) break;
       }
     }
-    // dvp_expired is terminal: a swap withdrawn long ago stays listed, so the newest page alone would fill up
-    // with finished ones. Each poll reads the newest page and one older page in turn, wrapping at the end, so
-    // every expired swap is looked at again within (expired / 100) polls; `done` skips those already clean.
     if (stopper.signal.aborted) return;
-    const newest = await acct.listSwaps({ status: 'dvp_expired', pageSize: PAGE });
-    let older: HtlcSwap[] = [];
-    if (newest.length === PAGE) {
-      older = await acct.listSwaps({ status: 'dvp_expired', page: olderPage, pageSize: PAGE });
-      olderPage = older.length < PAGE ? 2 : olderPage + 1;
-    }
-    for (const swap of [...newest, ...older]) if (swap.orderId) kick(swap.orderId, true);
+    for (const swap of await expiredSwaps()) if (swap.orderId) kick(swap.orderId, true);
     for (const orderId of toTake) if (!refused.has(orderId)) kick(orderId);
     if (acceptIncoming && !stopper.signal.aborted) {
       // Asked right before each accept is signed: a stop() mid-call signs no further transfer.

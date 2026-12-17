@@ -2564,6 +2564,16 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
     expect(failed.map((f) => [f.transfer.contractId, String(f.error)])).toEqual([[hexCid('ti-1'), 'Error: not a transfer I know']]);
   });
 
+  test('BUG-1923 the filter is asked for each transfer only after the previous one was accepted: a stop between them signs no further accept', async () => {
+    const inbox = await madeUp(659, 3);
+    const acceptsBeforeAsked: number[] = [];
+
+    const { accepted } = await inbox.acct.acceptIncoming(() => (acceptsBeforeAsked.push(inbox.asked.length), acceptsBeforeAsked.length < 2));
+
+    expect(acceptsBeforeAsked).toEqual([0, 1, 1]);
+    expect(accepted.map((t) => t.contractId)).toEqual([hexCid('ti-0')]);
+  });
+
   test('a budget of nothing asks for no fee leg, in one accept as in an inbox; a budget that is not a number is refused outright', async () => {
     const none = await madeUp(642, 1);
     const [transfer] = await none.acct.incoming();

@@ -639,14 +639,18 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     let release!: () => void;
     const reading = new Promise<void>((resolve) => (release = resolve));
     let listing = false;
-    const accepts: string[] = [];
+    const calls: string[] = [];
     const { acct } = account([], async (id) => settledOf(id));
-    Object.assign(acct.swap, { listMine: async () => {
+    Object.assign(acct.swap, { listMine: async ({ statusFilter }: { statusFilter: string }) => {
+      calls.push(`listMine:${statusFilter}`);
       listing = true;
       await reading;
       return { items: [], page: 1, pageSize: 100, total: 0 };
     } });
-    Object.assign(acct, { acceptIncoming: async () => (accepts.push('called'), { accepted: [transfer('t1')], failed: [] }) });
+    Object.assign(acct, {
+      listSwaps: async () => (calls.push('listSwaps'), []),
+      acceptIncoming: async () => (calls.push('acceptIncoming'), { accepted: [transfer('t1')], failed: [] }),
+    });
     const events: ServeEvent[] = [];
     const handle = serve(acct, { reconcileMs: 5, acceptIncoming: true, onEvent: (e) => events.push(e) }, noneLocked);
     await until(() => listing);
@@ -658,8 +662,27 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     release();
     await stopping;
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(accepts).toEqual([]);
+    // Only the read in flight at stop(): no next page or status, no expired list, no accept.
+    expect(calls).toEqual(['listMine:accepted']);
     expect(events).toEqual([]);
+  });
+
+  test('stop() during the newest expired page reads no older page', async () => {
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => (release = resolve));
+    const pages: Array<number | undefined> = [];
+    const { acct } = account([], async (id) => settledOf(id));
+    Object.assign(acct, { listSwaps: async ({ page }: { page?: number }) => {
+      pages.push(page);
+      await reading;
+      return Array.from({ length: 100 }, (_, i) => ({ id: `s${i}`, orderId: null }));
+    } });
+    const handle = serve(acct, { reconcileMs: 5 }, noneLocked);
+    await until(() => pages.length === 1);
+    const stopping = handle.stop();
+    release();
+    await stopping;
+    expect(pages).toEqual([undefined]);
   });
 
   test('stop() in the middle of acceptIncoming signs no further transfer, and resolves only after the call', async () => {
