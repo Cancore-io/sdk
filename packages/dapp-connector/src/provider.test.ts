@@ -629,3 +629,130 @@ describe('CancoreProvider — events', () => {
     expect(error.code).toBe(RpcCode.METHOD_NOT_FOUND);
   });
 });
+
+describe('BUG-1925: CancoreProvider recovers from a dead grant and keeps the one that replaced it', () => {
+  const REVOKED: Answer = {
+    ok: false,
+    status: 401,
+    body: { error: { code: RpcCode.UNAUTHORIZED, message: 'grant revoked' } },
+  };
+
+  it('BUG-1925: a dead grant handed in at start fails connect once, and the next connect asks the user', async () => {
+    const { fetchImpl, calls } = transport([REVOKED]);
+    const win = consentingWindow('cs_fresh');
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      session: SESSION,
+      fetchImpl,
+      openStream: () => fakeStream(),
+      win,
+    });
+
+    expect((await failure(provider.request({ method: 'connect' }))).code).toBe(RpcCode.UNAUTHORIZED);
+    await provider.request({ method: 'connect' });
+
+    expect(win.open).toHaveBeenCalledTimes(1);
+    expect(calls.map((call) => call.init.headers.Authorization)).toEqual([
+      'Bearer cs_grant',
+      'Bearer cs_fresh',
+      'Bearer cs_fresh',
+    ]);
+  });
+
+  it('BUG-1925: disconnect lets go of the grant even when the wallet refuses or cannot be reached', async () => {
+    for (const refusal of ['revoked', 'offline'] as const) {
+      const fetchImpl = jest.fn(async (_url: string, init: RequestInitLike) => {
+        const { method } = JSON.parse(init.body) as { method: string };
+        if (method === 'disconnect' && refusal === 'offline') throw new Error('net::ERR_INTERNET_DISCONNECTED');
+        const answer = method === 'disconnect' ? REVOKED : { body: { result: { ticket: 't' } } };
+        return { ok: answer.ok ?? true, status: answer.status ?? 200, json: async () => answer.body };
+      });
+      const stream = fakeStream();
+      const win = consentingWindow('cs_fresh');
+      const provider = new CancoreProvider({
+        host: 'https://app-dev.cancore.app',
+        session: SESSION,
+        fetchImpl,
+        openStream: () => stream,
+        win,
+      });
+
+      await provider.request({ method: 'connect' });
+      const err = await failure(provider.request({ method: 'disconnect' }));
+      expect(err.code).toBe(refusal === 'offline' ? RpcCode.DISCONNECTED : RpcCode.UNAUTHORIZED);
+      expect(stream.closed).toBe(true);
+
+      await provider.request({ method: 'connect' });
+      expect(win.open).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('BUG-1925: keeps a grant that only lacks the scope of the method called', async () => {
+    const { fetchImpl, calls } = transport([
+      { ok: false, status: 401, body: { error: { code: RpcCode.UNAUTHORIZED, message: 'missing wallet:sign' } } },
+      { body: { result: ['acc'] } },
+    ]);
+    const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', session: SESSION, fetchImpl });
+
+    expect((await failure(provider.request({ method: 'signMessage', params: { message: 'hi' } }))).code).toBe(
+      RpcCode.UNAUTHORIZED,
+    );
+
+    expect(await provider.request({ method: 'listAccounts' })).toEqual(['acc']);
+    expect(calls[1]!.init.headers.Authorization).toBe('Bearer cs_grant');
+  });
+
+  // The old ticket answers 4100 only after a new grant replaced it: that refusal
+  // must neither fail the new connect nor wipe the new grant.
+  for (const path of ['connect', 'stream retry'] as const) {
+    it(`BUG-1925: a 4100 on the replaced grant's ticket keeps the new grant (${path})`, async () => {
+      let release!: () => void;
+      const ticketHeld = new Promise<void>((resolve) => (release = resolve));
+      const log: string[] = [];
+      let oldTickets = 0;
+      const fetchImpl = jest.fn(async (_url: string, init: RequestInitLike) => {
+        const { method } = JSON.parse(init.body) as { method: string };
+        const grant = init.headers.Authorization!.replace('Bearer ', '');
+        log.push(`${method} ${grant}`);
+        const held = method === 'cancore_streamTicket' && grant === SESSION.token && ++oldTickets === (path === 'connect' ? 1 : 2);
+        if (held) {
+          await ticketHeld;
+          return { ok: false, status: 401, json: async () => REVOKED.body };
+        }
+        return { ok: true, status: 200, json: async () => ({ result: { ticket: `of ${grant}` } }) };
+      });
+      const streams: Array<ReturnType<typeof fakeStream>> = [];
+      const { scheduled, schedule } = retries();
+      const provider = new CancoreProvider({
+        host: 'https://app-dev.cancore.app',
+        session: SESSION,
+        fetchImpl,
+        openStream: () => (streams.push(fakeStream()), streams[streams.length - 1]!),
+        schedule,
+        win: consentingWindow('cs_fresh'),
+      });
+
+      let first: Promise<unknown>;
+      if (path === 'connect') {
+        first = provider.request({ method: 'connect' });
+      } else {
+        await provider.request({ method: 'connect' });
+        streams[0]!.fire('error', '');
+        scheduled[0]!.run();
+        first = Promise.resolve();
+      }
+      await flush();
+      await provider.request({ method: 'disconnect' });
+      const second = provider.request({ method: 'connect' });
+      await flush();
+      release();
+      await Promise.all([first, second]);
+      await flush();
+
+      expect(await provider.request({ method: 'status' })).toEqual({ ticket: 'of cs_fresh' });
+      expect(log[log.length - 1]).toBe('status cs_fresh');
+      expect(streams[streams.length - 1]!.closed).toBe(false);
+      expect(log.filter((line) => line === 'cancore_streamTicket cs_fresh')).toHaveLength(1);
+    });
+  }
+});

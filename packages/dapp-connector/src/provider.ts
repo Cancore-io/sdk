@@ -62,6 +62,21 @@ const KNOWN_METHODS: ReadonlySet<string> = new Set([
   'cancore_getMessageSignature',
 ]);
 
+/**
+ * Methods the wallet checks against the base scope every grant carries
+ * (`DAPP_RPC_METHOD_SCOPES` in backend). A 4100 on one of these says the grant
+ * itself is revoked or expired; on any other method it may only mean the grant
+ * lacks that method's scope, and the grant is still good for the rest.
+ */
+const BASE_SCOPE_METHODS: ReadonlySet<string> = new Set([
+  'status',
+  'connect',
+  'isConnected',
+  'disconnect',
+  'getActiveNetwork',
+  'cancore_streamTicket',
+]);
+
 /** Event names as they travel on the SSE wire (CAN-776 PR-2). */
 const STREAM_EVENTS = ['connected', 'statusChanged', 'accountsChanged', 'txChanged', 'messageSignature'];
 
@@ -152,11 +167,23 @@ export class CancoreProvider implements Cip0103Provider {
    * also stand in for the new grant's.
    */
   private async disconnect(params: unknown): Promise<unknown> {
-    const result = await this.send('disconnect', params);
+    const session = this.session;
+    try {
+      return await this.send('disconnect', params);
+    } finally {
+      // Even when the wallet refused or was unreachable: the dApp asked to let
+      // go, and a kept grant that is already dead would answer 4100 forever.
+      if (session) this.forget(session);
+    }
+  }
+
+  /** Only the grant still held: a newer one is not what the wallet just answered about. */
+  private forget(session: CancoreSession): void {
+    if (this.session !== session) return;
     this.stream?.close();
     this.stream = null;
     this.session = null;
-    return result;
+    this.streamFailures = 0;
   }
 
   private beginCeremony(): Promise<CancoreSession> {
@@ -199,7 +226,11 @@ export class CancoreProvider implements Cip0103Provider {
     } | null;
 
     const failure = readRpcError(body);
-    if (failure) throw failure;
+    if (failure) {
+      // A dead grant would otherwise skip every next ceremony and answer 4100 for good.
+      if (failure.code === RpcCode.UNAUTHORIZED && BASE_SCOPE_METHODS.has(method)) this.forget(session);
+      throw failure;
+    }
     if (!response.ok) {
       throw rpcError(RpcCode.INTERNAL, `The wallet answered HTTP ${response.status} with no RPC error`);
     }
@@ -228,7 +259,14 @@ export class CancoreProvider implements Cip0103Provider {
     const openStream = this.options.openStream ?? defaultStream;
     if (!openStream) return;
     const session = this.session;
-    const issued = (await this.send('cancore_streamTicket', undefined)) as { ticket?: unknown };
+    let issued: { ticket?: unknown };
+    try {
+      issued = (await this.send('cancore_streamTicket', undefined)) as { ticket?: unknown };
+    } catch (error) {
+      // The refusal of a grant already replaced is not the answer for the one that replaced it.
+      if (this.closed || !this.session || this.session === session) throw error;
+      return this.subscribe();
+    }
     // `close()`, `disconnect` or a whole new `connect` may have landed while the ticket was in flight.
     if (this.closed) return;
     // A ticket of a revoked grant must not open the stream of the grant that replaced it.
@@ -254,10 +292,9 @@ export class CancoreProvider implements Cip0103Provider {
     const delay = Math.min(STREAM_RETRY_MS * 2 ** this.streamFailures++, STREAM_RETRY_MAX_MS);
     schedule(() => {
       void this.listen()
-        .catch((error?: ProviderRpcError) => {
-          // A revoked or expired grant does not come back by retrying; the next `connect` runs the ceremony.
-          if (error?.code === RpcCode.UNAUTHORIZED) this.session = null;
-        })
+        // A revoked or expired grant was already dropped by `send`, and only if it was still the one held;
+        // without a grant `reopen` stops, and the next `connect` runs the ceremony.
+        .catch(() => {})
         .then(() => {
           if (!this.stream) this.reopen();
         });

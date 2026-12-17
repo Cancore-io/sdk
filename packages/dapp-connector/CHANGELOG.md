@@ -1,5 +1,16 @@
 # Changelog — `@cancore/dapp-connector`
 
+## Unreleased
+
+### Fixed — a dead grant no longer wedges the provider (BUG-1925)
+
+A grant handed in as `session` that is already revoked or expired used to fail every `connect`
+with `4100`, and `disconnect` failed the same way before it let go of it, so only a page reload
+helped. Now a `4100` on a method every grant may call drops the grant: that `connect` still
+fails with `4100`, the next one asks the user. `disconnect` lets go of the grant even when the
+wallet refuses or cannot be reached. A `4100` that answers a grant already replaced by a newer
+`connect` no longer fails that `connect` or wipes its new grant.
+
 ## 0.1.2
 
 ### Added — `PrepareExecuteResult` (CAN-3340)

@@ -120,8 +120,12 @@ provider.on('txChanged', (payload) => { /* … */ });
 The stream is SSE, authenticated by a one-shot ticket, and reopened with a fresh ticket when
 the connection drops: 3 s after the drop, then doubling up to 30 s between attempts while the
 wallet stays unreachable, and back to 3 s once a stream is up (the stream has no replay buffer,
-and a reconnect storm would only make that worse). A revoked grant (`4100`) ends the retries;
-the next `connect` asks the user again, as it does after `disconnect`.
+and a reconnect storm would only make that worse). A revoked or expired grant (`4100` on
+`connect`, `disconnect`, `status`, `isConnected`, `getActiveNetwork` or the stream ticket) is
+dropped: the retries end, and the next `connect` asks the user again, as it does after
+`disconnect`. `disconnect` lets go of the grant even when the wallet refuses it or cannot be
+reached. A `4100` on any other method only means the grant lacks that method's scope; the grant
+is kept.
 
 **Because there is no replay buffer**, a dropped mobile connection must not leave a dApp
 unable to learn whether the user's money moved. That is what `cancore_getTxOutcome` and
