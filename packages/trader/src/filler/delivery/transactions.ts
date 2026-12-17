@@ -107,6 +107,11 @@ export class LeaseLostError extends Error {
   }
 }
 
+/** `send` was refused by its `admit` check after signing: nothing was recorded or broadcast. */
+export class NotAdmittedError extends Error {
+  override readonly name = 'NotAdmittedError';
+}
+
 /** A replacement would have to be priced above `maxFeePerGasWei`. */
 export class FeeCeilingError extends Error {
   override readonly name = 'FeeCeilingError';
@@ -365,11 +370,11 @@ export class TransactionDriver {
 
   /**
    * Signs `call` on `lease`'s nonce, records it (re-checking the lease), then
-   * broadcasts it. `LeaseLostError` when the lease is gone — then nothing was
-   * recorded or sent. A broadcast the node refuses is thrown after the record:
+   * broadcasts it. `LeaseLostError` when the lease is gone, `NotAdmittedError`
+   * when `admit` answers false after signing — then nothing was recorded or sent. A broadcast the node refuses is thrown after the record:
    * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
-  async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
+  async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number, admit?: () => Promise<boolean>): Promise<InFlightTransaction> {
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
     const tx: InFlightTransaction = {
@@ -385,6 +390,7 @@ export class TransactionDriver {
       ...fees,
       sentAtMs,
     };
+    if (admit && !(await admit())) throw new NotAdmittedError(`${this.chain}: ${tx.hash} on nonce ${lease.nonce} was refused before its record`);
     const recorded = await this.options.store.nonces.recordTransaction(lease, tx);
     // Only a definite answer ends the turn: after a store error the nonce may still be empty.
     if (this.turn?.nonce === lease.nonce) this.endTurn(this.turn);

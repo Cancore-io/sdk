@@ -1,6 +1,6 @@
 import type { Hex } from '@cancore/contracts';
 import type { Cancel, Clock } from '../runtime';
-import type { FillerStore } from '../store';
+import type { FillRecord, FillerStore } from '../store';
 import type { DeliveryResult } from './executor';
 
 interface ClaimOptions {
@@ -23,6 +23,27 @@ export async function holdClaim({ store, instanceId }: ClaimOptions, leaseMs: nu
   });
 }
 
+/** Ends this replica's claim at once, so the attempt is tried again by whichever replica comes first. */
+export async function releaseClaim({ store, instanceId }: ClaimOptions, orderHash: Hex, attempt: number): Promise<void> {
+  await store.withOrder(orderHash, async (tx) => {
+    const fill = await tx.getFill(attempt);
+    if (fill?.state === 'pending' && fill.owner === instanceId) await tx.putFill({ ...fill, leaseUntilMs: 0, updatedAtMs: await store.now() });
+  });
+}
+
+/** What entitles a replica to change an attempt's record: its claim, or the nonce it drives. */
+export type CloseBy = 'claim' | bigint;
+
+/**
+ * Whether a replica may change `fill` by `by`. A claim: a `pending` one that is
+ * its own or ran out. A nonce: unless the record names another nonce — a replica
+ * that lost the attempt never overwrites the record of the one that took it over.
+ */
+export function mayClose(fill: FillRecord, instanceId: string, now: number, by: CloseBy): boolean {
+  if (by !== 'claim') return fill.nonce === undefined || fill.nonce === by.toString();
+  return fill.state === 'pending' && (fill.owner === instanceId || (fill.leaseUntilMs ?? 0) <= now);
+}
+
 /**
  * Another replica's `pending` claim is looked at again once its lease is out, so a replica that died before its
  * fill reached a nonce is taken over — the nonce sweep never sees such a claim (BUG-1911). One timer per attempt.
@@ -30,20 +51,25 @@ export async function holdClaim({ store, instanceId }: ClaimOptions, leaseMs: nu
 export class ClaimTakeover {
   private readonly timers = new Map<string, Cancel>();
 
-  constructor(private readonly redeliver: (orderHash: Hex, attempt: number) => void) {}
+  constructor(
+    private readonly redeliver: (orderHash: Hex, attempt: number) => void,
+    private readonly stopped: () => boolean,
+  ) {}
 
   async track({ store, instanceId, clock }: ClaimOptions, orderHash: Hex, attempt: number, detail?: string): Promise<DeliveryResult> {
+    const tracking: DeliveryResult = { status: 'tracking', ...(detail ? { detail } : {}) };
     const fill = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
-    if (fill?.state === 'pending' && fill.owner !== instanceId) {
-      const now = await store.now();
-      const key = `${orderHash}:${attempt}`;
-      this.timers.get(key)?.();
-      this.timers.set(key, clock.schedule(Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1, () => {
-        this.timers.delete(key);
-        this.redeliver(orderHash, attempt);
-      }));
-    }
-    return { status: 'tracking', ...(detail ? { detail } : {}) };
+    if (fill?.state !== 'pending' || fill.owner === instanceId) return tracking;
+    const now = await store.now();
+    // stop() may have run while the store answered: a timer set after it would outlive it.
+    if (this.stopped()) return tracking;
+    const key = `${orderHash}:${attempt}`;
+    this.timers.get(key)?.();
+    this.timers.set(key, clock.schedule(Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1, () => {
+      this.timers.delete(key);
+      this.redeliver(orderHash, attempt);
+    }));
+    return tracking;
   }
 
   stop(): void {
