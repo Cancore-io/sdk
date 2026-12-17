@@ -1090,6 +1090,39 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
     r2.stop();
   });
 
+  test('TC-SDK-BUG-1911-11: a nonce record that stalls past its lease while the same replica re-leases that nonce is refused', async () => {
+    const w = await world();
+    const stuck = gate();
+    let held = false;
+    const recordTransaction = w.store.nonces.recordTransaction.bind(w.store.nonces);
+    w.store.nonces.recordTransaction = async (...args: Parameters<typeof recordTransaction>) => {
+      if (!held) {
+        held = true;
+        await stuck.shut;
+      }
+      return recordTransaction(...args);
+    };
+    const r1 = w.executor('r1');
+    const r2 = w.executor('r2');
+    const first = r1.deliver(w.orderHash, 0);
+    await w.tick(1_000);
+    expect(held).toBe(true);
+    expect(await r2.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
+    await w.tick(12_000);
+    expect(w.fills()).toHaveLength(1);
+    const taken = await fillOf(w);
+    expect(taken).toMatchObject({ state: 'confirmed' });
+    // The sweep of r1: its own empty nonce, expired, is leased to it again.
+    expect(await w.store.nonces.claimExpired({ chain: DST, address: fillSigner.address, owner: 'r1', ttlMs: 5_000 })).toHaveLength(1);
+    stuck.open();
+    expect(await first).not.toMatchObject({ status: 'sent' });
+    await w.tick(12_000);
+    expect(w.fills()).toHaveLength(1);
+    expect(await fillOf(w)).toEqual(taken);
+    r1.stop();
+    r2.stop();
+  });
+
   test('TC-SDK-BUG-1911-08: the record another replica wrote while the nonce record was being written is not overwritten', async () => {
     const w = await world();
     const takenOver = { orderHash: w.orderHash, attempt: 0, chain: DST, txRef: `0x${'bb'.repeat(32)}`, nonce: '9', amount: '100', state: 'confirmed' as const, updatedAtMs: w.clock.now() };

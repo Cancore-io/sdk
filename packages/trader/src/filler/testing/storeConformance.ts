@@ -281,4 +281,20 @@ export const fillerStoreConformance: readonly FillerStoreConformanceCase[] = [
       equal(await store.nonces.listOpen(where.chain, where.address), []);
     },
   },
+  {
+    name: 'TC-SDK-BUG-1911-11: a takeover by the same owner invalidates the lease read before it',
+    async run(store, equal) {
+      const where = { chain: 'eip155:1' as const, address: ADDRESS };
+      const stale = await store.nonces.allocate({ ...where, owner: 'replica-a', ttlMs: 0, chainNonce: 3n });
+      const [retaken] = await store.nonces.claimExpired({ ...where, owner: 'replica-a', ttlMs: 60_000 });
+      equal(retaken?.generation, stale.generation + 1);
+      const tx: InFlightTransaction = { hash: ORDER, raw: '0x02', kind: 'fill', orderHash: ORDER, attempt: 0, to: ADDRESS, data: '0x', value: 0n, gasLimit: 21_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, sentAtMs: 1 };
+      const staleHeld = { ...stale, expiresAtMs: retaken!.expiresAtMs };
+      equal(await store.nonces.recordTransaction(staleHeld, tx), false);
+      equal(await store.nonces.renew(staleHeld, 60_000), null);
+      equal(await store.nonces.complete(staleHeld, tx.hash), false);
+      equal(await store.nonces.recordTransaction(retaken!, tx), true);
+      equal((await store.nonces.renew(retaken!, 60_000))?.generation, retaken!.generation);
+    },
+  },
 ];
