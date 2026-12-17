@@ -19,7 +19,9 @@ function expiring(contract: Create, party: string, dso: string): { round: bigint
  * The most Splice may burn of the signer's Amulet inputs as holding fee: each consumed Amulet loses
  * `ratePerRound` per round since it was created, never more than it holds. The current round is the
  * latest one a created Amulet carries; with none created, nothing accrues. Only Amulets the DSO signs
- * count: a look-alike of a far-off round would otherwise free the whole input to be burnt.
+ * count: a look-alike of a far-off round would otherwise free the whole input to be burnt. Only inputs
+ * the transaction discloses accrue: an expired lock Splice unlocks within it recreates its Amulet with
+ * the same round, and that fee is burnt once.
  */
 export function accruedHoldingFee(nodes: Nodes, inputs: Map<string, Create>, created: Map<string, Create>, party: string, dso: string): bigint {
   const now = [...created.values()].reduce((max, contract) => {
@@ -30,7 +32,7 @@ export function accruedHoldingFee(nodes: Nodes, inputs: Map<string, Create>, cre
   for (const node of nodes.values()) {
     const type = nodeType(node);
     if (type?.oneofKind !== 'exercise' || !type.exercise.consuming) continue;
-    const contract = inputs.get(type.exercise.contractId) ?? created.get(type.exercise.contractId);
+    const contract = inputs.get(type.exercise.contractId);
     const spent = contract && expiring(contract, party, dso);
     if (!spent || now < spent.round) continue;
     const accrued = spent.rate * (now - spent.round);

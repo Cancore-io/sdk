@@ -1304,6 +1304,17 @@ describe('BUG-1917: a lock is what leaves the account, so it never pays for a bu
       /spends more Amulet than the leg locks/,
     );
   });
+  test('BUG-1917 an expired lock unlocked within the allocation is charged its holding fee once, not again on the Amulet it recreates', async () => {
+    // Splice's LockedAmulet_OwnerExpireLock recreates the Amulet with its old round; the transfer then spends that.
+    const expired = holding('77'.repeat(34), TAKER, CC, '1', { round: 1, rate: '0.001', lockedTo: CC.admin });
+    const unlocked = holding('79'.repeat(34), TAKER, CC, '1', { round: 1, rate: '0.001' });
+    const tree = (change: string) => extra('leg-counter', (id) => {
+      const back = holding('78'.repeat(34), TAKER, CC, change, { round: 11 });
+      return { nodes: [spend(id(0), expired, TAKER), createNode(id(1), unlocked), spend(id(2), unlocked, TAKER), createNode(id(3), back)], inputs: [expired] };
+    });
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.99')], terms(TAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.98')], terms(TAKER)), /spends more Amulet than the leg locks/);
+  });
   test('BUG-1917 the holding fee an input accrued frees at most that input, however old it is', async () => {
     // 10 rounds at 1 CC would free 10 CC; the 0.5 CC input caps it at 0.5, so burning it and a fresh 1 CC is refused.
     const old = holding('77'.repeat(34), TAKER, CC, '0.5', { round: 1, rate: '1' });
