@@ -107,6 +107,11 @@ export class LeaseLostError extends Error {
   }
 }
 
+/** `send` was refused by its recording callback after signing: nothing was recorded or broadcast. */
+export class NotAdmittedError extends Error {
+  override readonly name = 'NotAdmittedError';
+}
+
 /** A replacement would have to be priced above `maxFeePerGasWei`. */
 export class FeeCeilingError extends Error {
   override readonly name = 'FeeCeilingError';
@@ -365,8 +370,8 @@ export class TransactionDriver {
 
   /**
    * Signs `call` on `lease`'s nonce, records it (re-checking the lease), then
-   * broadcasts it. `LeaseLostError` when the lease is gone — then nothing was
-   * recorded or sent. A broadcast the node refuses is thrown after the record:
+   * broadcasts it. `LeaseLostError` when the lease is gone, `NotAdmittedError`
+   * when the order no longer admits the fill after signing — then nothing was recorded or sent. A broadcast the node refuses is thrown after the record:
    * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
   async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number, record?: (tx: InFlightTransaction) => Promise<boolean>): Promise<InFlightTransaction> {
