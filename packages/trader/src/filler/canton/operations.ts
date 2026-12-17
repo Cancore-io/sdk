@@ -249,11 +249,10 @@ export class CantonOperations {
       signatures.push({ legId: leg.legId, signature });
     }
     logger.info('canton: signed', { op, operationId, legs: prepared.legs.length });
-    refuseHalted();
     if (!hooks.onSigned) return this.submit(op, operationId, signatures, refuseHalted);
-    await hooks.onSigned(operationId);
     refuseHalted();
-    // Once a submit attempt starts, a stop before a retry cannot rule out an earlier commit.
+    await hooks.onSigned(operationId);
+    // Keep the persisted signed attempt recoverable even if stop prevents the next request.
     try {
       return await this.submit(op, operationId, signatures, refuseHalted);
     } catch (error) {
@@ -265,7 +264,7 @@ export class CantonOperations {
   private async submit<K extends CantonOp>(op: K, operationId: string, signatures: CantonSubmit['signatures'], refuseHalted: () => void): Promise<SubmittedOf<K>> {
     const attempts = this.options.submitAttempts ?? 3;
     for (let attempt = 1; ; attempt++) {
-      if (attempt > 1) refuseHalted();
+      refuseHalted();
       const message = await this.options.seal<CantonSubmit>({ type: 'canton.submit', id: this.options.nextId(), operationId, signatures });
       refuseHalted();
       try {

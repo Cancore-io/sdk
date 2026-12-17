@@ -15,7 +15,7 @@ import {
 import { allocation, NODE_KEY, NODE_PRIVATE_KEY, OTHER_KEY, PARTICIPANT, party, topologyLeg, transactionLeg } from './fixtures';
 import type { CantonTransferFactory } from './factories';
 import { CantonRefusal } from './legs';
-import { type CantonPartySigner, createCantonOperations, signatureHex } from './operations';
+import { CantonSubmitUnknown, type CantonPartySigner, createCantonOperations, signatureHex } from './operations';
 import type { DamlTransaction_Node, Value } from '@canton-network/core-ledger-proto';
 
 const GATEWAY_KEY: Hex = '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a';
@@ -200,7 +200,9 @@ describe('other operations', () => {
       seal.mockClear();
       stopped = true;
     };
-    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped });
+    await expect(run).rejects.toBeInstanceOf(CantonSubmitUnknown);
+    await expect(run).rejects.toMatchObject({ cause: expect.any(FillerStoppedError) });
     expect(seal).not.toHaveBeenCalled();
     expect(h.submits).toEqual([]);
   });
