@@ -1107,18 +1107,18 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
     const first = r1.deliver(w.orderHash, 0);
     await w.tick(1_000);
     expect(held).toBe(true);
-    expect(await r2.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
-    await w.tick(12_000);
-    expect(w.fills()).toHaveLength(1);
-    const taken = await fillOf(w);
-    expect(taken).toMatchObject({ state: 'confirmed' });
+    await w.tick(6_000);
     // The sweep of r1: its own empty nonce, expired, is leased to it again.
     expect(await w.store.nonces.claimExpired({ chain: DST, address: fillSigner.address, owner: 'r1', ttlMs: 5_000 })).toHaveLength(1);
+    await r2.deliver(w.orderHash, 0);
+    expect(w.fills()).toHaveLength(1);
     stuck.open();
     expect(await first).not.toMatchObject({ status: 'sent' });
+    expect(w.fills()).toHaveLength(1);
+    await r1.start(); // its sweep fills the gap on nonce 0, so the fill of r2 on nonce 1 can be mined
     await w.tick(12_000);
     expect(w.fills()).toHaveLength(1);
-    expect(await fillOf(w)).toEqual(taken);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', nonce: '1' });
     r1.stop();
     r2.stop();
   });
