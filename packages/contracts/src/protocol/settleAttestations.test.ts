@@ -252,6 +252,18 @@ describe('BUG-1916: a payload the rules cannot read is refused, never thrown on'
     expect(settleAttestationsErrors(payload as never)).toContainEqual(message);
     expect(settleAttestationsShapeErrors(payload)).toContainEqual(message);
   });
+  const PROOF_KEYS = ['kind', 'orderHash', 'destination', 'fillRef', 'recipient', 'outputAsset', 'amountDelivered', 'filledAt', 'fillerId', 'repayTo', 'attempt', 'setId'];
+  const fieldCases = (name: string, payload: SettleAttestationsPayload, entryKeys: string[]) => [
+    ...['orderHash', 'attempt', 'sourceChainId', 'setId', 'threshold', 'refundAfter'].map((key) => [name, key, (bad: unknown) => ({ ...payload, [key]: bad })] as const),
+    ...PROOF_KEYS.map((key) => [name, `proof.${key}`, (bad: unknown) => ({ ...payload, proof: { ...payload.proof, [key]: bad } })] as const),
+    ...entryKeys.map((key) => [name, `signatures[0].${key}`, (bad: unknown) => ({ ...payload, signatures: [{ ...payload.signatures[0]!, [key]: bad }] })] as const),
+  ];
+  test.each([...fieldCases('EVM', valid, ['signer', 'signature']), ...fieldCases('Canton', cantonValid, ['signer', 'pubKey', 'signature'])])(
+    'BUG-1916: %s payload, %s missing or of another JSON type is malformed',
+    (_, path, withField) => {
+      for (const bad of [undefined, { wrong: true }]) expect(settleAttestationsShapeErrors(withField(bad))).toEqual([`${path} is malformed`]);
+    },
+  );
   test('BUG-1916: both vector payloads have the shape; a non-object payload has none', () => {
     expect(settleAttestationsShapeErrors(valid)).toEqual([]);
     expect(settleAttestationsShapeErrors(cantonValid)).toEqual([]);
