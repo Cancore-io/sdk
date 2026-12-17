@@ -116,6 +116,9 @@ describe('Flow B: the escrow request and its deposit are signed only as the acco
       await refused(await honest(), /timeoutHours .* is not a positive number of hours/, { ...terms, timeoutHours });
     }
     await refused(await honest(), /now NaN is not an instant/, { ...terms, now: NaN });
+    const { now: _omitted, ...clockless } = terms;
+    const fresh = Date.now();
+    await expect(verifyHtlcFlowBPrepared([await escrow({ timeout: iso(fresh + 2 * HOUR) }), await deposit()], clockless)).resolves.toBeUndefined();
   });
 
   test('BUG-1919: a timeout beyond what a Date holds is refused, not thrown as a RangeError', async () => {
@@ -282,7 +285,9 @@ describe('accept-counter: the counter HTLC is accepted only as the account expec
   });
 
   test('BUG-1919: an unreadable amount or a NaN claim margin is refused, even on an expired counter', async () => {
-    await refused([await accept({}, param('amount', v.text('5000')))], /the amount is not a decimal of at most ten places/, { ...terms, amount: '-1' });
+    for (const amount of ['-1', '0', '1e6']) {
+      await refused([await accept({}, param('amount', v.text('5000')))], /the amount is not a decimal of at most ten places/, { ...terms, amount });
+    }
     await refused([await accept({ timeout: iso(NOW - HOUR) })], /minTimeout NaN is not an instant/, { ...terms, minTimeout: NaN });
   });
 

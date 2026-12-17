@@ -164,10 +164,9 @@ export class UnverifiedTransactionError extends Error {
 
 /** Verify every transaction of one DvP step; throws UnverifiedTransactionError on the first that does not hold. */
 export async function verifyDvpPrepared(operation: DvpOperation, prepared: PreparedToSign[], terms: DvpTerms): Promise<void> {
-  const refuse = (reason: string): never => {
-    throw new UnverifiedTransactionError(operation, reason);
-  };
+  const refuse = (reason: string): never => { throw new UnverifiedTransactionError(operation, reason); };
   if (prepared.length === 0) refuse('the API prepared nothing to sign');
+  if (!Number.isFinite(terms.now) || !Number.isFinite(terms.maxWindowMs)) refuse('now or the settlement window is not a finite number of milliseconds');
   if ([terms.source.amount, terms.target.amount, terms.feeRate].some((d) => units(d) < 0n)) {
     refuse('the order’s amounts or the fee rate are not decimals of at most ten places');
   }

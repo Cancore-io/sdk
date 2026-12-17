@@ -168,6 +168,11 @@ describe('the whole tree of an allocation, not just its root', () => {
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { settleBefore: 9_000_000_000_000_000_000n } })], terms(MAKER)),
       /settleBefore is 9000000000000000 ms since the epoch, further ahead/);
   });
+  test('BUG-1919: a NaN now or settlement window is refused, never a bound every deadline passes', async () => {
+    for (const over of [{ now: NaN }, { maxWindowMs: NaN }, { maxWindowMs: Infinity }]) {
+      await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({})], terms(MAKER, over)), /now or the settlement window is not a finite number of milliseconds/);
+    }
+  });
   test('an allocation requested ten minutes from now: beyond the clock skew, though well inside the window', async () => {
     const requestedAt = new Date(Date.now() + 10 * 60_000).toISOString();
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await funded({ windows: { requestedAt } })], terms(MAKER)), /requestedAt is .* further ahead/);

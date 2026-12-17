@@ -5,11 +5,12 @@
 ### Fixed
 
 - The HTLC verifiers refuse terms they cannot read before reading any leg: an `amount` that is not a positive Numeric 10
-  decimal, a `maxFeeRate` that is not one, a `timeoutHours` that is not a positive finite number, a `now` or
-  `minTimeout` that is not a finite instant. An unreadable amount on both sides used to compare equal (`-1n === -1n`)
-  and a `NaN` bound made every timeout pass, an expired counter included; the timeout checks are now written so that a
-  `NaN` refuses. A Daml timestamp beyond what a `Date` holds is refused with `UnverifiedTransactionError` (named by its
-  millisecond count) instead of a raw `RangeError`, in the HTLC verifiers and in the DvP deadline check (BUG-1919).
+  decimal, a `maxFeeRate` that is not a Numeric 10 decimal, a `timeoutHours` that is not a positive finite number, a
+  Flow B `now` or an accept-counter `minTimeout` that is not a finite instant. An unreadable amount on both sides used to
+  compare equal (`-1n === -1n`) and a `NaN` bound made every timeout pass, an expired counter included. The DvP verifier
+  refuses a `now` or `maxWindowMs` that is not finite, which made every deadline pass. A Daml timestamp beyond what a
+  `Date` holds is refused with `UnverifiedTransactionError` instead of a raw `RangeError`, in the HTLC verifiers and in
+  the DvP deadline check (BUG-1919).
 
 ## 0.13.4
 
