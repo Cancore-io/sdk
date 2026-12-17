@@ -254,6 +254,43 @@ describe('CAN-3131: a Canton-source intent gone before settle — refunded only 
   });
 });
 
+describe('BUG-1681: a Canton-source settle confirmed, order.settled lost', () => {
+  test('BUG-1681: the sweep reads the intent closed as settled (INTENT_SETTLED) and closes the settlement, keeping its update id; the order leaves the open orders', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed' });
+
+    w.canton.intent.mockRejectedValue(new GatewayError('INTENT_SETTLED', true, 'closed by SwapIntent_SettleWithProof in update 1220abcd'));
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'settled', updateId: '1220abcd' });
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect(w.runs).toHaveLength(1);
+    expect(w.stages('settle.alert')).toEqual([]);
+  });
+
+  test('BUG-1681: an intent read refunded (INTENT_REFUNDED) leaves the confirmed settle as it is, with one settle-contradicted alert', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    w.canton.intent.mockRejectedValue(new GatewayError('INTENT_REFUNDED', true, 'closed by SwapIntent_Cancel in update 1220cafe'));
+    await w.settler.sweep();
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: 'refunded: closed by SwapIntent_Cancel in update 1220cafe' })]);
+  });
+
+  test('BUG-1681: an intent read that fails leaves the settlement confirmed and the sweep going: one warning, no alert', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    w.canton.intent.mockRejectedValue(new GatewayError('CANTON_UNAVAILABLE', true, 'the closure is not indexed yet'));
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed' });
+    expect(w.logger.entries.filter((e) => e.level === 'warn')).toEqual([expect.objectContaining({ message: 'settle: sweep of an order failed' })]);
+    expect(w.stages('settle.alert')).toEqual([]);
+  });
+});
+
 describe('Settler on a Canton source: the settle window, as on an EVM source (BUG-1614, S-07)', () => {
   // refundAfter = +4200 s, fillDeadline = +600 s: proof window 3600 s; filled at -200 s, so half the window at +1600 s.
   test('no set held: refund-near alertBeforeRefundMs before refundAfter, half-window at half of refundAfter − fillDeadline after the fill', async () => {
