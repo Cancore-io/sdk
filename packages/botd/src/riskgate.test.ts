@@ -134,6 +134,11 @@ describe('BUG-1926 maker orders are judged on the 1e-10 quote amount the engine 
     const grid = { method: 'strategy.start', params: { kind: 'grid', base: 'CC', quote: 'USDCx', config: { side: 'buy', levels: 1, amountPerLevel: '0.0000000001', lowerPrice: '0.15', upperPrice: '0.15' } } } as Command;
     expect(check(grid, state(), { ...wide, maxOpenOrders: 10 }, NOW)).toEqual({ allow: false, reason: 'no_rule' });
   });
+
+  it('a DCA strategy whose orders round to a zero quote leg is refused at start', () => {
+    const dca = { method: 'strategy.start', params: { kind: 'dca', base: 'CC', quote: 'USDCx', config: { side: 'buy', amountPerOrder: '0.0000000001', intervalSeconds: 3600, maxOrders: 1 } } } as Command;
+    expect(check(dca, state(), wide, NOW)).toEqual({ allow: false, reason: 'no_rule' });
+  });
 });
 
 describe('check: strategy.start', () => {
@@ -145,10 +150,11 @@ describe('check: strategy.start', () => {
 
   it.each<[string, Command, Partial<Limits>, string | null]>([
     ['grid fits: 10 x 50 = 500 position', grid(), {}, null],
-    ['grid position + 1 unit', grid({ amountPerLevel: '50.0000000001' }), {}, 'position_exceeded'],
+    // An amount with an 11th product decimal rounds the buy below 0.1485, off the band (BUG-1926): these cases start at the reference.
+    ['grid position + 1 unit', grid({ amountPerLevel: '50.0000000001', lowerPrice: '0.15' }), {}, 'position_exceeded'],
     ['grid daily volume', grid(), { maxDailyVolume: { CC: '499.9999999999' } }, 'daily_volume_exceeded'],
     ['grid levels over open orders', grid({ levels: 11, amountPerLevel: '1' }), {}, 'open_orders_exceeded'],
-    ['grid level over order size', grid({ levels: 1, amountPerLevel: '100.0000000001' }), { maxPosition: { CC: '1000' } }, 'order_size_exceeded'],
+    ['grid level over order size', grid({ levels: 1, amountPerLevel: '100.0000000001', lowerPrice: '0.15' }), { maxPosition: { CC: '1000' } }, 'order_size_exceeded'],
     ['grid upper over notional', grid({ levels: 2 }), { maxOrderNotional: { USDCx: '7.5' } }, 'notional_exceeded'],
     ['grid band outside deviation', grid({ upperPrice: '0.1515000001' }), {}, 'price_deviation_exceeded'],
     ['grid inverted band', grid({ lowerPrice: '0.16', upperPrice: '0.15' }), {}, 'no_rule'],
