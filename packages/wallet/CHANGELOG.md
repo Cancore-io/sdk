@@ -1,5 +1,27 @@
 # Changelog — `@cancore/wallet`
 
+## 0.4.18
+
+### Security — a prepared transaction carries no field the V2 hash leaves out unchecked (BUG-1903)
+
+- `decodePreparedTransaction` refuses a protobuf field the schema does not know: it was dropped, so it could ride
+  along under an honest hash.
+- `hashPreparedTransactionV2` refuses what hashing scheme V2 does not hash: `metadata.maxRecordTime`, a contract key on
+  a create, an exercise, a fetch or an input contract, `byKey`, external call results, an LF version other than 2.1,
+  a transaction with no roots and a node no root reaches. Digital Asset's `@canton-network/core-tx-hashing` 1.3
+  refuses the same; a transaction a Canton participant prepares carries none of them.
+- Also refused, as the library refuses them: a node id that is not a decimal int32, an empty rollback, a missing
+  template id or submitter info, a time or date outside Daml's range, and a mediator group past int32 (`int32` no
+  longer wraps such a value).
+- Refused here though the library ignores it: a global key mapping. LF 2.1 has no contract keys and the V2 hash does
+  not cover it, so a V2 transaction never needs one.
+- More than 10 000 nodes, nodes nested deeper than 100 levels and a value nested deeper than 101 levels are refused
+  (the library's default limits), and a long list or a long contract id no longer overflows the stack while it is
+  encoded.
+- `readPreparedTransaction` hashes before it builds the view, so these limits hold before the view walks the nodes.
+- An input contract's `eventBlob` stays outside the hash, as in the library: the participant authenticates it against
+  the contract id.
+
 ## 0.4.17
 
 ### Fixed — a given intent signing policy is never dropped (BUG-1905)
