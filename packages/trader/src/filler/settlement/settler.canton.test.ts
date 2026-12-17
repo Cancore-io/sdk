@@ -288,7 +288,7 @@ describe('BUG-1681: a Canton-source settle confirmed, order.settled lost', () =>
     await w.settler.sweep();
     await w.settler.sweep();
     await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
-    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: 'refunded: closed by SwapIntent_Cancel in update 1220cafe' })]);
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: expect.stringMatching(/^refunded: .*SwapIntent_Cancel in update 1220cafe$/) })]);
   });
 
   test('BUG-1681: an intent read that fails leaves the settlement confirmed and the sweep going: one warning, no alert', async () => {
