@@ -856,7 +856,8 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
           : []);
       // Nothing is signed that was not read first: the hash recomputed from the bytes, the bytes held to the trade.
       try {
-        await verifyDvpPrepared(operationType, transactions, terms);
+        // Read now, not when the terms were taken: a counterparty may answer long after (BUG-1921).
+        await verifyDvpPrepared(operationType, transactions, { ...terms, now: now() });
       } catch (err) {
         throw new CeremonyError(operationType, 'prepare', err, meta);
       }
