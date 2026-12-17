@@ -376,6 +376,8 @@ export class TransactionDriver {
     this.refuseHalted();
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
+    // A stop during a slow (remote) signature: the raw is dropped, the nonce stays empty and is reused.
+    this.refuseHalted();
     const tx: InFlightTransaction = {
       hash: `0x${bytesToHex(keccak_256(hexToBytes(raw.slice(2))))}`,
       raw: raw.toLowerCase() as Hex,

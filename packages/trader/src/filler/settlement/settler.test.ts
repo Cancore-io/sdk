@@ -1140,4 +1140,31 @@ describe('BUG-1915: Settler start/stop', () => {
     await sweeping;
     expect(read).not.toContain(other);
   });
+  test('BUG-1915 stop() while the settle takes its nonce: nothing is signed, the settlement claim is released, nothing is refused', async () => {
+    const w = await world();
+    let releaseNonce!: () => void;
+    const nonce = new Promise<void>((resolve) => (releaseNonce = resolve));
+    const request = w.src.request.bind(w.src);
+    let held = false;
+    w.src.request = async <T>(r: EvmRpcRequest): Promise<T> => {
+      if (r.method === 'eth_getTransactionCount' && !held) {
+        held = true;
+        await nonce;
+      }
+      return request<T>(r);
+    };
+    const settling = w.handlers.get('settle.attestations')!(w.delivery());
+    await flush();
+    expect(held).toBe(true);
+    w.settler.stop();
+    w.executor.stop();
+    releaseNonce();
+    await settling;
+    await flush();
+    expect(w.signer.signTransaction).not.toHaveBeenCalled();
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.settlement()).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(w.stages('settle.sent')).toHaveLength(0);
+    expect(w.stages('settle.refused')).toHaveLength(0);
+  });
 });

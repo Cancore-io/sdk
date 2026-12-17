@@ -959,6 +959,7 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(held).toBe(true);
     w.clock.advance(elapsedMs);
     executor.stop();
+    const claims = jest.spyOn(w.store.nonces, 'claimExpired');
     releaseEstimate();
     expect(await delivering).toMatchObject({ status: 'waiting' });
     await w.tick(5_000);
@@ -967,6 +968,7 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(w.stages('fill.refused')).toEqual([]);
     expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
     expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
+    expect(claims).not.toHaveBeenCalled();
   });
 
   test('BUG-1915 stop() while an approve already sent is stuck: the allowance wait ends at once, the fill stays pending and its claim is released', async () => {
@@ -1011,7 +1013,7 @@ describe('BUG-1915: Executor after stop()', () => {
     };
     return state;
   };
-  const sentAnything = (w: Awaited<ReturnType<typeof world>>) => [...w.dst.mempool.values(), ...w.dst.minedTransactions.values()];
+  const sentAnything = (w: Awaited<ReturnType<typeof world>>) => [...w.dst.mempool.values(), ...w.dst.minedTransactions.values()].map((t) => ({ hash: t.hash, to: t.to }));
 
   test('BUG-1915 stop() while the nonce is taken: the fill is neither signed nor broadcast, it stays pending and its claim is released', async () => {
     const w = await world();
@@ -1160,6 +1162,46 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(await Promise.race([delivering, flush().then(() => 'still waiting')])).toMatchObject({ status: 'waiting' });
     expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
     expect(w.fills()).toEqual([]);
+  });
+
+  test('BUG-1915 on the clock createFiller() stops: a stop() that lands while the allowance is read again ends the wait at once', async () => {
+    const w = await world({ allowance: 0n, ttlS: 60 });
+    w.dst.minTip = 10n ** 12n;
+    const timers = stoppableClock(w.clock);
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 }, { clock: timers });
+    const delivering = executor.deliver(w.orderHash, 0);
+    await w.tick(2_000);
+    expect(w.stages('approve.sent')).toHaveLength(1);
+    const read = holdRpc(w, 'eth_call');
+    w.clock.advance(TIMING.pollIntervalMs!);
+    await flush();
+    expect(read.held).toBe(true);
+    timers.stop();
+    executor.stop();
+    read.release();
+    expect(await Promise.race([delivering, flush().then(() => 'still waiting')])).toMatchObject({ status: 'waiting' });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+  });
+
+  test('BUG-1915 stop() while the fill is signed: the signed fill is neither recorded nor broadcast, the nonce stays empty', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const sign = fillSigner.signTransaction.bind(fillSigner);
+    let signed = false;
+    const signing = jest.spyOn(fillSigner, 'signTransaction').mockImplementationOnce(async (tx) => {
+      signed = true;
+      executor.stop();
+      return sign(tx);
+    });
+    try {
+      expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'waiting' });
+    } finally {
+      signing.mockRestore();
+    }
+    expect(signed).toBe(true);
+    expect(sentAnything(w)).toEqual([]);
+    expect((await w.store.nonces.listOpen(DST, fillSigner.address.toLowerCase() as Hex)).map((r) => r.transactions.length)).toEqual([0]);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
   });
 });
 
