@@ -239,6 +239,10 @@ describe('BUG-1916: a payload the rules cannot read is refused, never thrown on'
     ['amountDelivered not decimal', { ...valid, proof: { ...valid.proof, amountDelivered: '1e18' } }, 'proof.amountDelivered is malformed'],
     ['refundAfter a number', { ...valid, refundAfter: 1 }, 'refundAfter is malformed'],
     ['proof null', { ...valid, proof: null }, 'proof is not an object'],
+    ['proof.destination shorter than bytes32', { ...valid, proof: { ...valid.proof, destination: '0x12' } }, 'proof.destination is malformed'],
+    ['proof.filledAt beyond uint64', { ...valid, proof: { ...valid.proof, filledAt: '18446744073709551616' } }, 'proof.filledAt is malformed'],
+    ['proof.kind beyond uint8', { ...valid, proof: { ...valid.proof, kind: 256 } }, 'proof.kind is malformed'],
+    ['a signer shorter than an address', { ...valid, signatures: [{ ...valid.signatures[0]!, signer: '0x01' }] }, 'signatures[0].signer is malformed'],
   ])('BUG-1916: %s', (_, payload, message) => {
     expect(() => settleAttestationsErrors(payload as never)).not.toThrow();
     expect(settleAttestationsErrors(payload as never)).toContainEqual(message);

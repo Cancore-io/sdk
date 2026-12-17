@@ -297,9 +297,10 @@ field for field (`FILL_PROOF_TYPES`), including variant A's `fillerId` and `repa
 minimal DER signature on a Canton source, as `SwapIntent_SettleWithProof` takes them.
 
 ```ts
-import { settleAttestationsErrors, settleAttestationsPayload, settleAttestationsPayloadHash, settleSigs } from '@cancore/contracts';
+import { settleAttestationsErrors, settleAttestationsPayload, settleAttestationsPayloadHash, settleAttestationsShapeErrors, settleSigs } from '@cancore/contracts';
 
 const payload = settleAttestationsPayload(frame); // the same from WebSocket and REST
+settleAttestationsShapeErrors(payload); // [] or the fields of the wrong type or width: reject before reading them
 settleAttestationsErrors(payload); // [] or what the schema cannot state: threshold, signer order, ids
 settleAttestationsPayloadHash(frame); // dedupe the two channels
 settleSigs(payload); // EVM: the sigs of settle(order, proof, sigs); Canton: cantonSigEntries(payload)
@@ -469,6 +470,10 @@ Full documentation: <https://docs.cancore.io/sdk/contracts>
 
 ## Changes
 
+- `0.2.0-rc.32` — `settleAttestationsShapeErrors(payload)` (BUG-1916): whether a parsed
+  `settle.attestations` payload holds every field in its JSON type and schema width.
+  `settleAttestationsErrors` returns those messages first instead of throwing on a malformed
+  payload, and refuses `threshold` below 1. Additive for schema-valid payloads.
 - `0.2.0-rc.31` — the mainnet intent routers (CAN-3914): every `DEPLOYMENTS.mainnet` row
   (Ethereum, BNB, Arbitrum, Robinhood, Base) gains `router` and `routerBlock` from evm-contracts
   `deployments/router/mainnet` (CAN-2530). Each router's `eip712Domain()` is

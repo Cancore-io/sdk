@@ -97,31 +97,34 @@ export const isCantonSource = (sourceChainId: string): boolean => sourceChainId.
 type FieldCheck = (value: unknown) => boolean;
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isHex: FieldCheck = (value) => typeof value === 'string' && /^0x[0-9a-fA-F]*$/.test(value);
-const isUint: FieldCheck = (value) => Number.isSafeInteger(value) && (value as number) >= 0;
-const isDecimal: FieldCheck = (value) => typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value);
+const hexOf = (bytes?: number): FieldCheck => (value) => typeof value === 'string' && (bytes === undefined ? /^0x([0-9a-fA-F]{2})*$/ : new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`)).test(value);
+const uintOf = (bits: number): FieldCheck => (value) => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) < 2 ** bits;
+const decimalOf = (bits: number): FieldCheck => (value) => typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) < 1n << BigInt(bits);
 const isText: FieldCheck = (value) => typeof value === 'string';
 
-const PAYLOAD_FIELDS: Record<string, FieldCheck> = { orderHash: isHex, attempt: isUint, sourceChainId: isText, setId: isUint, threshold: isUint, refundAfter: isDecimal };
+// The widths of messages.schema.json: a wider value passes the rules but makes hashFillProof throw.
+const bytes32 = hexOf(32);
+const PAYLOAD_FIELDS: Record<string, FieldCheck> = { orderHash: bytes32, attempt: uintOf(32), sourceChainId: isText, setId: uintOf(32), threshold: uintOf(32), refundAfter: decimalOf(64) };
 const PROOF_FIELDS: Record<string, FieldCheck> = {
-  kind: isUint, orderHash: isHex, destination: isHex, fillRef: isHex, recipient: isHex, outputAsset: isHex,
-  amountDelivered: isDecimal, filledAt: isDecimal, fillerId: isHex, repayTo: isHex, attempt: isUint, setId: isUint,
+  kind: uintOf(8), orderHash: bytes32, destination: bytes32, fillRef: bytes32, recipient: bytes32, outputAsset: bytes32,
+  amountDelivered: decimalOf(256), filledAt: decimalOf(64), fillerId: bytes32, repayTo: bytes32, attempt: uintOf(32), setId: uintOf(32),
 };
-const SIGNATURE_FIELDS: Record<string, FieldCheck> = { signer: isHex, signature: isHex };
+const SIGNATURE_FIELDS: Record<string, FieldCheck> = { signer: hexOf(20), signature: hexOf() };
 
 const fieldErrors = (record: Record<string, unknown>, at: string, fields: Record<string, FieldCheck>): string[] =>
   Object.entries(fields).filter(([key, ok]) => !ok(record[key])).map(([key]) => `${at}${key} is malformed`);
 
 const signatureErrors = (entry: unknown, at: string): string[] => {
   if (!isObject(entry)) return [`${at} is not an object`];
-  return fieldErrors(entry, `${at}.`, 'pubKey' in entry ? { ...SIGNATURE_FIELDS, pubKey: isHex } : SIGNATURE_FIELDS);
+  return fieldErrors(entry, `${at}.`, 'pubKey' in entry ? { ...SIGNATURE_FIELDS, pubKey: hexOf() } : SIGNATURE_FIELDS);
 };
 
 /**
  * Whether a parsed `settle.attestations` payload holds every field the rules
- * and `settle` read, in its JSON type: hex strings, JSON integers, decimal
- * strings, a proof object, a list of signature objects. A frame of another
- * shape makes `settleAttestationsErrors`, `BigInt` and `toLowerCase` throw.
+ * and `settle` read, in its JSON type and schema width: hex of the field's
+ * bytes, JSON integers and decimal strings in their uint range, a proof
+ * object, a list of signature objects. A frame of another shape makes
+ * `settleAttestationsErrors`, `BigInt`, `toLowerCase` or `hashFillProof` throw.
  * Returns one message per malformed field, empty when the shape holds.
  */
 export function settleAttestationsShapeErrors(payload: unknown): string[] {
