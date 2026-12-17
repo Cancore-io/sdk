@@ -1609,4 +1609,44 @@ describe('BUG-1910: a refused broadcast keeps its nonce tracked; an approve that
     const down = driverOf(w, 'r1', { address: fillSigner.address, signTransaction: () => Promise.reject(signerDown) });
     await expect(down.sendKeepingRecord(lease, call, 100_000n, FEES, purpose, w.clock.now())).rejects.toBe(signerDown);
   });
+
+  test('BUG-1910-10: sendKeepingRecord — a replacement whose broadcast is refused gives back the replacement, not the first transaction of the nonce', async () => {
+    const w = await world();
+    const driver = driverOf(w);
+    const lease = await driver.acquire();
+    const purpose = { kind: 'settle' as const, orderHash: w.orderHash, attempt: 0 };
+    const first = await driver.send(lease, { to: DST_ROUTER, data: '0xabcdef', value: 0n }, 100_000n, FEES, purpose, w.clock.now());
+    const failed = failOnce(w, broadcastTo(DST_ROUTER));
+    const raised = { maxFeePerGas: FEES.maxFeePerGas * 2n, maxPriorityFeePerGas: FEES.maxPriorityFeePerGas * 2n };
+    const replacement = await driver.sendKeepingRecord(lease, { to: DST_ROUTER, data: '0xabcdee', value: 0n }, 100_000n, raised, purpose, w.clock.now());
+    expect(replacement.hash).toBe(hashOf(failed));
+    expect((await driver.record(lease))?.transactions).toEqual([first, replacement]);
+  });
+
+  test('BUG-1910-11: sendKeepingRecord — a send that fails before its record on an empty nonce of its own is that failure', async () => {
+    const w = await world();
+    const lease = await driverOf(w).acquire();
+    const signerDown = new Error('signer unavailable');
+    const down = driverOf(w, 'r1', { address: fillSigner.address, signTransaction: () => Promise.reject(signerDown) });
+    await expect(down.sendKeepingRecord(lease, { to: ME, data: '0x', value: 0n }, 21_000n, FEES, { kind: 'cancel' }, w.clock.now())).rejects.toBe(signerDown);
+  });
+
+  test('BUG-1910-12: sendKeepingRecord — a mixed-case destination still finds its own lower-case record', async () => {
+    const w = await world();
+    const driver = driverOf(w);
+    const lease = await driver.acquire();
+    const failed = failOnce(w, broadcastTo(DST_ROUTER));
+    const mixedCase = `0x${DST_ROUTER.slice(2).toUpperCase()}` as Hex;
+    const tx = await driver.sendKeepingRecord(lease, { to: mixedCase, data: '0xabcdef', value: 0n }, 100_000n, FEES, { kind: 'settle', orderHash: w.orderHash, attempt: 0 }, w.clock.now());
+    expect(tx.hash).toBe(hashOf(failed));
+  });
+
+  test('BUG-1910-13: sendKeepingRecord — a lost lease is thrown as is, without reading the nonce record', async () => {
+    const w = await world();
+    const driver = driverOf(w);
+    const lease = await driver.acquire();
+    const listOpen = jest.spyOn(w.store.nonces, 'listOpen').mockRejectedValue(new Error('store down'));
+    await expect(driver.sendKeepingRecord({ ...lease, owner: 'r2' }, { to: ME, data: '0x', value: 0n }, 21_000n, FEES, { kind: 'cancel' }, w.clock.now())).rejects.toBeInstanceOf(LeaseLostError);
+    expect(listOpen).not.toHaveBeenCalled();
+  });
 });
