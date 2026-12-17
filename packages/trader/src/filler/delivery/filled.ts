@@ -127,11 +127,26 @@ async function windowBlocks(driver: Located, ticket: TicketWindow, to: bigint, t
   return { from: track.fillFrom, to: track.fillUntil !== undefined && track.fillUntil < to ? track.fillUntil : to };
 }
 
-/** Whether no `Filled` of `own` can show any more: the window closed `FILLED_LOOKBACK` blocks ago and the node knows no transaction of the nonce. */
-async function givenUp(driver: Located, track: FillTrack, to: bigint, journaled: readonly Hex[]): Promise<boolean> {
+/**
+ * Whether no `Filled` of `own` can show any more: the window closed `FILLED_LOOKBACK` blocks ago, the node knows no
+ * transaction of the nonce, and the blocks of the window are still where they were kept; a reorg that moved them keeps
+ * the new ones on `track` to be read first.
+ */
+async function givenUp(driver: Located, ticket: TicketWindow, track: FillTrack, to: bigint, journaled: readonly Hex[]): Promise<boolean> {
   if (track.fillUntil === undefined || to <= track.fillUntil + FILLED_LOOKBACK) return false;
   for (const hash of journaled) if (await driver.known(hash)) return false;
-  return true;
+  const kept = { ...track };
+  track.fillFrom = track.fillUntil = undefined;
+  await windowBlocks(driver, ticket, to, track);
+  return track.fillFrom === kept.fillFrom && track.fillUntil === kept.fillUntil;
+}
+
+/** Whether the canonical receipt of `hash` holds the `Filled` of `own` from `router`: a record kept before BUG-1908 may name the fill of another attempt. */
+export async function provenOwnFill(driver: Pick<TransactionDriver, 'receipt' | 'isCanonical'>, router: Hex, own: OwnFill, hash: Hex): Promise<boolean> {
+  const receipt = await driver.receipt(hash);
+  if (!receipt || !(await driver.isCanonical(receipt))) return false;
+  const logs = receipt.logs.filter((log) => log.address === router.toLowerCase()).map((log) => ({ ...log, transactionHash: hash }));
+  return filledSeen(logs, own)?.own === true;
 }
 
 /** Our own fill seen before, while the node knows its transaction: a reorg that dropped it ends the wait for it. */
@@ -156,7 +171,7 @@ export async function locateFill(driver: Located, router: Hex, own: OwnFill, at:
   const logged = filledSeen(await filledLogs(driver.client, router, own.orderHash, window.from, window.to), own);
   const seen = logged ?? (await remembered(driver, track, own));
   if (seen?.own) track.ownFill = seen.txHash;
-  else if (!track.ownFill && (await givenUp(driver, track, to, journaled))) return { kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: window.from.toString(), fillUntil: track.fillUntil?.toString() } };
+  else if (!track.ownFill && (await givenUp(driver, ticket, track, to, journaled))) return { kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: window.from.toString(), fillUntil: track.fillUntil?.toString() } };
   const receipt = seen && (await driver.receipt(seen.txHash));
   if (!seen || !receipt) return { kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet', detail: { txHash: seen?.txHash } };
   if (!(await driver.isCanonical(receipt))) return { kind: 'unseen', why: 'the fill receipt is not canonical yet', detail: { txHash: seen.txHash, block: receipt.blockNumber.toString() } };

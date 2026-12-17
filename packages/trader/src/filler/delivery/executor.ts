@@ -57,7 +57,7 @@ import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
 import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '../tickets/terms';
 import { CantonDelivery, isSignedClaim } from './canton';
-import { FILLED, FILLED_TOPIC, locateFill, ticketWindowOf, type FillTrack } from './filled';
+import { FILLED, FILLED_TOPIC, locateFill, provenOwnFill, ticketWindowOf, type FillTrack } from './filled';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { reasonOf, retryableEstimateFailure, revertName } from './reverts';
@@ -909,17 +909,17 @@ export class Executor {
   }
 
   /**
-   * The nonce of a fill looks spent with no receipt of ours. When the router holds a fill for the order, the `Filled` log of this
-   * attempt, delivery key and filler (or the inclusion the record kept) names the transaction, which goes through the inclusion path.
-   * `'not-filled'` when the router holds no fill in block `at`, or `locateFill` finds a final fill of another attempt, key or filler, or none.
+   * The nonce of a fill looks spent with no receipt of ours: the fill the router holds of this attempt, delivery key and filler goes
+   * through the inclusion path; `'not-filled'` when it holds none in block `at`, or a final one of another attempt, key or filler.
    */
   private async executedFill(t: Tracker, fill: InFlightTransaction, txs: readonly InFlightTransaction[], at: { blockHash: Hex }): Promise<boolean | 'not-filled'> {
     const readers = this.options.chains.get(t.driver.chain);
     if (!readers || !(await readers.router.filled(fill.orderHash!, at))) return 'not-filled';
     t.spentTicks = 0;
     const record = await this.options.store.withOrder(fill.orderHash!, (otx) => otx.getFill(fill.attempt!));
-    if (record?.state === 'included' && record.txRef) t.ownFill ??= record.txRef as Hex;
-    const found = await locateFill(t.driver, readers.router.address, { orderHash: fill.orderHash!, attempt: fill.attempt!, deliveryKey: t.driver.address, fillerId: this.options.fillerId }, at, t, ticketWindowOf(fill.data), txs.map((x) => x.hash));
+    const own = { orderHash: fill.orderHash!, attempt: fill.attempt!, deliveryKey: t.driver.address, fillerId: this.options.fillerId };
+    if (!t.ownFill && record?.state === 'included' && record.txRef && (await provenOwnFill(t.driver, readers.router.address, own, record.txRef as Hex))) t.ownFill = record.txRef as Hex;
+    const found = await locateFill(t.driver, readers.router.address, own, at, t, ticketWindowOf(fill.data), txs.map((x) => x.hash));
     if (found.kind === 'own') return this.included(t, txs.find((x) => x.hash === found.txHash) ?? { ...fill, hash: found.txHash }, found.receipt, found.depth, txs);
     if (found.kind === 'other' && !(await this.deepEnough(t, found.receipt, found.depth))) return false;
     this.options.logger.warn(`delivery: ${found.why}`, { orderHash: fill.orderHash, attempt: fill.attempt, chain: t.driver.chain, ...found.detail });

@@ -1512,6 +1512,31 @@ describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopt
     executor.stop();
   });
 
+  test('BUG-1908-17: a record kept as included before this fix that names the fill of another attempt is not taken for ours while the logs read empty; once they show, attempt 1 is failed, attempt 0 alone is filled', async () => {
+    const w = await world();
+    const settled: number[] = [];
+    const executor = w.executor('r1', undefined, { onFilled: (_orderHash, attempt) => void settled.push(attempt) });
+    await executor.start();
+    const first = await executor.deliver(w.orderHash, 0);
+    await w.tick(5_000);
+    const { driver, lease, hash } = await journaledFill(w, 1);
+    await w.store.withOrder(w.orderHash, async (tx) => tx.putFill({ ...(await tx.getFill(1))!, state: 'included', txRef: first.txHash! }));
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    const answer = w.dst.request.bind(w.dst);
+    const logs = jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' ? Promise.resolve([] as never) : answer(request)));
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'included', txRef: first.txHash });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    logs.mockRestore();
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: first.txHash })]);
+    expect(settled).toEqual([0]);
+    expect(hash).not.toBe(first.txHash);
+    executor.stop();
+  });
+
   test('BUG-1908-02: the order filled for the same attempt from another delivery key while the nonce of ours was spent by another transaction: our attempt is failed, no filled', async () => {
     const w = await world();
     w.dst.token(TOKEN).setBalance(other.address, 1_000n).approve(other.address, DST_ROUTER, 1_000n);
