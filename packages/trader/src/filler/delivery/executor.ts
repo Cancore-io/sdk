@@ -50,7 +50,7 @@ import { erc20Allowance } from '../chain/erc20';
 import { fillDepth, type ChainReaders, type FillerChains } from '../chain';
 import type { EvmChainId } from '../chains';
 import type { EventSink, FillerEvent, FillerStage } from '../events';
-import type { Cancel, Clock, Logger } from '../runtime';
+import { repeatSweep, type Cancel, type Clock, type Logger } from '../runtime';
 import type { CantonOperations } from '../canton/operations';
 import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
@@ -243,6 +243,7 @@ export class Executor {
         store: this.options.store,
         owner: this.options.instanceId,
         leaseTtlMs: this.delivery.nonceLeaseTtlMs,
+        stopped: () => this.stopped,
         fees: {
           feeBumpPercent: this.delivery.feeBumpPercent,
           gasLimitMarginPercent: this.delivery.gasLimitMarginPercent,
@@ -285,10 +286,10 @@ export class Executor {
     if (this.started && !this.stopped) return;
     this.started = true;
     this.stopped = false;
-    const sweep = () => {
-      this.sweep = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => void this.claim().then(() => this.topUpConfigured()).finally(() => this.stopped || sweep()));
-    };
-    sweep();
+    this.sweep = repeatSweep(this.options.clock, this.delivery.nonceLeaseTtlMs, async () => {
+      await this.claim();
+      if (!this.stopped) await this.topUpConfigured();
+    });
     await this.resume();
   }
 
@@ -384,7 +385,10 @@ export class Executor {
   async acquire<T>(driver: TransactionDriver, use: (lease: NonceLease) => Promise<T>): Promise<T> {
     if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
     await this.claimChain(driver);
-    return driver.withNonce(use);
+    return driver.withNonce((lease) => {
+      if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
+      return use(lease);
+    });
   }
 
   /** Recovers an unlinked settle before a new nonce can be allocated, fenced by the current nonce lease. */
@@ -398,8 +402,6 @@ export class Executor {
     }
     return undefined;
   }
-
-  // -- delivery -------------------------------------------------------------------
 
   /**
    * Delivers a receipted attempt: one worker per attempt in this process;

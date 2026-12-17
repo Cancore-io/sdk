@@ -373,3 +373,16 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     expect(h.calls).toHaveLength(0);
   });
 });
+
+test('BUG-1915 stop during claim releases it before Canton fill', async () => {
+  const h = harness({ script: ['commit'] });
+  const delivery = h.make('r1');
+  const now = h.store.now.bind(h.store);
+  jest.spyOn(h.store, 'now').mockImplementationOnce(now).mockImplementationOnce(async () => {
+    delivery.stop();
+    return now();
+  });
+  await h.run(delivery);
+  expect(h.calls).toHaveLength(0);
+  expect(await h.fill()).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+});

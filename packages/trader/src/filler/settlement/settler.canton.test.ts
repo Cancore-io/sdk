@@ -360,3 +360,14 @@ describe('Settler on a Canton source: the settle window, as on an EVM source (BU
     expect(w.canton.intent).not.toHaveBeenCalled();
   });
 });
+
+test('BUG-1915 stop during party lookup releases the settlement without submitting', async () => {
+  const w = await world();
+  w.canton.party.mockImplementationOnce(async () => {
+    w.settler.stop();
+    return w.registered;
+  });
+  await w.push(w.delivery());
+  expect(w.runs).toHaveLength(0);
+  expect(await w.settlement()).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+});

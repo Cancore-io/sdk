@@ -146,3 +146,17 @@ export interface HttpResponse {
  * as is and is the default; inject one to add a proxy, mTLS or a test double.
  */
 export type HttpFetch = (url: string, request: HttpRequest) => Promise<HttpResponse>;
+
+/** Each start owns its loop. A cancelled sweep settling after restart cannot rearm itself. */
+export function repeatSweep(clock: Clock, intervalMs: number, work: () => Promise<void>): Cancel {
+  let cancelled = false;
+  let cancel: Cancel;
+  const arm = () => {
+    if (!cancelled) cancel = clock.schedule(intervalMs, () => void work().finally(arm));
+  };
+  arm();
+  return () => {
+    cancelled = true;
+    cancel();
+  };
+}

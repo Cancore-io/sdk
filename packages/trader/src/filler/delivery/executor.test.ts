@@ -1521,3 +1521,64 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
     executor.stop();
   });
 });
+
+test('BUG-1915 stop during fee lookup prevents signing', async () => {
+  const w = await world();
+  const executor = w.executor();
+  const driver = executor.driver(DST)!;
+  const fees = driver.marketFees.bind(driver);
+  jest.spyOn(driver, 'marketFees').mockImplementationOnce(async () => {
+    executor.stop();
+    return fees();
+  });
+  const sign = jest.spyOn(fillSigner, 'signTransaction');
+  try {
+    await executor.deliver(w.orderHash, 0);
+    expect(driver.marketFees).toHaveBeenCalled();
+    expect(sign).not.toHaveBeenCalled();
+    expect(w.fills()).toHaveLength(0);
+  } finally {
+    sign.mockRestore();
+  }
+});
+
+test('BUG-1915 stopped executor never attempts recovery of a recorded settle', async () => {
+  const w = await world();
+  const executor = w.executor();
+  const driver = executor.driver(DST)!;
+  const call = { to: driver.address, data: '0x' as const, value: 0n };
+  await driver.send(await driver.acquire(), call, 21_000n, await driver.marketFees(), { kind: 'settle', orderHash: w.orderHash, attempt: 0 }, w.clock.now());
+  executor.stop();
+  const recover = jest.spyOn(driver, 'withNonceWork');
+  await expect(executor.recoverSettlement(driver, w.orderHash, 0, { ...call, data: '0x01' })).rejects.toThrow('stopped');
+  expect(recover).not.toHaveBeenCalled();
+});
+
+test('BUG-1915 stop during first nonce gap skips the second', async () => {
+  const w = await world();
+  const executor = w.executor();
+  const driver = executor.driver(DST)!;
+  for (const owner of ['r2', 'r3']) await w.store.nonces.allocate({ chain: DST, address: driver.address, owner, ttlMs: 500, chainNonce: 0n });
+  await executor.start();
+  await executor.deliver(w.orderHash, 0);
+  const gaps = jest.spyOn(driver, 'withEmptyNonce').mockImplementationOnce(async () => {
+    executor.stop();
+    return undefined;
+  });
+  await w.tick(6_000);
+  expect(gaps).toHaveBeenCalledTimes(1);
+});
+
+test('BUG-1915 restart during a nonce sweep keeps only one timer', async () => {
+  const w = await world();
+  const executor = w.executor();
+  jest.spyOn(executor, 'resume').mockResolvedValue(undefined);
+  await executor.start();
+  const running = w.clock.pending;
+  w.clock.advance(TIMING.nonceLeaseTtlMs!);
+  executor.stop();
+  await executor.start();
+  await flush();
+  expect(w.clock.pending).toBe(running);
+  executor.stop();
+});

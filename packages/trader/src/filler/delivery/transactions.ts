@@ -140,6 +140,7 @@ export interface ReplacementOptions {
 }
 
 export interface TransactionDriverOptions {
+  stopped?: () => boolean;
   chain: EvmChainId;
   client: ChainClient;
   signer: TransactionSigner;
@@ -370,6 +371,7 @@ export class TransactionDriver {
    * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
   async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
+    if (this.options.stopped?.()) throw new Error('delivery stopped');
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
     const tx: InFlightTransaction = {
@@ -385,6 +387,7 @@ export class TransactionDriver {
       ...fees,
       sentAtMs,
     };
+    if (this.options.stopped?.()) throw new Error('delivery stopped');
     const recorded = await this.options.store.nonces.recordTransaction(lease, tx);
     // Only a definite answer ends the turn: after a store error the nonce may still be empty.
     if (this.turn?.nonce === lease.nonce) this.endTurn(this.turn);
@@ -395,6 +398,7 @@ export class TransactionDriver {
 
   /** `eth_sendRawTransaction`; an answer that the node already has it, or that its nonce is spent, is not an error. */
   async broadcast(tx: InFlightTransaction): Promise<void> {
+    if (this.options.stopped?.()) throw new Error('delivery stopped');
     try {
       await this.options.client.request('eth_sendRawTransaction', [tx.raw]);
     } catch (error) {

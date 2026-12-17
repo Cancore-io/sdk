@@ -1099,3 +1099,30 @@ describe('BUG-1915: Settler start/stop', () => {
     expect(w.clock.pending).toBe(before);
   });
 });
+
+test('BUG-1915 stop on the first order skips the second', async () => {
+  const w = await world();
+  const second = `0x${'af'.repeat(32)}` as Hex;
+  jest.spyOn(w.store, 'listOpenOrders').mockResolvedValue([w.orderHash, second]);
+  const read = w.store.withOrder.bind(w.store);
+  const calls = jest.spyOn(w.store, 'withOrder').mockImplementation((hash, work) => {
+    w.settler.stop();
+    return read(hash, work);
+  });
+  await w.settler.sweep();
+  expect(calls.mock.calls.map(([hash]) => hash)).toContain(w.orderHash);
+  expect(calls.mock.calls.map(([hash]) => hash)).not.toContain(second);
+});
+
+test('BUG-1915 restart during a sweep keeps only the new loop', async () => {
+  const w = await world();
+  w.settler.start();
+  await flush();
+  const running = w.clock.pending;
+  w.clock.advance(5_000);
+  w.settler.stop();
+  w.settler.start();
+  await flush();
+  expect(w.clock.pending).toBe(running);
+  w.settler.stop();
+});

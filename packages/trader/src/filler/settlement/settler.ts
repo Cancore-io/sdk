@@ -62,7 +62,7 @@ import type { Executor } from '../delivery/executor';
 import { FeeCeilingError, LeaseLostError, type TransactionCall, type TransactionReceipt } from '../delivery/transactions';
 import type { EventSink, FillerEvent, FillerStage } from '../events';
 import type { Delivery, FillerProtocolClient } from '../protocol/client';
-import type { Cancel, Clock, Logger } from '../runtime';
+import { repeatSweep, type Cancel, type Clock, type Logger } from '../runtime';
 import { type FillRecord, type FillerStore, type InFlightTransaction, isCantonUnknown, type NonceLease, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
 import { cantonFillRef } from '../delivery/canton';
 import { CANTON_ORIGIN_FLOOR, chainsOf, orderOf } from '../tickets/terms';
@@ -151,11 +151,8 @@ export class Settler {
   start(): void {
     if (this.timer && !this.stopped) return;
     this.stopped = false;
-    const loop = () => {
-      this.timer = this.options.clock.schedule(this.settings.pullIntervalMs, () => void this.sweep().finally(() => this.stopped || loop()));
-    };
+    this.timer = repeatSweep(this.options.clock, this.settings.pullIntervalMs, () => this.sweep());
     void this.sweep();
-    loop();
   }
 
   stop(): void {
