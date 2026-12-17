@@ -119,6 +119,23 @@ describe('checkTake', () => {
     expect(checkTake({ orderId: 'x', amount: '1' }, o, state({ referencePrices: {} }), limits, NOW)).toEqual({ allow: false, reason: 'price_deviation_exceeded' }));
 });
 
+describe('BUG-1926 maker orders are judged on the 1e-10 quote amount the engine sends', () => {
+  const wide = { ...limits, maxOrderNotional: { USDCx: '100' } };
+  it.each<[string, Command, string | null]>([
+    // 1e-10 × 0.15 = 1.5e-11: a buy sends 0, a sell asks 1e-10 (a price of 1 against 0.15).
+    ['a dust buy whose quote leg rounds to zero', make({ side: 'buy', amount: '0.0000000001' }), 'no_rule'],
+    ['a dust sell whose quote leg rounds up off the price band', make({ side: 'sell', amount: '0.0000000001' }), 'price_deviation_exceeded'],
+    // 0.5 × 0.1515000001 = 0.07575000005: the buy pays 0.0757500000 (inside 100 bps), the sell asks 0.0757500001 (outside).
+    ['an inexact buy at the band edge rounds down into it', make({ side: 'buy', amount: '0.5', price: '0.1515000001' }), null],
+    ['an inexact sell at the band edge rounds up out of it', make({ side: 'sell', amount: '0.5', price: '0.1515000001' }), 'price_deviation_exceeded'],
+  ])('%s', (_, cmd, reason) => expect(check(cmd, state(), wide, NOW)).toEqual(reason ? { allow: false, reason } : { allow: true }));
+
+  it('a strategy whose levels round to a zero quote leg is refused at start', () => {
+    const grid = { method: 'strategy.start', params: { kind: 'grid', base: 'CC', quote: 'USDCx', config: { side: 'buy', levels: 1, amountPerLevel: '0.0000000001', lowerPrice: '0.15', upperPrice: '0.15' } } } as Command;
+    expect(check(grid, state(), { ...wide, maxOpenOrders: 10 }, NOW)).toEqual({ allow: false, reason: 'no_rule' });
+  });
+});
+
 describe('check: strategy.start', () => {
   const wide: Limits = { ...limits, maxOpenOrders: 10, maxOrderNotional: { USDCx: '1000' } };
   const grid = (c: Record<string, unknown> = {}): Command =>
