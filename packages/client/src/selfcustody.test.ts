@@ -3213,14 +3213,32 @@ describe('BUG-1924 take: an order cancelled before the take is never marked as t
     };
     const { maker, taker } = await tradingPair(api, [88, 89], {}, { fetchImpl });
     await maker.swap.create(create);
-    const events: ServeEvent[] = [];
-    const handle = taker.serve({ reconcileMs: 3_600_000, onEvent: (e) => events.push(e) });
+    // Read at the error itself: a later reconcile finds the order cancelled and finishes it, which would hide the state.
+    let seen: { mayBeTrade: boolean; untaken: boolean } | undefined;
+    const handle = taker.serve({ reconcileMs: 3_600_000, onEvent: (e) => {
+      if (e.type === 'error' && e.orderId === 'o1') seen ??= { mayBeTrade: handle.mayBeTrade('o1'), untaken: handle.untake('o1') };
+    } });
     handle.take('o1');
-    await until(() => events.some((e) => e.type === 'error'));
+    await until(() => seen !== undefined);
     expect(api.takes()).toBe(0);
-    expect(handle.mayBeTrade('o1')).toBe(false);
-    expect(handle.untake('o1')).toBe(true);
+    expect(seen).toEqual({ mayBeTrade: false, untaken: true });
     await handle.stop();
+  });
+
+  test('an accept made in this call marks the trade even when its answer names no taker', async () => {
+    const api = venue();
+    const fetchImpl: typeof api.fetchImpl = async (url, init) => {
+      const res = await api.fetchImpl(url, init);
+      if (init.method !== 'POST' || new URL(url).pathname !== '/orders/o1/accept') return res;
+      return new Response(JSON.stringify({ ...(await res.json()) as object, opponentUserId: null }), { status: res.status, headers: { 'content-type': 'application/json' } });
+    };
+    const { maker, taker } = await tradingPair(api, [90, 91], {}, { fetchImpl });
+    await maker.swap.create(create);
+    const mine = jest.fn();
+    void taker.take('o1', { deadlineMs: 50, onAccepted: mine } as never).catch(() => undefined);
+    await until(() => mine.mock.calls.length > 0);
+    expect(mine).toHaveBeenCalledTimes(1);
+    expect(api.takes()).toBe(1);
   });
 });
 

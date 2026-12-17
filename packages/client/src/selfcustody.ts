@@ -1376,16 +1376,16 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     let order = await swap.get(orderId);
     assertCantonOrder(order);
     const self = await me();
-    const acceptedHere = order.status === 'open';
-    if (acceptedHere) {
+    const wasOpen = order.status === 'open';
+    if (wasOpen) {
       assertDvpOrder(order, 'was placed without dvp: true, so the venue would settle it as HTLC', 'Nothing was accepted.');
       // The ask is not the route: an off pair becomes HTLC. shortcut: the stand lists instruments, not pairs, so two listed instruments on an off pair still pass; check per pair once the API answers per pair.
       await dvpInstruments(order);
       const open = order;
       order = await step(opts, 'taking the order', null, open, () => acceptOrder(open, self.partyId ?? undefined, opts));
     }
-    if (order.opponentUserId ? order.opponentUserId !== self.id : !acceptedHere) {
-      throw new SettleError(order.opponentUserId ? `order ${orderId} was taken by another account` : `order ${orderId} is ${order.status}`, null, order);
+    if (order.opponentUserId ? order.opponentUserId !== self.id : !wasOpen) {
+      throw new SettleError(order.opponentUserId ? `order ${orderId} was taken by another account` : `order ${orderId} is ${order.status}, with no taker on record`, null, order);
     }
     // Accepted by this account (now, or on an earlier run): from here it is a trade, never called off.
     opts.onAccepted?.();
