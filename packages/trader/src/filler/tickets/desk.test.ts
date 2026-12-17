@@ -491,6 +491,24 @@ describe('BUG-1912: a passing refusal too close to the deadline for one more try
   const INTERNAL = (h: Harness): FakeAnswer => ({ status: 500, body: h.gateway.frame({ type: 'error', fillerId: FILLER, code: 'INTERNAL', message: 'refused' }) });
   const rateLimitedFor = (retryAfterMs: number): FakeAnswer => ({ status: 429, body: { type: 'error', code: 'RATE_LIMITED', message: 'ticket rate class over its limit', retryAfterMs } });
 
+  test.each([-1, 0, 1])('BUG-1912: second receipt refusal retries at validUntil offset %d ms', async (offset) => {
+    const h = await harness();
+    const until = Number(h.w.nowS + 300n) * 1000;
+    let calls = 0;
+    h.answer.receipt = () => ++calls === 1 ? INTERNAL(h) : rateLimitedFor(until + offset - h.clock.now());
+    const { offer } = await consent(h);
+    h.socket.receive(h.gateway.frame(await h.issuedFrame(offer)));
+    await settle();
+    h.clock.advance(1_000);
+    await settle();
+    expect(h.sent('ticket.receipt')).toHaveLength(2);
+    expect(Boolean((await h.record())!.unsent)).toBe(offset > 0);
+    h.clock.advance(until + offset - h.clock.now());
+    await settle();
+    expect(h.sent('ticket.decline')).toEqual(offset > 0 ? [] : [expect.objectContaining({ reason: 'TICKET_TTL_TOO_SHORT' })]);
+    await h.filler.stop();
+  });
+
   test('BUG-1912 a receipt refused with less than the retry delay left before validUntil − sendGuard: declined TICKET_TTL_TOO_SHORT before validUntil', async () => {
     const h = await harness();
     const receiptDeadlineMs = Number(h.w.nowS + 300n - BigInt(POLICY.sendGuardSec)) * 1000;
@@ -537,8 +555,10 @@ describe('BUG-1912: a passing refusal too close to the deadline for one more try
     expect(h.sent(`ticket.${action}`)).toHaveLength(1);
     expect(await h.record()).toMatchObject({ state: action === 'intent' ? 'intent-sent' : 'declined', sentAtMs: expect.any(Number), unsent: true });
     expect(await h.store.listOpenOrders()).toEqual([]);
+    const work = jest.spyOn(h.store, 'withOrder');
     h.clock.advance(5_000);
     await settle();
+    expect(work).not.toHaveBeenCalled();
     expect(h.sent(`ticket.${action}`)).toHaveLength(1);
     await h.filler.stop();
   });
