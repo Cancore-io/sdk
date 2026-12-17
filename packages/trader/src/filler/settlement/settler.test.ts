@@ -676,7 +676,7 @@ describe('review sdk#66', () => {
     const w = await world();
     await w.store.withOrder(w.orderHash, (tx) => tx.putAttestations({ orderHash: w.orderHash, attempt: 0, channel: 'ws', raw: new TextEncoder().encode(raw), verified: false, receivedAtMs: w.clock.now() }));
     await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'mismatch' });
-    expect(await w.attestation()).toMatchObject({ reason: expect.stringMatching(/does not parse.*proof\.orderHash is malformed/) });
+    expect(await w.attestation()).toMatchObject({ reason: expect.stringContaining('does not parse (orderHash is malformed') });
     await w.push(w.delivery({}, 'rest'));
     expect(w.settles()).toHaveLength(1);
   });
