@@ -1039,7 +1039,7 @@ export type Opened = Awaited<ReturnType<typeof openLeg>>;
 
 export const refuser = (operation: TokenOperation): Refuse => (reason) => { throw new UnverifiedTransactionError(operation, reason); };
 
-const AMULET = instrumentKey('Amulet');
+export const AMULET = instrumentKey('Amulet');
 const isAmulet = (instrument: string) => instrumentKey(instrument) === AMULET;
 
 /** The token standard's transfer interfaces, by module and entity: the anchor is the admin-signed contract the choice runs on. */

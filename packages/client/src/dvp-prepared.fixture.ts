@@ -182,8 +182,8 @@ export const factoryContract = (admin: string, over: { instrument?: string; pack
     : createOf(FACTORY_CID, over.packageName ?? 'utility-registry-app-v0', over.packageId ?? PKG.registryApp, 'Utility.Registry.App.V0.Service.AllocationFactory', 'AllocationFactory',
       v.record({ operator: v.party(DEV.utilityOperator), provider: v.party(admin), registrar: v.party(admin) }), [DEV.utilityOperator, over.signatory ?? admin]);
 
-/** An Amulet's ExpiringAmount; a round given is an Int as on the ledger, the default a Numeric (the verifier reads both). */
-const expiringAmount = (amount: string, round?: number, rate = '0.0000000001') => v.record({ initialAmount: v.numeric(numeric10(amount)), createdAt: v.record({ number: round === undefined ? v.numeric('1') : { sum: { oneofKind: 'int64', int64: String(round) } } }), ratePerRound: v.record({ rate: v.numeric(rate) }) });
+/** An Amulet's ExpiringAmount: created in `round` (a Daml Int), losing `rate` a round. */
+const expiringAmount = (amount: string, round = 1, rate = '0.0000000001') => v.record({ initialAmount: v.numeric(numeric10(amount)), createdAt: v.record({ number: { sum: { oneofKind: 'int64', int64: String(round) } } }), ratePerRound: v.record({ rate: v.numeric(rate) }) });
 /** A holding: an Amulet for CC (its amount an ExpiringAmount), a registry holding otherwise. */
 export function holding(
   contractId: string, owner: string, instrument: { id: string; admin: string }, amount: string, over: { packageName?: string; packageId?: string; lockedTo?: string; round?: number; rate?: string } = {},

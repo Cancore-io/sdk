@@ -1,15 +1,8 @@
 import type { Value } from '@canton-network/core-ledger-proto';
-import { instrumentKey } from './dvp-admins';
-import { fieldsOf, holdingOf, nodeType, numericOf, units, type Create, type Nodes } from './dvp-verify';
+import { AMULET, fieldsOf, holdingOf, nodeType, numericOf, units, type Create, type Nodes } from './dvp-verify';
 
-const AMULET = instrumentKey('Amulet');
-
-/** A Daml `Round.number`: an Int on the ledger, read as a whole number. */
-function roundOf(value: Value | undefined): bigint | null {
-  if (value?.sum.oneofKind === 'int64' && /^\d+$/.test(value.sum.int64)) return BigInt(value.sum.int64);
-  if (value?.sum.oneofKind === 'numeric' && /^\d+(\.0*)?$/.test(value.sum.numeric)) return BigInt(value.sum.numeric.split('.')[0]!);
-  return null;
-}
+/** A Daml `Round.number`: an Int on the ledger. */
+const roundOf = (value: Value | undefined): bigint | null => (value?.sum.oneofKind === 'int64' && /^\d+$/.test(value.sum.int64) ? BigInt(value.sum.int64) : null);
 
 /** The party's DSO-signed Amulet (or LockedAmulet) as Splice ages it: created in `round`, losing `rate` a round, holding `amount`. */
 function expiring(contract: Create, party: string, dso: string): { round: bigint; rate: bigint; amount: bigint } | null {

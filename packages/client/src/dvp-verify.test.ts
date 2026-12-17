@@ -1301,7 +1301,16 @@ describe('BUG-1917: a lock is what leaves the account, so it never pays for a bu
     const fake = { ...holding('78'.repeat(34), TAKER, CC, '0', { round: 1_000_000_000 }), signatories: [TAKER] };
     await refused(
       verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-counter', (id) => ({ nodes: [spend(id(0), old, TAKER), createNode(id(1), fake)], inputs: [old] }))], terms(TAKER)),
-      /spends more Amulet than the leg locks|signed by this account/,
+      /spends more Amulet than the leg locks/,
     );
+  });
+  test('BUG-1917 the holding fee an input accrued frees at most that input, however old it is', async () => {
+    // 10 rounds at 1 CC would free 10 CC; the 0.5 CC input caps it at 0.5, so burning it and a fresh 1 CC is refused.
+    const old = holding('77'.repeat(34), TAKER, CC, '0.5', { round: 1, rate: '1' });
+    const fresh = holding('79'.repeat(34), TAKER, CC, '1', { round: 11 });
+    const now = holding('78'.repeat(34), TAKER, CC, '0', { round: 11 });
+    const tree = (spent: Create[]) => extra('leg-counter', (id) => ({ nodes: [...spent.map((c, i) => spend(id(i), c, TAKER)), createNode(id(9), now)], inputs: spent }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await tree([old])], terms(TAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tree([old, fresh])], terms(TAKER)), /spends more Amulet than the leg locks/);
   });
 });
