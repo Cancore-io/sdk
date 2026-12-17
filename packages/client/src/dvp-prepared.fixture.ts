@@ -47,7 +47,7 @@ export const v = {
   party: (party: string): Value => ({ sum: { oneofKind: 'party', party } }),
   text: (text: string): Value => ({ sum: { oneofKind: 'text', text } }),
   numeric: (numeric: string): Value => ({ sum: { oneofKind: 'numeric', numeric } }),
-  time: (iso: string | bigint): Value => ({ sum: { oneofKind: 'timestamp', timestamp: String(typeof iso === 'bigint' ? iso : BigInt(Date.parse(iso)) * 1000n) } }),
+  time: (at: string | bigint): Value => ({ sum: { oneofKind: 'timestamp', timestamp: String(typeof at === 'bigint' ? at : BigInt(Date.parse(at)) * 1000n) } }),
   none: (): Value => ({ sum: { oneofKind: 'optional', optional: {} } }),
   list: (elements: Value[]): Value => ({ sum: { oneofKind: 'list', list: { elements } } }),
   textMap: (entries: Record<string, Value>): Value => ({

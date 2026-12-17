@@ -8,9 +8,10 @@
   decimal, a `maxFeeRate` that is not a Numeric 10 decimal, a `timeoutHours` that is not a positive finite number, a
   Flow B `now` or an accept-counter `minTimeout` that is not a finite instant. An unreadable amount on both sides used to
   compare equal (`-1n === -1n`) and a `NaN` bound made every timeout pass, an expired counter included. The DvP verifier
-  refuses a `now` or `maxWindowMs` that is not finite, which made every deadline pass. A `minTimeout` beyond what a `Date`
-  holds is named by its millisecond count in the refusal instead of throwing a raw `RangeError`; a ledger timestamp out
-  of Daml's range was already refused when the transaction is read (BUG-1919).
+  refuses a `now` or `maxWindowMs` that is not finite: `NaN` made every deadline pass, `Infinity` lifted the window's
+  upper bound. A `minTimeout` beyond what a `Date` holds is named by its millisecond count in the refusal instead of
+  throwing a raw `RangeError`; a ledger timestamp out of Daml's range was already refused when the transaction is read
+  (BUG-1919).
 
 ## 0.13.4
 
