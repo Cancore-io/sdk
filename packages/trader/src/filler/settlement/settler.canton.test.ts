@@ -270,6 +270,17 @@ describe('BUG-1681: a Canton-source settle confirmed, order.settled lost', () =>
     expect(w.stages('settle.alert')).toEqual([]);
   });
 
+  test('BUG-1681: a confirmed settle of an order with neither an EVM nor a Canton source (origin 0) reads no intent and stays confirmed', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    const ticket = (await w.store.withOrder(w.orderHash, (tx) => tx.getTicket(0)))!;
+    await w.store.withOrder(w.orderHash, (tx) => tx.putTicket({ ...ticket, offer: { ...ticket.offer!, order: { ...ticket.offer!.order, originChainId: '0' } } }));
+    w.canton.intent.mockClear();
+    await w.settler.sweep();
+    expect(w.canton.intent).not.toHaveBeenCalled();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed' });
+  });
+
   test('BUG-1681: an intent read refunded (INTENT_REFUNDED) leaves the confirmed settle as it is, with one settle-contradicted alert', async () => {
     const w = await world();
     await w.push(w.delivery());
