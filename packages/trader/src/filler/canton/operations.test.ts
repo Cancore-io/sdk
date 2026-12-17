@@ -42,7 +42,7 @@ const gatewayError = (gateway: TestGatewaySigner, code: string, message: string)
   gateway.frame({ type: 'error', id: `g-${code}`, fillerId: FILLER, code, message } as never);
 
 /** A filler-gateway with the Canton routes; `prepared(body)` and `submitted(body)` shape the answers. */
-function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; submit?: (gateway: TestGatewaySigner) => FakeRoute; registries?: Record<string, readonly CantonTransferFactory[]> }) {
+function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; submit?: (gateway: TestGatewaySigner) => FakeRoute; registries?: Record<string, readonly CantonTransferFactory[]>; onSeal?: () => void }) {
   const clock = new FakeClock();
   const gateway = createTestGatewaySigner(GATEWAY_KEY, clock);
   const login = createFakeGatewayLogin(gateway, { fillerId: FILLER, clock });
@@ -63,11 +63,12 @@ function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; su
   });
   const signer = partySigner();
   const logger = createRecordingLogger();
+  const messageSigner = createTestTypedDataSigner(MESSAGE_KEY);
   const ops = createCantonOperations({
     gatewayUrl: 'wss://filler-gateway.example/v1',
     fillerId: FILLER,
     gatewaySigner: gateway.address,
-    messageSigner: createTestTypedDataSigner(MESSAGE_KEY),
+    messageSigner: { address: messageSigner.address, signTypedData: async (input) => (answer.onSeal?.(), messageSigner.signTypedData(input)) },
     partySigner: signer,
     participantUid: PARTICIPANT,
     fetch: http.fetch,
@@ -178,6 +179,55 @@ describe('other operations', () => {
     expect(h.signer.signed).toHaveLength(1);
     expect(h.submits).toEqual([]);
     expect(onSigned).not.toHaveBeenCalled();
+  });
+
+  test('BUG-1915 halted while the first of two legs is signed: the second leg is not signed, nothing is submitted', async () => {
+    const h = harness({ prepared: async () => ({ ...(await settle(h.clock)), legs: [await transactionLeg(), await transactionLeg({ legId: 'tx-1' })] }) });
+    let stopped = false;
+    const signHash = h.signer.signHash.bind(h.signer);
+    h.signer.signHash = async (hash) => {
+      stopped = true;
+      return signHash(hash);
+    };
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.signer.signed).toHaveLength(1);
+    expect(h.submits).toEqual([]);
+  });
+
+  test('BUG-1915 halted while onSigned records the signature: nothing is submitted, the stop is not an unknown outcome', async () => {
+    const h = harness({ prepared: () => settle(h.clock) });
+    let stopped = false;
+    const onSigned = async () => {
+      await Promise.resolve();
+      stopped = true;
+    };
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.signer.signed).toHaveLength(1);
+    expect(h.submits).toEqual([]);
+  });
+
+  test('BUG-1915 halted while the submit envelope is signed (intent.settle, no onSigned): nothing is posted', async () => {
+    let stopped = false;
+    const h = harness({ prepared: () => settle(h.clock), onSeal: () => void (h.signer.signed.length > 0 && (stopped = true)) });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.signer.signed).toHaveLength(1);
+    expect(h.http.requests.filter((r) => r.url.endsWith('/canton/submit'))).toEqual([]);
+  });
+
+  test('BUG-1915 halted after a failed submit: no retry is posted, and the failure is thrown, not a stop — the first post may have reached the ledger', async () => {
+    let posts = 0;
+    let stopped = false;
+    const h = harness({
+      prepared: () => settle(h.clock),
+      submit: (gateway) => () => {
+        posts++;
+        stopped = true;
+        return { status: 503, body: gatewayError(gateway, 'CANTON_UNAVAILABLE', 'participant down') };
+      },
+    });
+    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped });
+    await expect(run).rejects.toBeInstanceOf(GatewayError);
+    expect(posts).toBe(1);
   });
 
   test('a topology leg outside party.allocate is refused', async () => {

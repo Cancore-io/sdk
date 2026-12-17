@@ -237,31 +237,37 @@ export class CantonOperations {
       }
     }
     await check(prepared, transactions);
-    refuseHalted();
 
     const signatures = [];
     for (const leg of prepared.legs) {
+      refuseHalted();
       const signature = lower(await this.options.signer.signHash(hexToBytes(lower(leg.hash).slice(2))));
       if (!HEX.test(signature) || signature.length !== 2 + 128) refuse('the party signer returned no 64-byte signature');
       signatures.push({ legId: leg.legId, signature });
     }
     logger.info('canton: signed', { op, operationId, legs: prepared.legs.length });
     refuseHalted();
-    if (!hooks.onSigned) return this.submit(op, operationId, signatures);
+    if (!hooks.onSigned) return this.submit(op, operationId, signatures, hooks.halted);
     // From here a submit may reach the ledger: whatever fails after this point leaves the outcome unknown.
     await hooks.onSigned(operationId);
     try {
-      return await this.submit(op, operationId, signatures);
+      return await this.submit(op, operationId, signatures, hooks.halted);
     } catch (error) {
-      throw new CantonSubmitUnknown(op, operationId, error);
+      throw unknownUnlessStopped(op, operationId, error);
     }
   }
 
-  /** `canton.submit`, idempotent per operationId: retried on a retryable refusal while attempts last. */
-  private async submit<K extends CantonOp>(op: K, operationId: string, signatures: CantonSubmit['signatures']): Promise<SubmittedOf<K>> {
+  /**
+   * `canton.submit`, idempotent per operationId: retried on a retryable refusal while attempts last.
+   * Once `halted`, no submit is posted: before the first post it throws `FillerStoppedError`, nothing reached the ledger;
+   * before a retry it throws the last failure, since the earlier post may have reached it.
+   */
+  private async submit<K extends CantonOp>(op: K, operationId: string, signatures: CantonSubmit['signatures'], halted?: () => boolean): Promise<SubmittedOf<K>> {
     const attempts = this.options.submitAttempts ?? 3;
+    let failure: unknown;
     for (let attempt = 1; ; attempt++) {
       const message = await this.options.seal<CantonSubmit>({ type: 'canton.submit', id: this.options.nextId(), operationId, signatures });
+      if (halted?.()) throw attempt === 1 ? new FillerStoppedError(`${op}: stopped, nothing is submitted`) : failure;
       try {
         const submitted = (await this.options.rest.postCanton('submit', message)).frame as unknown as SubmittedOf<K>;
         if (submitted.operationId !== operationId || submitted.op !== op) throw new CantonRefusal('-', `${op}: the answer is for another operation`);
@@ -269,11 +275,15 @@ export class CantonOperations {
         return submitted;
       } catch (error) {
         if (!retryable(error) || attempt >= attempts) throw error;
+        failure = error;
         this.options.logger.warn('canton: submit failed, trying again', { op, operationId, attempt, code: error instanceof GatewayError ? error.code : 'transport' });
       }
     }
   }
 }
+
+/** A stop before the first post reached nothing; any other failure after the signature leaves the outcome unknown. */
+const unknownUnlessStopped = (op: CantonOp, operationId: string, error: unknown): Error => (error instanceof FillerStoppedError ? error : new CantonSubmitUnknown(op, operationId, error));
 
 /** Hex of raw bytes, for signers that produce bytes. */
 export const signatureHex = (bytes: Uint8Array): Hex => `0x${bytesToHex(bytes)}` as Hex;
