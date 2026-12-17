@@ -1368,3 +1368,45 @@ describe('createFrameIds', () => {
     expect(createFrameIds('x'.repeat(200), 1)().length).toBeLessThanOrEqual(64);
   });
 });
+
+describe('BUG-1914 terminal sessions', () => {
+  test.each(['stop', 'fail'])('%s clears timers and ignores a late auth.ok', async (ending) => {
+    const h = harness({ closeFault: 'throws' });
+    h.session.start();
+    const socket = await h.connected();
+    socket.open();
+    expect(h.clock.pending).toBeGreaterThan(0);
+    if (ending === 'stop') h.session.stop();
+    else socket.receive(h.gateway.frame({ type: 'error', fillerId: FILLER, code: 'UNSUPPORTED_VERSION', message: 'unsupported' }));
+    await settle();
+    expect(h.clock.pending).toBe(0);
+    socket.receive(h.gateway.frame({ type: 'auth.ok', fillerId: FILLER, heartbeatIntervalMs: 60_000 }));
+    await settle();
+    expect(h.session.state).toBe(ending === 'stop' ? 'stopped' : 'failed');
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('stop during backoff cancels the reconnect timer without a socket', async () => {
+    const h = harness();
+    h.session.start();
+    (await h.connected()).drop();
+    expect(h.clock.pending).toBeGreaterThan(0);
+    h.session.stop();
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('synchronous factory error before socket assignment keeps the login timeout live', async () => {
+    const ws = createFakeWebSocketFactory();
+    const h = harness({
+      webSocket: (url, handlers, protocols) => {
+        handlers.onError(new Error('early error'));
+        return ws.factory(url, handlers, protocols);
+      },
+    });
+    h.session.start();
+    await h.connected();
+    h.clock.advance(15_000);
+    expect(h.session.state).toBe('waiting');
+    h.session.stop();
+  });
+});
