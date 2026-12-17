@@ -950,6 +950,29 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
   const deadClaim = (w: Awaited<ReturnType<typeof world>>, leaseUntilMs: number) =>
     w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '100', state: 'pending', owner: 'r2', leaseUntilMs, updatedAtMs: w.clock.now() }));
 
+  test.each([false, true])('stop while signing cannot rearm takeover (restart before signature: %s)', async (earlyRestart) => {
+    const w = await world();
+    const sign = fillSigner.signTransaction.bind(fillSigner);
+    const signer = { ...fillSigner, signTransaction: async (request: Parameters<typeof sign>[0]) => {
+      executor.stop();
+      await deadClaim(w, w.clock.now() + 2_000);
+      if (earlyRestart) await executor.start();
+      return sign(request);
+    } };
+    const executor = w.executor('r1', TIMING, { fillSigners: { 'eip155:56': fillSigner, [DST]: signer } });
+    // Isolate old work from legitimate rediscovery by resume().
+    jest.spyOn(executor, 'resume').mockResolvedValue(undefined);
+    const deliver = jest.spyOn(executor, 'deliver');
+    const before = w.clock.pending;
+    await executor.deliver(w.orderHash, 0);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+    expect(w.clock.pending).toBe(before + Number(earlyRestart));
+    if (!earlyRestart) await executor.start();
+    await w.tick(3_000);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    executor.stop();
+  });
+
   test('a claim lost inside the signer publishes neither a nonce transaction nor a broadcast', async () => {
     const w = await world();
     const sign = fillSigner.signTransaction.bind(fillSigner);
