@@ -254,6 +254,16 @@ describe('anything else is refused before the key is touched', () => {
   test('a proposal whose legs differ from the order', async () => {
     await refused(verifyDvpPrepared('dvpCreateProposal', [await create({ ...LEGS, 'leg-main': { ...LEGS['leg-main']!, amount: '0.001' } })], terms(MAKER)), /maker's leg/);
   });
+  test('BUG-1920 a proposal that names one leg twice in its transfer legs: read as an object, the second would hide the first', async () => {
+    const twice = await remade(await create(), (decoded) => {
+      const versioned = decoded.transaction!.nodes.find((n) => n.nodeId === '0')!.versionedNode;
+      if (versioned.oneofKind !== 'v1' || versioned.v1.nodeType.oneofKind !== 'create' || versioned.v1.nodeType.create.argument?.sum.oneofKind !== 'record') throw new Error('node 0 is the proposal');
+      const legs = versioned.v1.nodeType.create.argument.sum.record.fields.find((f) => f.label === 'transferLegs')!.value!.sum;
+      if (legs.oneofKind !== 'textMap') throw new Error('transferLegs is a text map');
+      legs.textMap.entries.unshift({ key: 'leg-main', value: legs.textMap.entries.find((e) => e.key === 'leg-counter')!.value });
+    });
+    await refused(verifyDvpPrepared('dvpCreateProposal', [twice], terms(MAKER)), /transaction 0 carries a record that names a field twice or a text map that names a key twice/);
+  });
   test('a proposal whose expiry lies further ahead than the account allows', async () => {
     const far = await prepared(MAKER, [proposalCreate('0', { venue: VENUE, swapId: 'swap-1', legs: LEGS, approvers: [MAKER], expiresAt: new Date(Date.now() + 365 * 24 * 3_600_000).toISOString() })]);
     await refused(verifyDvpPrepared('dvpCreateProposal', [far], terms(MAKER)), /expiresAt is .* further ahead/);
@@ -1101,7 +1111,7 @@ describe('what a second, hostile reading of these verifiers found (CAN-2249)', (
         if (argument.oneofKind !== 'record') throw new Error('the choice argument is a record');
         argument.record.fields.push({ label: 'extra', value });
       });
-      await refusedWith(verifySendPrepared([inChoice], sendTerms), /leg 0 carries a record or a text map that names a field twice/);
+      await refusedWith(verifySendPrepared([inChoice], sendTerms), /leg 0 carries a record that names a field twice or a text map that names a key twice/);
     }
   });
 

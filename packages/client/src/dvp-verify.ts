@@ -221,7 +221,7 @@ async function readPrepared(tx: PreparedToSign, what: string, party: string, ref
       return type?.oneofKind === 'create' ? [type.create.argument] : type?.oneofKind === 'exercise' ? [type.exercise.chosenValue] : [];
     }),
   ];
-  if (values.some(repeatsLabel)) refuse(`${what} carries a record or a text map that names a field twice`);
+  if (values.some(repeatsLabel)) refuse(`${what} carries a record that names a field twice or a text map that names a key twice`);
   return decoded;
 }
 
