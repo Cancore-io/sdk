@@ -1325,7 +1325,7 @@ describe('BUG-1975 a ticket pull filler-gateway never answers', () => {
     void h.client.syncTickets();
     await settle();
     expect(sent()).toBe(2);
-    expect(h.logger.entries).toContainEqual(expect.objectContaining({ level: 'warn', message: 'filler-gateway REST: ticket pull failed', fields: { error: `no answer within ${TICKET_PULL_TIMEOUT_MS} ms` } }));
+    expect(h.logger.entries).toContainEqual(expect.objectContaining({ level: 'warn', message: 'filler-gateway REST: ticket pull failed', fields: { error: `not done within ${TICKET_PULL_TIMEOUT_MS} ms` } }));
   });
 
   test('BUG-1975-02: the poll while down goes on past it', async () => {

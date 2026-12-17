@@ -59,10 +59,14 @@ standSuite('BUG-1975: a ticket pull filler-gateway never answers', GATEWAY_KEYS,
   test('TC-SDK-1975-STAND-02: stop() is not held by it for longer than TICKET_PULL_TIMEOUT_MS', async () => {
     const http = holdingFirstPull();
     const s = standOn(http.fetch);
-    await s.filler.start();
-    await until('the pull after login sent', async () => (http.state.pulls > 0 ? true : undefined), 20_000, s.diagnostics);
-    const began = Date.now();
-    await s.filler.stop();
-    expect(Date.now() - began).toBeLessThanOrEqual(TICKET_PULL_TIMEOUT_MS + 2_000);
+    let began: number | undefined;
+    try {
+      await s.filler.start();
+      await until('the pull after login sent', async () => (http.state.pulls > 0 ? true : undefined), 20_000, s.diagnostics);
+      began = Date.now();
+    } finally {
+      await s.filler.stop();
+    }
+    expect(Date.now() - began!).toBeLessThanOrEqual(TICKET_PULL_TIMEOUT_MS + 2_000);
   }, 120_000);
 });

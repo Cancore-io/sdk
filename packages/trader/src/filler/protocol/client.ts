@@ -227,7 +227,7 @@ export class FillerProtocolClient implements SessionListener {
     const pull = this.pullTickets();
     this.syncing = new Promise<void>((resolve) => {
       const cancel = this.options.clock.schedule(TICKET_PULL_TIMEOUT_MS, () => {
-        this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: `no answer within ${TICKET_PULL_TIMEOUT_MS} ms` });
+        this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: `not done within ${TICKET_PULL_TIMEOUT_MS} ms` });
         resolve();
       });
       void pull.finally(() => {
