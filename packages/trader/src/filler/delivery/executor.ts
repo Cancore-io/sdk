@@ -1048,7 +1048,7 @@ export class Executor {
     return { status: 'refused', reason, detail };
   }
 
-  /** A transient failure: the claim is released and the attempt tried again while the guard allows; a fill of it on a nonce (taken over by another replica) is tracked, never closed. */
+  /** A transient failure: the claim is released and the attempt tried again while the guard allows; a fill of it already on a nonce is tracked (by whoever holds the nonce), never closed or sent again. */
   private async retry(driver: TransactionDriver, orderHash: Hex, attempt: number, validUntilMs: number, readers: ChainReaders, detail: string): Promise<DeliveryResult> {
     const { clock, store, instanceId } = this.options;
     await store.withOrder(orderHash, async (otx) => {
@@ -1056,7 +1056,7 @@ export class Executor {
       if (fill?.state === 'pending' && fill.owner === instanceId) await otx.putFill({ ...fill, leaseUntilMs: 0, updatedAtMs: await store.now() });
     });
     const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
-    if (recorded) return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash };
+    if (recorded) { if (recorded.owner === instanceId) this.track(driver, recorded); return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash }; }
     const at = clock.now() + this.delivery.pollIntervalMs;
     if (at + readers.config.sendGuardSec * 1000 > validUntilMs) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
     if (!this.stopped) clock.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));

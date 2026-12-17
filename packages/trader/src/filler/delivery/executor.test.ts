@@ -1581,6 +1581,35 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     executor.stop();
   });
 
+  test('BUG-1909-11: its own fill recorded and broadcast, then the store fails once writing it sent: the retry tracks that fill on the nonce it holds and it confirms, no second fill', async () => {
+    const w = await world();
+    const write = w.store.withOrder.bind(w.store);
+    let failed = false;
+    jest.spyOn(w.store, 'withOrder').mockImplementation(((orderHash, fn) => write(orderHash, (otx) => {
+      const put = otx.putFill.bind(otx);
+      otx.putFill = async (fill) => {
+        if (fill.state !== 'sent' || failed) return put(fill);
+        failed = true;
+        throw new Error('store unavailable');
+      };
+      return fn(otx);
+    })) as FillerStore['withOrder']);
+    const executor = w.executor(); // not started: no sweep picks the nonce up
+    const result = await executor.deliver(w.orderHash, 0);
+    const [record] = await w.store.nonces.listOpen(DST, KEY);
+    const recorded = record!.transactions[0]!;
+    expect(failed).toBe(true);
+    expect(record).toMatchObject({ owner: 'r1', nonce: 0n });
+    expect(result).toEqual({ status: 'tracking', txHash: recorded.hash });
+
+    await w.tick(1_000);
+    await w.tick(4_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', txRef: recorded.hash });
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
+    jest.restoreAllMocks();
+  });
+
   test('BUG-1909-06: its own fill recorded, the broadcast hangs while another replica takes the nonce over, then fails: tracked, not sent again; the new owner sends those bytes and they confirm', async () => {
     const w = await world();
     const request = w.dst.request.bind(w.dst);
