@@ -94,14 +94,59 @@ export function settleAttestationsPayloadHash(frame: object): Hex {
 /** Whether `settle` for this payload goes to Daml (`SwapIntent_SettleWithProof`) rather than an EVM router. */
 export const isCantonSource = (sourceChainId: string): boolean => sourceChainId.startsWith('canton:');
 
+type FieldCheck = (value: unknown) => boolean;
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isHex: FieldCheck = (value) => typeof value === 'string' && /^0x[0-9a-fA-F]*$/.test(value);
+const isUint: FieldCheck = (value) => Number.isSafeInteger(value) && (value as number) >= 0;
+const isDecimal: FieldCheck = (value) => typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value);
+const isText: FieldCheck = (value) => typeof value === 'string';
+
+const PAYLOAD_FIELDS: Record<string, FieldCheck> = { orderHash: isHex, attempt: isUint, sourceChainId: isText, setId: isUint, threshold: isUint, refundAfter: isDecimal };
+const PROOF_FIELDS: Record<string, FieldCheck> = {
+  kind: isUint, orderHash: isHex, destination: isHex, fillRef: isHex, recipient: isHex, outputAsset: isHex,
+  amountDelivered: isDecimal, filledAt: isDecimal, fillerId: isHex, repayTo: isHex, attempt: isUint, setId: isUint,
+};
+const SIGNATURE_FIELDS: Record<string, FieldCheck> = { signer: isHex, signature: isHex };
+
+const fieldErrors = (record: Record<string, unknown>, at: string, fields: Record<string, FieldCheck>): string[] =>
+  Object.entries(fields).filter(([key, ok]) => !ok(record[key])).map(([key]) => `${at}${key} is malformed`);
+
+const signatureErrors = (entry: unknown, at: string): string[] => {
+  if (!isObject(entry)) return [`${at} is not an object`];
+  return fieldErrors(entry, `${at}.`, 'pubKey' in entry ? { ...SIGNATURE_FIELDS, pubKey: isHex } : SIGNATURE_FIELDS);
+};
+
+/**
+ * Whether a parsed `settle.attestations` payload holds every field the rules
+ * and `settle` read, in its JSON type: hex strings, JSON integers, decimal
+ * strings, a proof object, a list of signature objects. A frame of another
+ * shape makes `settleAttestationsErrors`, `BigInt` and `toLowerCase` throw.
+ * Returns one message per malformed field, empty when the shape holds.
+ */
+export function settleAttestationsShapeErrors(payload: unknown): string[] {
+  if (!isObject(payload)) return ['payload is not an object'];
+  const errors = fieldErrors(payload, '', PAYLOAD_FIELDS);
+  if (isObject(payload.proof)) errors.push(...fieldErrors(payload.proof, 'proof.', PROOF_FIELDS));
+  else errors.push('proof is not an object');
+  if (Array.isArray(payload.signatures)) errors.push(...payload.signatures.flatMap((entry, i) => signatureErrors(entry, `signatures[${i}]`)));
+  else errors.push('signatures is not a list');
+  return errors;
+}
+
 /**
  * The rules of a schema-valid `settle.attestations` that JSON Schema cannot
  * state: `attempt`, `setId` and `orderHash` equal the proof's, at least
  * `threshold` signatures, signers strictly ascending (no duplicates).
- * Returns one message per broken rule, empty when none is.
+ * Returns one message per broken rule, empty when none is; a payload of
+ * another shape gets the `settleAttestationsShapeErrors` messages instead.
  */
 export function settleAttestationsErrors(payload: SettleAttestationsPayload): string[] {
+  const shape = settleAttestationsShapeErrors(payload);
+  if (shape.length > 0) return shape;
   const errors: string[] = [];
+  // threshold 0 with no signatures passes the count check below: k of a set is at least 1 (schema minimum).
+  if (payload.threshold < 1) errors.push(`threshold ${payload.threshold} is below 1`);
   if (payload.attempt !== payload.proof.attempt) errors.push(`attempt ${payload.attempt} differs from proof.attempt ${payload.proof.attempt}`);
   if (payload.setId !== payload.proof.setId) errors.push(`setId ${payload.setId} differs from proof.setId ${payload.proof.setId}`);
   if (payload.orderHash.toLowerCase() !== payload.proof.orderHash.toLowerCase()) errors.push('orderHash differs from proof.orderHash');

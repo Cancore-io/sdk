@@ -9,7 +9,7 @@ import { fillerIdHash } from './identity';
 import { ERROR_HTTP_STATUS } from './messages';
 import { messageSchemaRef, MESSAGE_DIRECTIONS, PROTOCOL_SCHEMAS, REST_ENDPOINTS, SCHEMA_VOCABULARY } from './schemas';
 import {
-  cantonSigEntries, isCantonSource, settleAttestationsErrors, settleAttestationsPayload, settleAttestationsPayloadHash, settleSigs,
+  cantonSigEntries, isCantonSource, settleAttestationsErrors, settleAttestationsPayload, settleAttestationsPayloadHash, settleAttestationsShapeErrors, settleSigs,
   type SettleAttestations, type SettleAttestationsPayload,
 } from './settleAttestations';
 import { FILLER_PROTOCOL_DOMAIN, GATEWAY_MESSAGE_TYPES, ORDER_TYPES, type Hex, type Order } from './typedData';
@@ -223,5 +223,29 @@ describe('invalid payloads a filler MUST refuse (T-7)', () => {
   });
   test('the outsider signs validly but is not a member', () => {
     expect(evm.set.members).not.toContain(vectors.outsider);
+  });
+});
+
+describe('BUG-1916: a payload the rules cannot read is refused, never thrown on', () => {
+  const valid = settleAttestationsPayload(evm.ws);
+  test('BUG-1916: threshold 0 or missing with no signatures is an error, not an empty list', () => {
+    expect(settleAttestationsErrors({ ...valid, threshold: 0, signatures: [] })).toContainEqual('threshold 0 is below 1');
+    expect(settleAttestationsErrors({ ...valid, threshold: undefined as never, signatures: [] })).toContainEqual('threshold is malformed');
+  });
+  test.each([
+    ['proof.orderHash missing', { ...valid, proof: { ...valid.proof, orderHash: undefined } }, 'proof.orderHash is malformed'],
+    ['a signature without signer', { ...valid, signatures: [{ signature: '0x00' }] }, 'signatures[0].signer is malformed'],
+    ['a null signature', { ...valid, signatures: [null] }, 'signatures[0] is not an object'],
+    ['amountDelivered not decimal', { ...valid, proof: { ...valid.proof, amountDelivered: '1e18' } }, 'proof.amountDelivered is malformed'],
+    ['refundAfter a number', { ...valid, refundAfter: 1 }, 'refundAfter is malformed'],
+    ['proof null', { ...valid, proof: null }, 'proof is not an object'],
+  ])('BUG-1916: %s', (_, payload, message) => {
+    expect(() => settleAttestationsErrors(payload as never)).not.toThrow();
+    expect(settleAttestationsErrors(payload as never)).toContainEqual(message);
+    expect(settleAttestationsShapeErrors(payload)).toContainEqual(message);
+  });
+  test('BUG-1916: both vector payloads have the shape', () => {
+    expect(settleAttestationsShapeErrors(valid)).toEqual([]);
+    expect(settleAttestationsShapeErrors(settleAttestationsPayload(canton.ws))).toEqual([]);
   });
 });

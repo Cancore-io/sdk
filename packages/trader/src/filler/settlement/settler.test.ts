@@ -292,6 +292,22 @@ describe('signatures: only what settle accepts goes out', () => {
     await w.push(w.delivery({}, 'rest'));
     expect(w.settles()).toHaveLength(1);
   });
+
+  test.each([
+    ['proof.orderHash missing', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, orderHash: undefined } })],
+    ['a signature without signer', (f: Record<string, unknown>) => ({ ...f, signatures: [{ signature: '0x00' }] })],
+    ['amountDelivered not decimal', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, amountDelivered: 'abc' } })],
+    ['refundAfter not decimal', (f: Record<string, unknown>) => ({ ...f, refundAfter: '0x10' })],
+  ])('BUG-1916: a frame with %s is refused as mismatch with a reason, and the next valid frame settles', async (_, poison) => {
+    const w = await world();
+    const bad = w.delivery();
+    const frame = poison(bad.frame as unknown as Record<string, unknown>, w.proof);
+    await w.push({ ...bad, frame: frame as never, raw: utf8ToBytes(JSON.stringify(frame)) });
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('mismatch') });
+    await w.push(w.delivery({}, 'rest'));
+    expect(w.settles()).toHaveLength(1);
+  });
 });
 
 describe('the attestor set of the order (L3)', () => {
