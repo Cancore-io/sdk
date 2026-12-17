@@ -858,4 +858,111 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(await s.filled()).toBe(true);
     expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
   });
+
+  /** The stand's node, except that the first request `picks` fails as a dropped connection: anvil never sees it. Reads back that request's params. */
+  const failingOnce = (picks: (method: string, params: readonly unknown[]) => boolean) => {
+    let failed: readonly unknown[] | undefined;
+    const flaky: EvmRpc = {
+      label: 'flaky',
+      async request<T>(req: { method: string; params?: readonly unknown[] }): Promise<T> {
+        if (!failed && picks(req.method, req.params ?? [])) {
+          failed = req.params ?? [];
+          throw { code: -32000, message: 'connection reset by peer' };
+        }
+        return rpc.request<T>(req);
+      },
+    };
+    return { rpc: flaky, failed: () => failed };
+  };
+  const broadcastTo = (to: Hex) => (method: string, params: readonly unknown[]) => method === 'eth_sendRawTransaction' && decodeSignedTransaction(params[0] as Hex).to.toLowerCase() === to.toLowerCase();
+  const REFUSED = 'tx: broadcast refused, the tracker retries it';
+  const APPROVE_LIMIT = 10n ** 24n;
+  const routerAllowance = async () => BigInt(await rpc.request<string>({ method: 'eth_call', params: [{ to: token, data: encodeFunctionCall(entryOf(ERC20, 'function', 'allowance'), [delivery.address, router]) }, 'latest'] }));
+  /** Sets the delivery key's router allowance to `amount` and waits until a call at `latest` reads it: sendFrom returns before the block. */
+  async function setRouterAllowance(amount: bigint): Promise<void> {
+    await sendFrom(token, encodeFunctionCall(entryOf(ERC20, 'function', 'approve'), [router, amount]));
+    await waitFor(async () => ((await routerAllowance()) === amount ? true : undefined), `router allowance ${amount}`, 5_000);
+  }
+  /** Runs `body` with the delivery key's router allowance at zero, so its fill must approve first; the suite's allowance is put back after. */
+  async function withNoAllowance(body: () => Promise<void>): Promise<void> {
+    await setRouterAllowance(0n);
+    try {
+      await body();
+    } finally {
+      for (const e of built.splice(0)) e.stop();
+      if ((await routerAllowance()) < APPROVE_LIMIT / 2n) await setRouterAllowance(APPROVE_LIMIT);
+    }
+  }
+  // Several RPC round trips and a few 200 ms polls each, above jest's 5 s default on a loaded machine.
+  const SLOW = 30_000;
+
+  test('BUG-1910-INT-01: the approve broadcast refused once on the real token: its tracker sends the same bytes again, the approve lands and the fill goes out on the real router, never refused', async () => {
+    await withNoAllowance(async () => {
+      const flaky = failingOnce(broadcastTo(token));
+      const s = await scenario({ rpc: flaky.rpc, instanceId: 'int-1910-approve', delivery: { approvals: { [chain]: { [token]: APPROVE_LIMIT } } } });
+      expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'sent' });
+      const approveHash = decodeSignedTransaction(flaky.failed()![0] as Hex).hash;
+      expect(s.stages('approve.sent').map((e) => e.detail)).toEqual([expect.objectContaining({ token, amount: APPROVE_LIMIT.toString(), txHash: approveHash })]);
+      expect(logger.entries.find((e) => e.message === REFUSED && e.fields?.txHash === approveHash)?.fields).toMatchObject({ kind: 'approve' });
+      expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [approveHash] })).toMatchObject({ status: '0x1' });
+      await s.state('included');
+      await mine(2);
+      await s.state('confirmed');
+      expect(await s.filled()).toBe(true);
+      expect(await routerAllowance()).toBe(APPROVE_LIMIT - BigInt(s.order.minReceived));
+    });
+  }, SLOW);
+
+  test('BUG-1910-INT-02: the approve eth_estimateGas fails once before anything is recorded: the attempt waits and is tried again, the approve lands and the fill goes out on the real router', async () => {
+    await withNoAllowance(async () => {
+      const flaky = failingOnce((method, params) => method === 'eth_estimateGas' && String((params[0] as { to?: string }).to).toLowerCase() === token);
+      const s = await scenario({ rpc: flaky.rpc, instanceId: 'int-1910-estimate', delivery: { approvals: { [chain]: { [token]: APPROVE_LIMIT } } } });
+      expect(await s.executor.deliver(s.orderHash, 0)).toEqual({ status: 'waiting', detail: 'allowance not ready' });
+      expect(flaky.failed()).toBeDefined();
+      expect(await s.fill()).toMatchObject({ state: 'pending' });
+      await waitFor(async () => ((await s.filled()) ? true : undefined), 'the fill on the router');
+      expect(s.stages('approve.sent').map((e) => e.detail)).toEqual([expect.objectContaining({ token, amount: APPROVE_LIMIT.toString() })]);
+      expect(s.stages('fill.refused')).toEqual([]);
+      await s.state('included');
+      await mine(2);
+      await s.state('confirmed');
+    });
+  }, SLOW);
+
+  test('BUG-1910-INT-03: the cancel that fills a nonce gap, its broadcast refused once: tracked at once and sent again on the next look, long before the next sweep; the transaction queued above it is mined', async () => {
+    const owner = 'int-1910-gap';
+    const flaky = failingOnce(broadcastTo(delivery.address));
+    // Sweeps 30 s apart: only the gap's own tracker can send the refused cancel again within the wait below.
+    const s = await scenario({ rpc: flaky.rpc, instanceId: owner, receiptSent: false, delivery: { nonceLeaseTtlMs: 30_000 } });
+    const driver = driverFor(s, owner);
+    const gap = await driver.acquire();
+    const above = await s.store.nonces.allocate({ chain, address: driver.address, owner, ttlMs: 60_000, chainNonce: gap.nonce + 1n });
+    const queued = await journal(s, above, transferToSelf(above.nonce), { kind: 'cancel' });
+    await rpc.request({ method: 'eth_sendRawTransaction', params: [queued.raw] });
+    await s.executor.start();
+    // start() does not await the first sweep: its own fillGaps may still be broadcasting the cancel.
+    const refused = await waitFor(async () => flaky.failed(), 'the refused gap cancel broadcast', 10_000);
+    const gapHash = decodeSignedTransaction(refused[0] as Hex).hash;
+    const resent = await waitFor(async () => (await rpc.request<{ nonce: string } | null>({ method: 'eth_getTransactionByHash', params: [gapHash] })) ?? undefined, 'the gap cancel sent again', 10_000);
+    expect(resent.nonce).toBe(`0x${gap.nonce.toString(16)}`);
+    expect(logger.entries.find((e) => e.message === REFUSED && e.fields?.txHash === gapHash)?.fields).toMatchObject({ kind: 'cancel', nonce: gap.nonce.toString() });
+    await mine(3);
+    expect(await rpc.request({ method: 'eth_getTransactionReceipt', params: [gapHash] })).toMatchObject({ status: '0x1' });
+    // The queued transaction may have been replaced by fee meanwhile: its nonce being spent is what counts.
+    expect(BigInt(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'latest'] }))).toBeGreaterThan(above.nonce);
+    s.executor.stop();
+  }, SLOW);
+
+  test('BUG-1910-INT-04: an approve whose base fee + tip stays above the fee ceiling never passes: the fill is refused at once, nothing is sent and the allowance stays zero', async () => {
+    await withNoAllowance(async () => {
+      const s = await scenario({ instanceId: 'int-1910-ceiling', chain: { maxFeePerGasWei: 1n }, delivery: { approvals: { [chain]: { [token]: APPROVE_LIMIT } } } });
+      const nonceBefore = await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] });
+      expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'allowance', detail: expect.stringContaining('above the ceiling') });
+      expect(await s.fill()).toMatchObject({ state: 'failed' });
+      expect(s.stages('approve.sent')).toEqual([]);
+      expect(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [delivery.address, 'pending'] })).toBe(nonceBefore);
+      expect(await routerAllowance()).toBe(0n);
+      expect(await s.filled()).toBe(false);
+    });
+  }, SLOW);
 });

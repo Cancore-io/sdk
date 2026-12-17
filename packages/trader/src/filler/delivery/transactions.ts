@@ -398,18 +398,30 @@ export class TransactionDriver {
     return (await this.options.store.nonces.listOpen(this.chain, this.address)).find((r) => r.transactions.some((t) => t.kind === purpose.kind && t.orderHash === purpose.orderHash && t.attempt === purpose.attempt));
   }
 
-  /**
-   * What a `send` of `call` for `purpose` that threw left on `lease`'s nonce:
-   * its transaction, recorded and maybe broadcast. Undefined when it is not
-   * there or the nonce is another replica's now (a lease lost while the
-   * signer, the store or the node hung), even with this send's bytes on it:
-   * the new owner drives them.
-   */
+  /** The transaction a thrown `send` of `call` for `purpose` left on `lease`'s nonce; undefined when absent or the nonce is another replica's now (its new owner drives those bytes). */
   async recordedSend(lease: NonceLease, call: TransactionCall, purpose: TransactionPurpose): Promise<InFlightTransaction | undefined> {
     const record = await this.record(lease);
     const last = record?.transactions.at(-1);
     if (record?.owner !== this.options.owner || !last || last.kind !== purpose.kind || last.orderHash !== purpose.orderHash || last.attempt !== purpose.attempt) return undefined;
     return last.to === call.to.toLowerCase() && last.data === call.data && last.value === call.value ? last : undefined;
+  }
+
+  /**
+   * `send`, where a broadcast the node refused after the record still counts as
+   * sent: the transaction stays on the nonce, and the tracker of the nonce
+   * rebroadcasts it. Thrown: `LeaseLostError`, a failure before the record, and
+   * a nonce no longer this owner's or whose last transaction is not this call.
+   */
+  async sendKeepingRecord(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number): Promise<InFlightTransaction> {
+    try {
+      return await this.send(lease, call, gasLimit, fees, purpose, sentAtMs);
+    } catch (error) {
+      if (error instanceof LeaseLostError) throw error;
+      const recorded = await this.recordedSend(lease, call, purpose);
+      if (!recorded) throw error;
+      this.options.logger.warn('tx: broadcast refused, the tracker retries it', { chain: this.chain, nonce: lease.nonce.toString(), ...purpose, txHash: recorded.hash, error: message(error) });
+      return recorded;
+    }
   }
 
   /** `eth_sendRawTransaction`; an answer that the node already has it, or that its nonce is spent, is not an error. */

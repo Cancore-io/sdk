@@ -1,28 +1,18 @@
 import { CANCORE_ROUTER_ABI, type Hex } from '@cancore/contracts';
 import { decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { ChainReadError } from '../chain/client';
-import { reasonOf } from '../delivery/reverts';
 import { LeaseLostError, type Fees, type TransactionCall, type TransactionDriver } from '../delivery/transactions';
-import type { Clock, Logger } from '../runtime';
+import type { Clock } from '../runtime';
 import type { InFlightTransaction, NonceLease } from '../store';
 
 export interface SendSettleContext {
   instanceId: string;
   clock: Clock;
-  logger: Logger;
 }
 
 /** Sends the settle on `lease`; a broadcast the node refused after the record still counts as sent, the tracker retries it. */
 export async function sendSettle(ctx: SendSettleContext, driver: TransactionDriver, lease: NonceLease, call: TransactionCall, gasLimit: bigint, orderHash: Hex, attempt: number, fees?: Fees): Promise<InFlightTransaction> {
-  try {
-    return await driver.send(lease, call, gasLimit, fees ?? await driver.marketFees(), { kind: 'settle', orderHash, attempt }, ctx.clock.now());
-  } catch (error) {
-    if (error instanceof LeaseLostError) throw error;
-    const recorded = await driver.recordedSend(lease, call, { kind: 'settle', orderHash, attempt });
-    if (!recorded) throw error;
-    ctx.logger.warn('settle: broadcast refused, the tracker retries it', { orderHash, attempt, txHash: recorded.hash, error: reasonOf(error) });
-    return recorded;
-  }
+  return driver.sendKeepingRecord(lease, call, gasLimit, fees ?? await driver.marketFees(), { kind: 'settle', orderHash, attempt }, ctx.clock.now());
 }
 
 /** Re-read the bid after entering its nonce turn; a completed or transferred lease cannot be recovered. */
