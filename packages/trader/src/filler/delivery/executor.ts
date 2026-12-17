@@ -860,7 +860,7 @@ export class Executor {
 
     const stale = clock.now() - last.sentAtMs >= this.delivery.replaceAfterMs;
     // Only once nothing newer can free the nonce: a cancel that keeps up with the fee closes the fill as `cancelled`.
-    if (fill && !t.fillClosed && (t.capped?.hash === last.hash || (last.kind === 'cancel' && stale))) await this.failIfExpired(t, fill);
+    if (fill && !t.fillClosed && (t.capped?.hash === last.hash || (last.kind === 'cancel' && stale))) await this.failIfExpired(t, fill).catch((error: unknown) => logger.warn('delivery: expiry proof failed, the nonce is driven on', { chain: driver.chain, error: reasonOf(error) }));
     if (fill && last.kind !== 'cancel') {
       const validUntil = (t.validUntil ??= await this.validUntilOf(fill));
       if (validUntil !== undefined && (await driver.chainTime()) > validUntil) {
@@ -921,7 +921,7 @@ export class Executor {
     if (record?.state !== 'confirmed' && record?.state !== 'failed') {
       const block = await provedUnfilledAfter(t.driver, readers.router, this.requiredFillDepth(chain), orderHash, validUntil);
       if (block === undefined) return;
-      if (await this.fail(orderHash, attempt, `expired: validUntil ${validUntil} passed in block ${block} with the order unfilled`)) this.stage('fill.expired', orderHash, attempt, { chain, block: block.toString(), txHash: fill.hash });
+      if (await this.fail(orderHash, attempt, `expired: validUntil ${validUntil} passed in block ${block} with the order unfilled`)) this.stage('fill.expired', orderHash, attempt, { chain, block: block.toString(), txHash: record?.txRef ?? fill.hash });
     }
     t.fillClosed = true;
   }

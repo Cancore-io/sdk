@@ -623,7 +623,9 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     let lagging = true;
     w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> =>
       lagging && req.method === 'eth_getTransactionCount' ? ('0x0' as T) : request<T>(req);
-    await w.tick(40_000);
+    const filledReads = jest.spyOn(w.chains.get(DST)!.router, 'filled');
+    await w.tick(50_000); // the cancel goes out past validUntil (31 s) and is stale from 41 s: the proof is looked for
+    expect(filledReads).toHaveBeenCalledWith(w.orderHash, { blockHash: expect.stringMatching(/^0x/) });
     expect(w.dst.router(DST_ROUTER).filled.has(w.orderHash.toLowerCase())).toBe(true);
     expect(await fillOf(w)).toMatchObject({ state: 'sent' });
     expect(w.stages('fill.expired')).toHaveLength(0);
