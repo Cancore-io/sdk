@@ -124,8 +124,10 @@ and a reconnect storm would only make that worse). A revoked or expired grant (`
 `connect`, `disconnect`, `status`, `isConnected`, `getActiveNetwork` or the stream ticket) is
 dropped: the retries end, and the next `connect` asks the user again, as it does after
 `disconnect`. `disconnect` lets go of the grant even when the wallet refuses it or cannot be
-reached. A `4100` on any other method only means the grant lacks that method's scope; the grant
-is kept.
+reached; after a `4900` the wallet never heard it, so the grant stays valid there until it
+expires or the user revokes it in the wallet. A `4100` on any other method may mean only that
+the grant lacks that method's scope, so the grant is kept; the next `connect` or `status` tells
+a dead grant apart.
 
 **Because there is no replay buffer**, a dropped mobile connection must not leave a dApp
 unable to learn whether the user's money moved. That is what `cancore_getTxOutcome` and
