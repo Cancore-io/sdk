@@ -2729,6 +2729,9 @@ function stub(handlers: Record<string, (body: Record<string, unknown>) => unknow
   return { fetchImpl, hits, signed: () => hits.filter((r) => r.startsWith('POST /wallet/operations')) };
 }
 
+/** `hint::<fingerprint>` of the default PHRASE key, the party a stub's `/auth/me` names as this account's. */
+const keysParty = async (hint: string) => `${hint}::${cantonFingerprint((await providerFromMnemonic(PHRASE)).public_key)}`;
+
 const takenOrder = (over: Record<string, unknown> = {}) => ({
   id: 'o1', status: 'accepted', sourceNetwork: 'canton', sourceTokenAddress: 'CBTC', sourceAmount: '0.01',
   targetNetwork: 'canton', targetTokenAddress: 'CC', targetAmount: '5000', initiatorUserId: 'maker',
@@ -2763,7 +2766,7 @@ describe('a 403 that is not a DvP refusal reaches the caller as the API said it 
   test.each(OTHER_403)('%s, at take', async (_what, message, errorCode) => {
     const { api, acct } = await account({
       'GET /orders/o1': () => takenOrder({ status: 'open', opponentUserId: null, opponent: null }),
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-me' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-me') }),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
       'POST /orders/o1/accept': () => refuse(403, message, errorCode),
     });
@@ -2796,7 +2799,7 @@ describe('a 403 that is not a DvP refusal reaches the caller as the API said it 
   ])('the DvP refusal itself is still said in words, %s', async (_how, message, errorCode) => {
     const { acct } = await account({
       'GET /orders/o1': () => takenOrder({ status: 'open', opponentUserId: null, opponent: null }),
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-me' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-me') }),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
       'POST /orders/o1/accept': () => refuse(403, message, errorCode),
       'POST /orders': () => refuse(403, message, errorCode),
@@ -2821,7 +2824,7 @@ describe('refusals that come before anything is signed', () => {
   test('an order another account took', async () => {
     const api = stub({
       'GET /orders/o1': () => takenOrder({ opponentUserId: 'someone-else' }),
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-me' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-me') }),
     });
     const acct = createSelfCustody({ baseUrl, signer: await providerFromMnemonic(PHRASE), fetchImpl: api.fetchImpl, ...fast });
     await expect(acct.take('o1')).rejects.toThrow(/taken by another account/);
@@ -2832,7 +2835,7 @@ describe('refusals that come before anything is signed', () => {
     const api = stub({
       'GET /orders/o1': () => takenOrder(),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
       'GET /htlc/fee-config': () => ({ feeRate: '0', venue: 'venue::1220' }),
       'GET /htlc/timeout-options': () => ({ timeoutHours: [1, 2] }),
     });
@@ -2907,7 +2910,7 @@ describe('the instrument admin is the SDK’s to pin, not the API’s to name', 
     'GET /orders/o1': () => takenOrder(),
     'GET /htlc/timeout-options': () => ({ timeoutHours: [1] }),
     'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: ROGUE }, { id: 'CC', admin: DEV.dso }],
-    'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+    'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
     'GET /htlc/fee-config': () => ({ feeRate: '0', venue: 'venue::1220' }),
     'POST /htlc/proposals': (body) => (proposed.push(body), refuse(400, 'the test stops at the proposal')),
   });
@@ -2935,7 +2938,7 @@ describe('the network decides which admins are trusted', () => {
   const api = (cbtcAdmin: string) => stub({
     'GET /orders/o1': () => takenOrder(),
     'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: cbtcAdmin }, { id: 'CC', admin: DEV.dso }],
-    'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+    'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
   });
   const account = async (url: string, cbtcAdmin = DEV.cbtcRegistrar, over: Partial<SelfCustodyOptions> = {}) =>
     createSelfCustody({ baseUrl: url, signer: await providerFromMnemonic(PHRASE), fetchImpl: api(cbtcAdmin).fetchImpl, ...fast, ...over });
@@ -2969,7 +2972,7 @@ describe('the timeout the maker’s proposal request carries', () => {
       'GET /orders/o1': () => takenOrder(),
       'GET /htlc/timeout-options': () => ({ timeoutHours: offered }),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
       'GET /htlc/fee-config': () => ({ feeRate: '0', venue: 'venue::1220' }),
       'POST /htlc/proposals': (body) => {
         asked.push(body.timeoutHours);

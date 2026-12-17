@@ -606,7 +606,7 @@ export interface SelfCustodyAccount {
    * send's transactions are verified from their bytes before signing (`verified: true`); an API
    * that returns no bytes is refused unless `allowUnverified` is set, and then the send is signed
    * without local verification (`verified: false`), as `send` is. CC only: the API refuses a
-   * registry-token send to oneself.
+   * registry-token send to oneself. The party is held to the key first, blind too: ForeignPartyError.
    */
   splitForFee(tokenId: string, feeAmount: string, options?: { allowUnverified?: boolean }): Promise<{ verified: boolean }>;
   /**
@@ -813,12 +813,12 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
   /** The on-ledger instrument a token id of the API names, and the admins pinned for it. */
   const instrumentOf = (tokenId?: string) => (tokenId && !isCc(tokenId) ? tokenId : 'Amulet');
   const tokenAdmins = (instrument: string) => admins[instrumentKey(instrument)] ?? [];
+  const heldToKey = (party: string): string => { if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records'); return party; };
 
   /**
    * The check a token ceremony passes before the key signs it (CAN-2249): every leg came with its
    * bytes and `verify` holds — or the caller said `allowUnverified`, and then nothing is read.
    */
-  const heldToKey = (party: string): string => { if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records'); return party; };
   const reading = (
     operation: TokenOperation, call: TokenCallOptions | undefined,
     verify: (legs: Array<PreparedToSign & { kind: string }>, pins: ReturnType<typeof ccPins>, party: string) => Promise<void>,
@@ -1377,8 +1377,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     let order = await swap.get(orderId);
     assertCantonOrder(order);
     const self = await me();
-    if (!self.partyId) throw new Error('the account has no party yet — run onboard()');
-    const party = heldToKey(self.partyId);
+    const party = heldToKey(self.partyId ?? (await ownParty()));
     if (order.status === 'open') {
       assertDvpOrder(order, 'was placed without dvp: true, so the venue would settle it as HTLC', 'Nothing was accepted.');
       // The ask is not the route: an off pair becomes HTLC. shortcut: the stand lists instruments, not pairs, so two listed instruments on an off pair still pass; check per pair once the API answers per pair.

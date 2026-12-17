@@ -264,10 +264,10 @@ describe('BUG-1922: the fee split and the take sign only for the party of the ke
   });
 
   test.each([
-    ["the string 'false'", 'false'],
-    ['the number 1', 1],
-  ])('@negative BUG-1922.3: allowUnverified given as %s does not sign a split that came without its bytes', async (_, value) => {
-    const { api, acct } = await naming(1925 + Number(value === 1), (me) => me, async (me) => ({
+    ["the string 'false'", 'false', 1925],
+    ['the number 1', 1, 1926],
+  ])('@negative BUG-1922.3: allowUnverified given as %s does not sign a split that came without its bytes', async (_, value, n) => {
+    const { api, acct } = await naming(n, (me) => me, async (me) => ({
       operationId: 'split', meta: {}, legs: [{ legId: 'l1', hash: (await selfSendLeg({ party: me, kind: 'transfer', receiver: me, input: '10000', ids: 'a', outputs: [{ owner: me, amount: FEE }, { owner: me, amount: '9975.1243781095' }] })).preparedTransactionHash, kind: 'transfer' }],
     }));
     await expect(acct.splitForFee('CC', FEE, { allowUnverified: value as unknown as boolean })).rejects.toThrow(/without its transaction bytes, so it cannot be verified/);
