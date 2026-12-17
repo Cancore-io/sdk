@@ -258,7 +258,7 @@ describe('BUG-1922: the fee split and the take sign only for the party of the ke
 
   test('@negative BUG-1922.2: a take for a party that is not the key\'s does not accept the order', async () => {
     const { api, acct } = await naming(1924, foreign);
-    await expect(acct.take('o1')).rejects.toBeInstanceOf(ForeignPartyError);
+    await expect(acct.take('o1', { deadlineMs: 3_000 })).rejects.toBeInstanceOf(ForeignPartyError);
     expect(api.hits).not.toContain('POST /orders/o1/accept');
     expect(api.submitted()).toBe(0);
   });

@@ -529,7 +529,7 @@ export interface SelfCustodyAccount {
    * wait until it is taken, record the trade (`POST /htlc/proposals`, `dvp: true`)
    * and sign its proposal, wait for the taker to approve and fund, fund its own
    * leg, then wait for the venue's atomic settle. Resumes an order whose swap
-   * already exists, skipping every step already done.
+   * already exists, skipping every step already done. ForeignPartyError, as take and withdrawAllocation, for a party not the key's.
    */
   make(orderId: string, options?: SettleOptions): Promise<Settled>;
   /**
