@@ -212,7 +212,9 @@ describe('transaction legs', () => {
       createdAt: 1000000000000000n,
       eventBlob: new Uint8Array(),
     };
-    await refusedWith(verifyTransactionLeg(await transactionLeg({}, { inputContracts: [disclosed, structuredClone(disclosed)] })), /does not decode/);
+    const forgedUnderSameId = structuredClone(disclosed);
+    Object.assign(forgedUnderSameId.contract.v1, { packageName: 'other-pkg', templateId: { packageId: 'bb'.repeat(32), moduleName: 'N', entityName: 'U' }, argument: { sum: { oneofKind: 'text' as const, text: 'forged' } }, signatories: ['other::1220aa'], stakeholders: ['other::1220aa'] });
+    await refusedWith(verifyTransactionLeg(await transactionLeg({}, { inputContracts: [disclosed, forgedUnderSameId] })), /does not decode/);
     await expect(verifyTransactionLeg(await transactionLeg({}, { inputContracts: [disclosed] }))).resolves.toMatchObject({ inputContracts: [{ contractId: '00'.repeat(34) }] });
   });
 

@@ -360,9 +360,11 @@ describe('the plain view of a decoded transaction', () => {
     expect(() => transactionView(tx)).toThrow(/appears twice/);
   });
 
-  const disclosedUnder = (contractId: string) => {
+  // Each contract differs in its content, so only the contract id makes two of them one: the attack is X and X' under one id.
+  const disclosedUnder = (contractId: string, k: number) => {
     const copy = structuredClone(richTransaction().metadata!.inputContracts[0]!);
-    if (copy.contract.oneofKind === 'v1') copy.contract.v1.contractId = contractId;
+    if (copy.contract.oneofKind === 'v1')
+      Object.assign(copy.contract.v1, { contractId, packageName: `pkg-${k}`, templateId: { ...template, entityName: `T${k}` }, argument: v.int64(String(k)), signatories: [`s${k}::1220aa`], stakeholders: [`s${k}::1220aa`] });
     return copy;
   };
   const idAt = (n: number) => n.toString(16).padStart(2, '0').repeat(34);
