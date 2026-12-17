@@ -691,6 +691,20 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     expect(polls).toBe(2);
   });
 
+  test.each([
+    ['the operator’s filter keeps only what it accepts', (t: IncomingTransfer) => t.transferId !== 't2', ['t1']],
+    ['`true` accepts every transfer', true, ['t1', 't2']],
+  ] as const)('acceptIncoming while running: %s', async (_name, acceptIncoming, expected) => {
+    const { acct } = account([], async (id) => settledOf(id));
+    Object.assign(acct, { acceptIncoming: async (wanted: (t: IncomingTransfer) => boolean) => (
+      { accepted: [transfer('t1'), transfer('t2')].filter(wanted), failed: [] }) });
+    const events: ServeEvent[] = [];
+    const handle = serve(acct, { reconcileMs: 3_600_000, acceptIncoming, onEvent: (e) => events.push(e) }, noneLocked);
+    await until(() => events.length > 0);
+    await handle.stop();
+    expect(events).toEqual(expected.map((id) => ({ type: 'accepted', transfer: transfer(id) })));
+  });
+
   test('stop() during the newest expired page reads no older page', async () => {
     let release!: () => void;
     const reading = new Promise<void>((resolve) => (release = resolve));
