@@ -473,6 +473,22 @@ test('BUG-1947 a forced reconnect revokes a grant stored under a slashed key bef
   expect(loadGrant(path, API)?.token).toBe('new');
 });
 
+test('BUG-1947 a forced reconnect revokes both the canonical and the pre-fix slashed grant of the stand', async () => {
+  const path = tempPath();
+  const stored = (token: string) => ({ token, scopes: [], appName: 'Claude', obtainedAt: 1 });
+  writeFileSync(path, JSON.stringify({ [API]: stored('canonical'), [`${API}/`]: stored('legacy') }), { mode: 0o600 });
+  const { fetchImpl, calls } = routingFetch({
+    'POST /auth/device/authorize': DEVICE_START,
+    'POST /auth/device/token': GRANTED,
+    'DELETE /auth/sessions/current': { status: 200, body: { revoked: true } },
+  });
+
+  await expect(forcedSession(path, fetchImpl).connectWallet({ force: true })).resolves.toMatchObject({ status: 'granted' });
+
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.headers.authorization).sort()).toEqual(['Bearer canonical', 'Bearer legacy']);
+  expect(Object.keys(JSON.parse(readFileSync(path, 'utf8')) as object)).toEqual([API]);
+});
+
 test('an old grant the server already refuses is simply replaced', async () => {
   const path = tempPath();
   saveGrant(path, API, { token: 'old', scopes: [], appName: 'Claude' });
