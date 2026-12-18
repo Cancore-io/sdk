@@ -148,7 +148,7 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
       // Unknown, expired and already collected are one answer on purpose.
       if (err.status === 404) throw new GrantExpiredError();
       // The API sends no RFC 8628 `slow_down` body; a 429 is the only way it asks for one.
-      if (err.status === 429) return { status: 'slow_down', retryAfter: (err.body as { retryAfter?: unknown } | undefined)?.retryAfter };
+      if (err.status === 429) return { status: 'slow_down', retryAfter: err.retryAfterMs === undefined ? undefined : err.retryAfterMs / 1000 };
       throw err;
     }
   }
@@ -198,11 +198,12 @@ function pause(ms: number, signal?: AbortSignal, sleep?: (ms: number) => Promise
     };
     if (signal?.aborted) return onAbort();
     signal?.addEventListener('abort', onAbort, { once: true });
-    const done = () => {
+    const settle = (finish: () => void) => {
       signal?.removeEventListener('abort', onAbort);
-      resolve();
+      finish();
     };
-    if (sleep) sleep(ms).then(done, reject);
+    const done = () => settle(resolve);
+    if (sleep) sleep(ms).then(done, (err: unknown) => settle(() => reject(err)));
     else timer = setTimeout(done, ms);
   });
 }

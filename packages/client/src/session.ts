@@ -146,10 +146,13 @@ export function createSession({ baseUrl, signer, fetchImpl, now = Date.now, slee
   let token: string | null = null;
   let refreshToken: string | null = null;
   let renewing: Promise<unknown> | null = null;
+  /** Bumped by every sign-in, so a refresh that left before it cannot put back the tokens it replaced. */
+  let signIns = 0;
 
   const signChallenge = (challenge: string) => signLoginChallenge(signer, challenge);
 
   function adopt(auth: AuthResponse): AccountUser {
+    signIns++;
     token = auth.token;
     refreshToken = auth.refreshToken ?? null;
     return auth.user;
@@ -187,8 +190,10 @@ export function createSession({ baseUrl, signer, fetchImpl, now = Date.now, slee
   /** A refresh when there is a refresh token to spend; a fresh signature otherwise, or when it fails. */
   async function renew(): Promise<void> {
     if (refreshToken) {
+      const signInsBefore = signIns;
       try {
         const next = await anonymous.post<{ token: string; refreshToken?: string }>('/auth/refresh', { refreshToken });
+        if (signIns !== signInsBefore) return;
         token = next.token;
         refreshToken = next.refreshToken ?? refreshToken;
         return;
@@ -223,6 +228,8 @@ export function createSession({ baseUrl, signer, fetchImpl, now = Date.now, slee
     const bearer = await fresh();
     const res = await send(url, withBearer(init, bearer));
     if (res.status !== 401) return res;
+    // An unread body holds its connection until GC; on an HTTP/1.1 pool that starves the retry.
+    await res.body?.cancel().catch(() => undefined);
     // A 401 means the request was not processed, so sending it again is safe:
     // the token was revoked (a migration cutover revokes sessions) or expired
     // early. The refresh token is suspect too — sign in again.
