@@ -87,6 +87,26 @@ describe('buildCantonSourceOrder', () => {
   });
 });
 
+describe('BUG-1941: Daml Numeric 10 strings with trailing zeros build the same order', () => {
+  test('feeRate "0.0030000000" and minReceived "1200.2500000000" (wantDecimals 6) build the pinned order', () => {
+    expect(buildCantonSourceOrder({ ...input, feeRate: '0.0030000000', minReceived: '1200.2500000000' }).orderHash).toBe(canton.orderHash);
+  });
+
+  test('a zero fee as "0.0000000000" is a zero feeBps', () => {
+    expect(buildCantonSourceOrder({ ...input, feeRate: '0.0000000000' }).order.feeBps).toBe('0');
+  });
+
+  test('the canton-order.json intent with every decimal padded hashes to the pinned orderHash', () => {
+    const pad = (v: string): string => `${v.includes('.') ? v : `${v}.`}0000000000`;
+    expect(buildCantonSourceOrder({ ...input, feeRate: pad(input.feeRate), amount: pad(input.amount), minReceived: pad(input.minReceived) }).orderHash).toBe(canton.orderHash);
+  });
+
+  test('a non-zero digit past the scale is still refused', () => {
+    expect(() => buildCantonSourceOrder({ ...input, feeRate: '0.0030000001' })).toThrow(RangeError);
+    expect(() => buildCantonSourceOrder({ ...input, minReceived: `${input.minReceived}00000001` })).toThrow(RangeError);
+  });
+});
+
 describe('hashOrder and sourceOrderHash', () => {
   test.each(evmOrder.vectors.map((v) => [v.note, v] as const))('evm-order.json %s: hashOrder in the source router domain', (_n, v) => {
     expect(hashOrder(v.order, v.domain)).toBe(v.orderHash);
