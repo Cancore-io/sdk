@@ -50,7 +50,7 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
       client: { resolve: async () => to, head: async () => to, logs: async (_filter: unknown, from: bigint, upTo: bigint) => (ranges.push(`${from}-${upTo}`), { logs: options.logBlock === undefined || (from <= options.logBlock && options.logBlock <= upTo) ? (options.logs ?? []) : [], header: {} }) },
       receipt: async () => options.receipt,
       isCanonical: async () => options.canonical ?? true,
-      rawBlock: async (n: bigint) => ({ timestamp: `0x${(options.stamp?.(n) ?? n).toString(16)}` }),
+      rawBlock: async (n: bigint) => ({ timestamp: `0x${(options.stamp?.(n) ?? n).toString(16)}`, hash: `${n}@${options.stamp?.(n) ?? n}` }),
       known: async (hash: Hex) => (options.known ?? []).includes(hash),
     } as unknown as Parameters<typeof locateFill>[0];
     return { driver, ranges };
@@ -62,11 +62,11 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
     const open = node(7_000n);
     expect(await locate(open, track)).toMatchObject({ kind: 'unseen' });
     expect(open.ranges).toEqual(['5000-6999', '7000-7000']);
-    expect(track).toEqual({ fillFrom: 5_000n });
+    expect(track).toEqual({ fillFrom: 5_000n, windowEdge: { block: 5_000n, hash: '5000@5000' } });
     const closed = node(14_500n);
     expect(await locate(closed, track)).toMatchObject({ kind: 'unseen' });
     expect(closed.ranges).toEqual(['5000-6999', '7000-8999', '9000-9500']);
-    expect(track).toEqual({ fillFrom: 5_000n, fillUntil: 9_500n });
+    expect(track).toEqual({ fillFrom: 5_000n, fillUntil: 9_500n, windowEdge: { block: 9_501n, hash: '9501@9501' } });
     const restarted = node(14_501n, { logs: [{ ...filled(tx(1), { orderHash: `0x${'0d'.repeat(32)}` }) }] });
     expect(await locate(restarted)).toEqual({ kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: '5000', fillUntil: '9500' } });
     expect(restarted.ranges).toEqual(closed.ranges);
@@ -97,16 +97,14 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
     expect(track.ownFill).toBeUndefined();
   });
 
-  test('BUG-1908-18: a reorg that moves the last block of the window is read before the attempt is lost: its own Filled in the block the window now takes is found on the same track', async () => {
+  test('BUG-1908-18: a reorg that replaces the block the window was found from moves the window at once: its own Filled in the block the window now takes is found on the same track, FILLED_LOOKBACK still running', async () => {
     const track: FillTrack = {};
     const late = (n: bigint) => (n >= 9_500n ? n + 1n : n);
-    expect(await locate(node(14_000n, { stamp: late }), track)).toMatchObject({ kind: 'unseen' });
-    expect(track).toEqual({ fillFrom: 5_000n, fillUntil: 9_499n });
-    const reorged = { logs: [filled(tx(2))], logBlock: 9_500n, receipt: receiptOf(tx(2), 1), known: [tx(2)] };
-    expect(await locate(node(14_600n, reorged), track)).toMatchObject({ kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet' });
-    expect(track).toEqual({ fillFrom: 5_000n, fillUntil: 9_500n });
-    const again = node(14_600n, reorged);
-    expect(await locate(again, track)).toMatchObject({ kind: 'own', txHash: tx(2) });
-    expect(again.ranges).toContain('9000-9500');
+    expect(await locate(node(10_000n, { stamp: late }), track)).toMatchObject({ kind: 'unseen' });
+    expect(track).toMatchObject({ fillFrom: 5_000n, fillUntil: 9_499n, windowEdge: { block: 9_500n } });
+    const reorged = node(10_000n, { logs: [filled(tx(2))], logBlock: 9_500n, receipt: receiptOf(tx(2), 1) });
+    expect(await locate(reorged, track)).toMatchObject({ kind: 'own', txHash: tx(2) });
+    expect(track).toMatchObject({ fillUntil: 9_500n, windowEdge: { block: 9_501n }, ownFill: tx(2) });
+    expect(reorged.ranges).toContain('9000-9500');
   });
 });

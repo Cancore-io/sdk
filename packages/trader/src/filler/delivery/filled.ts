@@ -45,6 +45,8 @@ export interface FillTrack {
   fillFrom?: bigint;
   /** The last block whose timestamp is at or before `validUntil`, once the chain is past it. */
   fillUntil?: bigint;
+  /** The highest block the kept window was found from, with its hash: a reorg that replaces it may move the window. */
+  windowEdge?: { block: bigint; hash: string };
   /** The transaction the `Filled` of our own attempt, key and filler named, or the record's inclusion after a restart: an empty log read later does not undo it. */
   ownFill?: Hex;
 }
@@ -120,25 +122,31 @@ async function firstBlockAt(driver: Pick<TransactionDriver, 'rawBlock'>, time: b
   return lo;
 }
 
-/** The blocks of the ticket window up to `to`, kept on `track` once found. */
-async function windowBlocks(driver: Located, ticket: TicketWindow, to: bigint, track: FillTrack): Promise<{ from: bigint; to: bigint }> {
-  track.fillFrom ??= await firstBlockAt(driver, ticket.validFrom, to);
-  if (track.fillUntil === undefined && (await timestampOf(driver, to)) > ticket.validUntil) track.fillUntil = (await firstBlockAt(driver, ticket.validUntil + 1n, to)) - 1n;
-  return { from: track.fillFrom, to: track.fillUntil !== undefined && track.fillUntil < to ? track.fillUntil : to };
-}
+const blockHashOf = async (driver: Pick<TransactionDriver, 'rawBlock'>, block: bigint) => String((await driver.rawBlock(block)).hash);
 
 /**
- * Whether no `Filled` of `own` can show any more: the window closed `FILLED_LOOKBACK` blocks ago, the node knows no
- * transaction of the nonce, and the blocks of the window are still where they were kept; a reorg that moved them keeps
- * the new ones on `track` to be read first.
+ * The blocks of the ticket window up to `to`, kept on `track` once found. A block hash commits to every block below it,
+ * so while the highest block they were found from is still canonical, so are the kept bounds; once a reorg replaced it
+ * they are found again before the logs are read.
  */
-async function givenUp(driver: Located, ticket: TicketWindow, track: FillTrack, to: bigint, journaled: readonly Hex[]): Promise<boolean> {
+async function windowBlocks(driver: Located, ticket: TicketWindow, to: bigint, track: FillTrack): Promise<{ from: bigint; to: bigint }> {
+  if (track.windowEdge && (track.windowEdge.block > to || (await blockHashOf(driver, track.windowEdge.block)) !== track.windowEdge.hash)) track.fillFrom = track.fillUntil = track.windowEdge = undefined;
+  const from = track.fillFrom ?? (await firstBlockAt(driver, ticket.validFrom, to));
+  if (from > to) return { from, to };
+  if (track.fillFrom === undefined) track.windowEdge = { block: from, hash: await blockHashOf(driver, from) };
+  track.fillFrom = from;
+  if (track.fillUntil === undefined && (await timestampOf(driver, to)) > ticket.validUntil) {
+    track.fillUntil = (await firstBlockAt(driver, ticket.validUntil + 1n, to)) - 1n;
+    track.windowEdge = { block: track.fillUntil + 1n, hash: await blockHashOf(driver, track.fillUntil + 1n) };
+  }
+  return { from, to: track.fillUntil !== undefined && track.fillUntil < to ? track.fillUntil : to };
+}
+
+/** Whether no `Filled` of `own` can show any more: the window closed `FILLED_LOOKBACK` blocks ago and the node knows no transaction of the nonce. */
+async function givenUp(driver: Located, track: FillTrack, to: bigint, journaled: readonly Hex[]): Promise<boolean> {
   if (track.fillUntil === undefined || to <= track.fillUntil + FILLED_LOOKBACK) return false;
   for (const hash of journaled) if (await driver.known(hash)) return false;
-  const kept = { ...track };
-  track.fillFrom = track.fillUntil = undefined;
-  await windowBlocks(driver, ticket, to, track);
-  return track.fillFrom === kept.fillFrom && track.fillUntil === kept.fillUntil;
+  return true;
 }
 
 /** Whether the canonical receipt of `hash` holds the `Filled` of `own` from `router`: a record kept before BUG-1908 may name the fill of another attempt. */
@@ -171,7 +179,7 @@ export async function locateFill(driver: Located, router: Hex, own: OwnFill, at:
   const logged = filledSeen(await filledLogs(driver.client, router, own.orderHash, window.from, window.to), own);
   const seen = logged ?? (await remembered(driver, track, own));
   if (seen?.own) track.ownFill = seen.txHash;
-  else if (!track.ownFill && (await givenUp(driver, ticket, track, to, journaled))) return { kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: window.from.toString(), fillUntil: track.fillUntil?.toString() } };
+  else if (!track.ownFill && (await givenUp(driver, track, to, journaled))) return { kind: 'lost', why: 'the router holds a fill with no Filled of this attempt in its ticket window', detail: { fillFrom: window.from.toString(), fillUntil: track.fillUntil?.toString() } };
   const receipt = seen && (await driver.receipt(seen.txHash));
   if (!seen || !receipt) return { kind: 'unseen', why: 'the router holds the fill, its receipt is not visible yet', detail: { txHash: seen?.txHash } };
   if (!(await driver.isCanonical(receipt))) return { kind: 'unseen', why: 'the fill receipt is not canonical yet', detail: { txHash: seen.txHash, block: receipt.blockNumber.toString() } };
