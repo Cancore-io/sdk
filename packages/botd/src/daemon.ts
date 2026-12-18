@@ -851,6 +851,8 @@ export function createDispatcher(deps: Deps): Dispatcher {
     const relocked = async () => {
       if (engine !== e) await deny(ERROR.LOCKED, 'locked');
     };
+    // A paused daemon answers at once, without the network; the check that counts is the one after the fetches.
+    if ((await deps.state.load()).paused) await deny(ERROR.PAUSED, 'paused');
     // Every network read comes first: the clock, the state and the limits the decision uses are read after the last
     // slow await, so a limits.set or a settle that lands while a price or the order is fetched is not missed.
     const [referencePrices, usdPrices, info] = await Promise.all([

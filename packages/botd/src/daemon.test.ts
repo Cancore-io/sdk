@@ -591,15 +591,16 @@ describe('BUG-1928 the gate decides on the state, limits and clock read after it
     const gate = new Promise<void>((r) => (release = r));
     let reached!: () => void;
     const atFetch = new Promise<void>((r) => (reached = r));
+    let fetches = 0;
     const base = deps.createEngine;
     deps.createEngine = ((...a: Parameters<typeof base>) => {
       const engine = base(...a);
       const held = engine[method] as (...args: unknown[]) => Promise<unknown>;
-      return { ...engine, [method]: async (...args: unknown[]) => (reached(), await gate, held(...args)) };
+      return { ...engine, [method]: async (...args: unknown[]) => (fetches++, reached(), await gate, held(...args)) };
     }) as never;
     const d = createDispatcher(deps);
     await d.handle(req('unlock', { passphrase: 'right' }), { owner: true });
-    return { d, deps, getState, audited, atFetch, release };
+    return { d, deps, getState, audited, atFetch, release, fetches: () => fetches };
   }
 
   it('limits and fills that change while prices are fetched reach the risk gate, and the command is counted at the later time', async () => {
@@ -617,6 +618,13 @@ describe('BUG-1928 the gate decides on the state, limits and clock read after it
     expect(state.fills).toHaveLength(1);
     expect(now).toBe(1_040_000);
     expect(getState().recentCommands).toContain(1_040_000);
+  });
+
+  it('a paused daemon refuses before it asks the API for prices', async () => {
+    const { d, deps, getState, fetches } = await heldAt('referencePrices');
+    await deps.state.save({ ...getState(), paused: true });
+    await expect(d.handle(order('1'), { owner: false })).rejects.toMatchObject({ code: ERROR.PAUSED });
+    expect(fetches()).toBe(0);
   });
 
   it('a take whose pair the owner removes while the order is read is refused', async () => {
