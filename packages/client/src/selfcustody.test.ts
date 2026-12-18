@@ -1280,6 +1280,27 @@ describe('what the account signs is what it read', () => {
   });
 });
 
+describe('BUG-1921 a DvP step is read against the clock at signing, not when the terms were taken', () => {
+  /** A clock six minutes behind until this account prepares its own allocation, as if the counterparty took that long. */
+  function lateCounterparty(api: ReturnType<typeof venue>) {
+    let lagMs = 6 * 60_000;
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (new URL(url).pathname === '/canton-wallet/htlc/prepare-command' && String(init.body).includes('"dvpAllocateLeg"')) lagMs = 0;
+      return api.fetchImpl(url, init);
+    };
+    return { fetchImpl, now: () => Date.now() - lagMs };
+  }
+
+  test('maker and taker both sign their allocation with the terms taken six minutes earlier, and the trade settles', async () => {
+    const api = venue();
+    const { maker, taker } = await tradingPair(api, [222, 223], lateCounterparty(api), lateCounterparty(api));
+    const [made, taken] = await Promise.all([maker.make('o1'), taker.take('o1')]);
+    expect(made.swap.status).toBe('dvp_settled');
+    expect(taken.swap.status).toBe('dvp_settled');
+    expect(dvpSteps(api)).toEqual(['dvp:dvpCreateProposal:maker', 'dvp:dvpAcceptProposal:taker', 'dvp:dvpAllocateLeg:taker', 'dvp:dvpAllocateLeg:maker']);
+  });
+});
+
 describe('a taker that funded and a maker that did not', () => {
   test('the trade expires and the taker is told the venue released its allocations', async () => {
     const api = venue({ takerFundedThenExpired: 'released' });
