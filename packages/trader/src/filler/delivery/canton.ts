@@ -285,7 +285,7 @@ export class CantonDelivery {
       const fill = await tx.getFill(attempt);
       if (!fill || fill.state !== 'pending') return;
       if (fill.owner !== instanceId && (fill.leaseUntilMs ?? 0) > (await store.now())) return;
-      // A signed claim never ends failed: it may have committed.
+      // A signed claim never ends failed here: it may have committed (`closeUnfilled` closes one once no commit can land).
       if (state === 'failed' && fill.sentAtMs !== undefined) state = 'sent';
       const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
       await tx.putFill({ ...rest, state, reason, updatedAtMs: await store.now() });
@@ -300,11 +300,12 @@ export class CantonDelivery {
     });
   }
 
-  /** Every attempt `closeUnfilled` closes now, with its `fill.expired`; a store that cannot be read is tried at the next sweep. */
+  /** Every attempt `closeUnfilled` closes now, with its `fill.expired`; an order that cannot be read is tried at the next sweep. */
   async closeExpired(): Promise<void> {
     const { store, logger } = this.options;
-    try {
-      for (const orderHash of await store.listOpenOrders()) {
+    const orders = await store.listOpenOrders().catch((error: unknown) => logger.warn('delivery: no open orders to close', { error: reasonOf(error) }));
+    for (const orderHash of orders ?? []) {
+      try {
         const closed = await store.withOrder(orderHash, async (tx) => {
           const out: [number, string][] = [];
           for (const ticket of await tx.listTickets()) {
@@ -314,9 +315,9 @@ export class CantonDelivery {
           return out;
         });
         for (const [attempt, reason] of closed) this.stage('fill.expired', orderHash, attempt, { chain: 'canton', reason });
+      } catch (error) {
+        logger.warn('delivery: closing an expired Canton fill failed', { orderHash, error: reasonOf(error) });
       }
-    } catch (error) {
-      logger.warn('delivery: closing expired Canton fills failed', { error: reasonOf(error) });
     }
   }
 

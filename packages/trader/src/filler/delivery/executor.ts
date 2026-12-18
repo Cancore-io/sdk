@@ -286,7 +286,7 @@ export class Executor {
     const sweep = () => {
       this.sweep = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => {
         if (this.stopped) return;
-        void this.claim().then(() => this.topUpConfigured()).then(() => this.canton?.closeExpired()).finally(sweep);
+        void this.claim().then(() => this.topUpConfigured()).finally(() => this.canton?.closeExpired()).finally(sweep);
       });
     };
     sweep();

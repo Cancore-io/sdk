@@ -24,7 +24,7 @@ import {
 import { CantonRefusal, RegistryTransferRefusal } from '../canton/legs';
 import { CantonSubmitUnknown, type RunHooks } from '../canton/operations';
 import { GatewayError } from '../errors';
-import { CANTON_LATE_COMMIT_MS, type FillRecord, type TicketRecord } from '../store';
+import { CANTON_LATE_COMMIT_MS, type FillRecord, type OrderTransaction, type TicketRecord } from '../store';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, FakeClock, InMemoryFillerStore } from '../testing';
 import { FillerChains } from '../chain';
 import type { FillerProtocolClient } from '../protocol/client';
@@ -406,8 +406,12 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     executor.stop();
   });
 
-  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill, an unsigned claim, an EVM fill, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
-    const cases: { ticket: (h: ReturnType<typeof harness>) => TicketRecord; fill: FillRecord; at: number }[] = [
+  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill, an unsigned claim, an EVM fill, attestations or a settlement held, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
+    const attested = (tx: OrderTransaction) => tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: true, receivedAtMs: START });
+    const settling = (tx: OrderTransaction) => tx.putSettlement({ orderHash: ORDER_HASH, attempt: 0, state: 'pending', chain: SOURCE, updatedAtMs: START });
+    const cases: { ticket: (h: ReturnType<typeof harness>) => TicketRecord; fill: FillRecord; at: number; held?: (tx: OrderTransaction) => Promise<void> }[] = [
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: attested },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: settling },
       { ticket: (h) => expiredTicket(h, 'FILLED'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => receipted(h), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), state: 'confirmed', txRef: 'upd-1' }, at: CANTON_LATE_COMMIT_MS },
@@ -418,7 +422,10 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     for (const c of cases) {
       const h = harness({ script: [] });
       await h.seed(c.ticket(h));
-      await h.store.withOrder(ORDER_HASH, (tx) => tx.putFill(c.fill));
+      await h.store.withOrder(ORDER_HASH, async (tx) => {
+        await tx.putFill(c.fill);
+        await c.held?.(tx);
+      });
       h.clock.advance(300_000 + c.at);
       const { executor } = wired(h);
       await executor.start();

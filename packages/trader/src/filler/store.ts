@@ -401,13 +401,13 @@ const UNDELIVERED: ReadonlySet<string> = new Set(['NO_SHOW', 'NO_SHOW_UNCONFIRME
  */
 export const CANTON_LATE_COMMIT_MS = 5 * 60_000;
 
-/** BUG-1710: resolves the reason a signed Canton fill of an attempt that expired undelivered is closed `failed` for; undefined when it is not. */
+/** BUG-1710: an exposure no proof will ever release; a fill with attestations or a settlement is the settler's, whatever Cancore read. */
 export async function closeUnfilled(tx: OrderTransaction, ticket: TicketRecord, now: number): Promise<string | undefined> {
   const { expired, issued } = ticket;
   if (!expired || !UNDELIVERED.has(expired.result) || issued?.form !== 'canton' || now < Number(issued.validUntil) * 1000 + CANTON_LATE_COMMIT_MS) return undefined;
   const fill = await tx.getFill(ticket.attempt);
   const signed = fill?.chain.startsWith('canton:') && ((fill.state === 'sent' && !fill.txRef) || (fill.state === 'pending' && fill.sentAtMs !== undefined));
-  if (!fill || !signed) return undefined;
+  if (!fill || !signed || (await tx.getAttestations(ticket.attempt)) || (await tx.getSettlement())) return undefined;
   const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
   const reason = `${UNFILLED_ON_EXPIRY} ${expired.result}, no delivery read past validUntil`;
   await tx.putFill({ ...rest, state: 'failed', reason, updatedAtMs: now });
