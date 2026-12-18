@@ -274,7 +274,7 @@ describe('BUG-1951: a Canton-source settle already confirmed', () => {
     await w.push(w.delivery());
     await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
     w.at(4_201);
-    await expect(w.settler.selfSettle(w.orderHash)).resolves.toBe('1220abcd');
+    await expect(w.settler.selfSettle(w.orderHash)).resolves.toEqual({ txHash: '1220abcd' });
     expect(w.runs).toHaveLength(1);
   });
 });
