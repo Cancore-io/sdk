@@ -90,7 +90,7 @@ jobs:
             # returned another repository's commit. A segment may not start with a dot (git forbids it in a branch
             # name too), and the commit must still belong to this repository.
             [[ "$REF" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$ && "$REF" != *..* ]] || { echo "::error::ref must be a branch name, got '$REF'"; exit 1; }
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/$REF" --jq '.commit | select(.url | startswith("https://api.github.com/repos/'"$GITHUB_REPOSITORY"'/commits/")) | .sha') || { echo "::error::ref '$REF' is not a branch of $GITHUB_REPOSITORY"; exit 1; }
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/$REF" --jq '.commit | select(.url | startswith("https://api.github.com/repos/'"$GITHUB_REPOSITORY"'/commits/")) | .sha') && [[ -n "$sha" ]] || { echo "::error::ref '$REF' is not a branch of $GITHUB_REPOSITORY"; exit 1; }
           else
             echo "::error::give pr or ref"; exit 1
           fi
@@ -123,7 +123,7 @@ jobs:
           /usr/bin/time -v -o "$RUNNER_TEMP/time.txt" npm test -- -t "$GREP" --maxWorkers=2 --reporters=default --reporters=jest-junit --json --outputFile="$RUNNER_TEMP/unit.json"
       # The int project as ci.yml `check` runs it: suites against a local stand skip themselves without its artifacts.
       - name: Integration tests matching ${{ steps.target.outputs.grep }}
-        if: ${{ !cancelled() && steps.target.outputs.suite != 'unit' }}
+        if: ${{ !cancelled() && steps.target.outcome == 'success' && steps.target.outputs.suite != 'unit' }}
         env:
           GREP: ${{ steps.target.outputs.grep }}
           JEST_JUNIT_OUTPUT_FILE: rp-reports-int/sdk-int-dispatch.xml
@@ -131,7 +131,7 @@ jobs:
 
       # jest passes when -t matches nothing: that is no evidence for the ticket.
       - name: Summary
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.target.outcome == 'success' }}
         env:
           GREP: ${{ steps.target.outputs.grep }}
           CHOSEN: ${{ steps.target.outputs.suite }}
