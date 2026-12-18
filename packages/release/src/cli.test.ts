@@ -494,12 +494,9 @@ describe('release version --cut --cut-branch dev', () => {
   });
 });
 
-// BUG-1935: a git call that fails, or whose output overflows the spawn buffer, refuses the release: an empty or cut
-// output never passes for "no commits" or "no tag on HEAD".
 describe('BUG-1935 release fails closed when git fails', () => {
   const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
 
-  // Puts a `git` first on PATH that fails on any call carrying `failOn` and runs the real git otherwise.
   async function runWithFailingGit(r: Repo, failOn: string, argv: string[], env: Record<string, string> = {}) {
     const bin = mkdtempSync(join(tmpdir(), 'cancore-release-bin-'));
     roots.push(bin);
