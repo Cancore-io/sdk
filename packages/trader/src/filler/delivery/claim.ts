@@ -8,6 +8,31 @@ export class NotAdmittedError extends Error {
   override readonly name = 'NotAdmittedError';
 }
 
+/**
+ * One delivery per attempt in this process. A wake-up that lands while one still runs — its store
+ * transaction not yet answered — starts the next after it, never folds into it (BUG-1911).
+ */
+export class AttemptWorkers<T> {
+  private readonly running = new Map<string, Promise<T>>();
+
+  /** The attempt's delivery under way, else `start` as the new one. */
+  run(orderHash: Hex, attempt: number, start: () => Promise<T>): Promise<T> {
+    const k = `${orderHash.toLowerCase()}:${attempt}`;
+    const current = this.running.get(k);
+    if (current) return current;
+    const work = start().finally(() => this.running.delete(k));
+    this.running.set(k, work);
+    return work;
+  }
+
+  /** Calls `wake` once no delivery of the attempt runs. */
+  after(orderHash: Hex, attempt: number, wake: () => void): void {
+    const current = this.running.get(`${orderHash.toLowerCase()}:${attempt}`);
+    if (current) void current.then(() => this.after(orderHash, attempt, wake));
+    else wake();
+  }
+}
+
 interface ClaimOptions {
   store: FillerStore;
   instanceId: string;

@@ -61,7 +61,7 @@ import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, T
 import { finalApproveFailure, reasonOf, retryableEstimateFailure, revertName } from './reverts';
 import type { FillRefusal } from './refusal';
 import { awaitValidFrom } from './validFrom';
-import { ClaimTakeover, holdClaim, mayClose, NotAdmittedError, releaseClaim, type CloseBy } from './claim';
+import { AttemptWorkers, ClaimTakeover, holdClaim, mayClose, NotAdmittedError, releaseClaim, type CloseBy } from './claim';
 
 // ---------------------------------------------------------------------------
 // Options
@@ -190,7 +190,7 @@ export class Executor {
   private readonly delivery: Required<Omit<DeliveryOptions, 'approvals' | 'fillAmount'>> & Pick<DeliveryOptions, 'approvals' | 'fillAmount'>;
   private readonly drivers = new Map<EvmChainId, TransactionDriver>();
   private readonly trackers = new Map<string, Tracker>();
-  private readonly busy = new Map<string, Promise<DeliveryResult>>();
+  private readonly workers = new AttemptWorkers<DeliveryResult>();
   private readonly approving = new Map<string, Promise<void>>();
   private sweep: Cancel | undefined;
   private settleListener: SettleIncludedListener | undefined;
@@ -198,7 +198,7 @@ export class Executor {
   private started = false;
   private stopped = false;
   private readonly canton: CantonDelivery | undefined;
-  private readonly redeliver = (orderHash: Hex, attempt: number) => { if (!this.stopped) void this.deliver(orderHash, attempt); };
+  private readonly redeliver = (orderHash: Hex, attempt: number) => this.workers.after(orderHash, attempt, () => { if (!this.stopped) void this.deliver(orderHash, attempt); });
   private readonly takeover = new ClaimTakeover(this.redeliver, () => this.stopped);
   private readonly gas: GasReporter;
 
@@ -409,17 +409,10 @@ export class Executor {
    * a fill already under way is driven, never sent again.
    */
   deliver(orderHash: Hex, attempt: number): Promise<DeliveryResult> {
-    const k = `${orderHash.toLowerCase()}:${attempt}`;
-    const running = this.busy.get(k);
-    if (running) return running;
-    const work = this.run(orderHash.toLowerCase() as Hex, attempt)
-      .catch((error: unknown): DeliveryResult => {
-        this.options.logger.error('delivery: failed', { orderHash, attempt, error: reasonOf(error) });
-        return { status: 'waiting', detail: reasonOf(error) };
-      })
-      .finally(() => this.busy.delete(k));
-    this.busy.set(k, work);
-    return work;
+    return this.workers.run(orderHash, attempt, () => this.run(orderHash.toLowerCase() as Hex, attempt).catch((error: unknown): DeliveryResult => {
+      this.options.logger.error('delivery: failed', { orderHash, attempt, error: reasonOf(error) });
+      return { status: 'waiting', detail: reasonOf(error) };
+    }));
   }
 
   private async run(orderHash: Hex, attempt: number): Promise<DeliveryResult> {
