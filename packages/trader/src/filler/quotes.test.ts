@@ -506,15 +506,15 @@ describe('quote.reconfirm → onReconfirm → quote.reconfirm.reply (T-20)', () 
     expect(h.protocol.sent[0]).toMatchObject({ accept: true });
   });
 
-  test('BUG-1625 a reconfirm from origin 2^63, the first Canton origin, is gated like any Canton source', async () => {
+  test('BUG-1625 BUG-1938 a reconfirm from origin 2^63, unassigned below the first Canton origin, is never accepted', async () => {
     const wireOrder = order({ originChainId: String(CANTON_ORIGIN_FLOOR) });
     const disabled = desk({ cantonEnabled: false });
     const enabled = desk({ cantonEnabled: true });
     await disabled.desk.onReconfirm(delivery(reconfirm(disabled.clock, { order: wireOrder })));
     await enabled.desk.onReconfirm(delivery(reconfirm(enabled.clock, { order: wireOrder })));
-    expect(disabled.seenReconfirms).toHaveLength(0);
+    expect([...disabled.seenReconfirms, ...enabled.seenReconfirms]).toHaveLength(0);
     expect(disabled.protocol.sent[0]).toMatchObject({ accept: false });
-    expect(enabled.protocol.sent[0]).toMatchObject({ accept: true });
+    expect(enabled.protocol.sent[0]).toMatchObject({ accept: false });
   });
 
   test('a changed price is not signed: amountOut ≠ order.minReceived is declined without asking the hook', async () => {
@@ -634,9 +634,10 @@ describe('BUG-1938 a route or order the filler cannot serve is never quoted, and
     ['a destination that is not a chain id', { src: 'eip155:56', dst: 'garbage' }],
     ['an unknown Canton network as destination', { src: 'eip155:56', dst: 'canton:moonnet' }],
     ['an unknown Canton network as source', { src: 'canton:moonnet', dst: 'eip155:1' }],
-  ])('BUG-1938 not quoted: %s', async (_name, route) => {
+    ['an inputAmount of 2^256', { src: 'eip155:56', dst: 'eip155:1' }, { inputAmount: UINT256 }],
+  ])('BUG-1938 not quoted: %s', async (_name, route, over: Record<string, unknown> = {}) => {
     const h = desk();
-    await expect(h.desk.onRequest(delivery(request(h.clock, { route })))).resolves.toEqual({ skipped: 'malformed' });
+    await expect(h.desk.onRequest(delivery(request(h.clock, { route, ...over })))).resolves.toEqual({ skipped: 'malformed' });
     expect(h.seenRequests).toHaveLength(0);
     expect(h.protocol.sent).toHaveLength(0);
   });
@@ -657,6 +658,9 @@ describe('BUG-1938 a route or order the filler cannot serve is never quoted, and
     ['minReceived 0', { amountOut: '0', order: order({ minReceived: '0' }) }],
     ['minReceived 2^256', { amountOut: UINT256, order: order({ minReceived: UINT256 }) }],
     ['inputAmount 2^256', { order: order({ inputAmount: UINT256 }) }],
+    ['originChainId 0', { order: order({ originChainId: '0' }) }],
+    ['originChainId 2^63, below the first Canton origin', { order: order({ originChainId: String(CANTON_ORIGIN_FLOOR) }) }],
+    ['originChainId 2^200, no Canton network', { order: order({ originChainId: String(1n << 200n) }) }],
   ])('BUG-1938 a reconfirm with %s is declined as malformed before the hook and the nonce', async (_name, over) => {
     const h = desk();
     await expect(h.desk.onReconfirm(delivery(reconfirm(h.clock, over)))).resolves.toHaveProperty('reply');
@@ -664,6 +668,14 @@ describe('BUG-1938 a route or order the filler cannot serve is never quoted, and
     expect(answered(h)).toEqual([expect.objectContaining({ accept: false, outcome: 'malformed' })]);
     await h.desk.onRequest(delivery(request(h.clock)));
     expect(h.protocol.sent.at(-1)).toMatchObject({ type: 'quote', nonce: '1' });
+  });
+
+  test('BUG-1938 a malformed reconfirm of another filler\'s order gets no answer at all (FS-14)', async () => {
+    const h = desk();
+    const theirs = order({ fillerId: fillerIdHash('another-filler'), minReceived: '0' });
+    await expect(h.desk.onReconfirm(delivery(reconfirm(h.clock, { amountOut: '0', order: theirs })))).resolves.toEqual({ skipped: 'not-ours' });
+    expect(h.seenReconfirms).toHaveLength(0);
+    expect(h.protocol.sent).toHaveLength(0);
   });
 
   test('BUG-1938 a reconfirm with a malformed requestId is ignored: no hook, no reply, no error', async () => {
