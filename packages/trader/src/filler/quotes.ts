@@ -41,7 +41,7 @@ import {
   type QuoteRequest,
   type TypedDataInput,
 } from '@cancore/contracts';
-import { isEvmChainId, type EvmChainId } from './chains';
+import { isCantonChainId, isEvmChainId, type EvmChainId } from './chains';
 import type { EventSink, FillerStage } from './events';
 import { cantonFillerPayout, evmFillerPayout } from './payout';
 import { reconfirmOutcome, type ReconfirmDecision } from './price-moved';
@@ -163,6 +163,18 @@ const DEC = /^(0|[1-9][0-9]*)$/;
 
 const decimal = (value: unknown): bigint | undefined => (typeof value === 'string' && DEC.test(value) ? BigInt(value) : undefined);
 const millis = (value: unknown): number | undefined => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
+
+function wellFormedRequestId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    requestIdHash(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const isRouteChain = (chain: string): boolean => isEvmChainId(chain) || isCantonChainId(chain);
 
 function uintOf(value: unknown, bound: bigint): bigint | undefined {
   const n = typeof value === 'bigint' ? value : decimal(value);
@@ -298,7 +310,7 @@ export class QuoteDesk {
     const replyBy = millis(reconfirm.replyBy);
     const ticketTtl = millis(reconfirm.ticketTtl);
     const orderHash = typeof reconfirm.orderHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(reconfirm.orderHash) ? (reconfirm.orderHash.toLowerCase() as Hex) : undefined;
-    const requestId = typeof reconfirm.requestId === 'string' ? reconfirm.requestId : undefined;
+    const requestId = wellFormedRequestId(reconfirm.requestId) ? reconfirm.requestId : undefined;
     if (replyBy === undefined || ticketTtl === undefined || !orderHash || !requestId) {
       this.options.logger.warn('quotes: malformed quote.reconfirm ignored');
       return { skipped: 'malformed' };
@@ -311,12 +323,12 @@ export class QuoteDesk {
     };
 
     const order = reconfirm.order as OrderJson | undefined;
-    const minReceived = decimal(order?.minReceived);
+    const minReceived = uintOf(order?.minReceived, UINT256);
     const amountOut = decimal(reconfirm.amountOut);
-    const total = decimal(order?.inputAmount);
+    const total = uintOf(order?.inputAmount, UINT256);
     const feeBps = uintOf(order?.feeBps, 65536n);
     const origin = decimal(order?.originChainId);
-    if (!order || minReceived === undefined || amountOut === undefined || total === undefined || origin === undefined || feeBps === undefined) {
+    if (!order || !minReceived || amountOut === undefined || total === undefined || origin === undefined || feeBps === undefined) {
       return decline('malformed');
     }
     // FS-14: only the filler the user picked is asked; another filler's order gets no answer at all.
@@ -404,19 +416,15 @@ export class QuoteDesk {
   private parseRequest(
     request: QuoteRequest,
   ): { total: bigint; windowCloseAt: number; quoteTtlMs: number; payoutOf: (total: bigint, feeBps: number) => bigint } | QuoteSkipReason {
-    try {
-      requestIdHash(request.requestId);
-    } catch {
-      return 'malformed';
-    }
+    if (!wellFormedRequestId(request.requestId)) return 'malformed';
     const total = decimal(request.inputAmount);
     const windowCloseAt = millis(request.windowCloseAt);
     const quoteTtlMs = millis(request.quoteTtlMs);
     const route = request.route as { src?: unknown; dst?: unknown } | undefined;
     if (total === undefined || windowCloseAt === undefined || quoteTtlMs === undefined || typeof route?.src !== 'string' || typeof route.dst !== 'string') return 'malformed';
     if (!Number.isSafeInteger(request.feeBps) || request.feeBps < 0 || request.feeBps > 0xffff) return 'malformed';
-    const cantonSource = route.src.startsWith('canton:');
-    if (!cantonSource && !isEvmChainId(route.src)) return 'malformed';
+    if (!isRouteChain(route.src) || !isRouteChain(route.dst)) return 'malformed';
+    const cantonSource = isCantonChainId(route.src);
     // No quote without a key to act on the order: the fill key of an EVM
     // destination; for a Canton destination, the one of the (EVM) source, which settles.
     // Any EVM source settles, so it needs its own fill key on an EVM destination too (BUG-1902).
@@ -428,12 +436,14 @@ export class QuoteDesk {
     return { total, windowCloseAt, quoteTtlMs, payoutOf };
   }
 
-  /** The fill key's address for an opened EVM-source order: by `destination` (`bytes32(chainId)` for EVM, §3.7); undefined without a fill key on an EVM source, which settles. */
+  /** The fill key's address for an opened EVM-source order: by `destination` (`bytes32(chainId)` for EVM, §3.7); undefined for a destination that is neither, and without a fill key on an EVM source, which settles. */
   private fillerForOrder(origin: bigint, destination: unknown): Hex | undefined {
     const canton = typeof destination === 'string' && cantonNetworkOfDestination(destination as Hex);
     if (!this.options.cantonEnabled && (origin >= CANTON_ORIGIN_FLOOR || canton)) return undefined;
     const dst = typeof destination === 'string' && /^0x[0-9a-fA-F]{64}$/.test(destination) ? BigInt(destination) : undefined;
-    const chain: EvmChainId = !canton && dst !== undefined && dst > 0n && dst < CANTON_ORIGIN_FLOOR ? `eip155:${dst}` : `eip155:${origin}`;
+    const evmDst = !canton && dst !== undefined && dst > 0n && dst < CANTON_ORIGIN_FLOOR ? dst : undefined;
+    if (!canton && evmDst === undefined) return undefined;
+    const chain: EvmChainId = `eip155:${evmDst ?? origin}`;
     if (origin > 0n && origin < CANTON_ORIGIN_FLOOR && !this.options.fillSigners[`eip155:${origin}`]) return undefined;
     return this.options.fillSigners[chain]?.address.toLowerCase() as Hex | undefined;
   }

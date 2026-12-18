@@ -624,6 +624,57 @@ describe('quote.reconfirm → onReconfirm → quote.reconfirm.reply (T-20)', () 
   });
 });
 
+describe('BUG-1938 a route or order the filler cannot serve is never quoted, and a malformed reconfirm burns no nonce', () => {
+  const word = (n: bigint) => `0x${n.toString(16).padStart(64, '0')}`;
+  const UINT256 = (1n << 256n).toString();
+  const answered = (h: ReturnType<typeof desk>) => h.events.events.flatMap((e) => (e.type === 'stage' && e.stage === 'reconfirm.answered' ? [e.detail] : []));
+
+  test.each([
+    ['a destination that is neither eip155 nor canton', { src: 'eip155:56', dst: 'solana:mainnet' }],
+    ['a destination that is not a chain id', { src: 'eip155:56', dst: 'garbage' }],
+    ['an unknown Canton network as destination', { src: 'eip155:56', dst: 'canton:moonnet' }],
+    ['an unknown Canton network as source', { src: 'canton:moonnet', dst: 'eip155:1' }],
+  ])('BUG-1938 not quoted: %s', async (_name, route) => {
+    const h = desk();
+    await expect(h.desk.onRequest(delivery(request(h.clock, { route })))).resolves.toEqual({ skipped: 'malformed' });
+    expect(h.seenRequests).toHaveLength(0);
+    expect(h.protocol.sent).toHaveLength(0);
+  });
+
+  test.each([
+    ['the zero word', word(0n)],
+    ['a word at the first Canton origin', word(CANTON_ORIGIN_FLOOR)],
+    ['a word that is not 32 bytes', '0x01'],
+    ['not a hex string', 'eip155:1'],
+  ])('BUG-1938 a reconfirm to a destination of %s is declined before the hook', async (_name, destination) => {
+    const h = desk();
+    await h.desk.onReconfirm(delivery(reconfirm(h.clock, { order: order({ destination }) })));
+    expect(h.seenReconfirms).toHaveLength(0);
+    expect(answered(h)).toEqual([expect.objectContaining({ accept: false, outcome: 'no-fill-key' })]);
+  });
+
+  test.each([
+    ['minReceived 0', { amountOut: '0', order: order({ minReceived: '0' }) }],
+    ['minReceived 2^256', { amountOut: UINT256, order: order({ minReceived: UINT256 }) }],
+    ['inputAmount 2^256', { order: order({ inputAmount: UINT256 }) }],
+  ])('BUG-1938 a reconfirm with %s is declined as malformed before the hook and the nonce', async (_name, over) => {
+    const h = desk();
+    await expect(h.desk.onReconfirm(delivery(reconfirm(h.clock, over)))).resolves.toHaveProperty('reply');
+    expect(h.seenReconfirms).toHaveLength(0);
+    expect(answered(h)).toEqual([expect.objectContaining({ accept: false, outcome: 'malformed' })]);
+    await h.desk.onRequest(delivery(request(h.clock)));
+    expect(h.protocol.sent.at(-1)).toMatchObject({ type: 'quote', nonce: '1' });
+  });
+
+  test('BUG-1938 a reconfirm with a malformed requestId is ignored: no hook, no reply, no error', async () => {
+    const h = desk();
+    await expect(h.desk.onReconfirm(delivery(reconfirm(h.clock, { requestId: 'has space' })))).resolves.toEqual({ skipped: 'malformed' });
+    expect(h.seenReconfirms).toHaveLength(0);
+    expect(h.protocol.sent).toHaveLength(0);
+    expect(h.logger.entries.filter((e) => e.level === 'error')).toEqual([]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 
 describe('reconciliation — GET /v1/filler/quotes?since=', () => {
