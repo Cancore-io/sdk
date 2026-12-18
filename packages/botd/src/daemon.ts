@@ -7,9 +7,10 @@ import { createKeystore } from './keystore';
 import { openLockedAudit } from './state-lock';
 import { applyFill, auditIntact, createStateStore, rollDaily, type StateStore } from './state';
 import { fileLimits, parseLimits } from './limits';
-import { check, checkTake, dcaConfig, DEFAULT_ORDERS_PER_HOUR, gridConfig, ordersLastHour } from './riskgate';
-import { dcaNext } from './engine/dca';
-import { gridNext, gridRefill, gridSlots } from './engine/grid';
+import { check, checkTake, dcaConfig, DEFAULT_ORDERS_PER_HOUR, gridConfig } from './riskgate';
+import { gridRefill, gridSlots } from './engine/grid';
+import { createReconciler, dropIntent, ENDED, settleEntry, unplaced, withoutOne, withoutStale } from './reconcile';
+import { active, createStrategyLoop } from './strategy-loop';
 import { createEngine, NoAccountError, pinnedVenue, type EngineOptions } from './engine/index';
 import { assertNever, makeFailure, tradingNetwork } from './network';
 import { dec, fmt, SCALE } from './decimal';
@@ -17,7 +18,7 @@ import { listen, RpcFault, type IpcServer } from './ipc/server';
 import { flag, loadConfig, paths, type BotConfig } from './config';
 import { booked, bookedOnOtherTerms, takeCalledOff, type Taken } from './booking';
 import { ERROR, INTENT_ORDER_PREFIX, JSONRPC_VERSION, RISK_CLASS, type Method, type RiskClass, type Params, type Result, type RpcRequest, type RpcResponse } from './protocol/index';
-import type { AuditEntry, AuditLog, BotSigner, BotState, Decision, Engine, EngineHooks, Keystore, Limits, OrderInfo, OrderIntent, RiskGate, StrategyOrder, StrategyRecord } from './types';
+import type { AuditEntry, AuditLog, BotSigner, BotState, Decision, Engine, EngineHooks, Keystore, Limits, OrderInfo, OrderIntent, RiskGate, StrategyRecord } from './types';
 
 const VERSION = '0.1.0-rc.0';
 
@@ -49,41 +50,8 @@ export interface Dispatcher {
 /** Params as they may be written to the audit log: secrets dropped. */
 const auditable = (request: RpcRequest) => (request.method === 'unlock' || request.method === 'register' ? undefined : request.params);
 
-/** Order statuses after which an order of ours will never fill. */
-const ENDED = new Set(['cancelled', 'refunded', 'delivery_failed']);
-
-/** `list` without one occurrence of `value`: two orders in the same millisecond keep the other's slot. */
-const withoutOne = (list: number[], value: number) => {
-  const i = list.indexOf(value);
-  return i < 0 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
-};
-
 /** How long a lock waits for background work after the key is wiped. */
 const LOCK_DRAIN_MS = 5_000;
-
-/** An intent younger than this may still be in flight: no lookup can tell it was never made. */
-const INTENT_SETTLE_MS = 60_000;
-/** How long a booked fill's order id is kept, so a repeated settle books nothing. */
-const KEEP_MS = 86_400_000;
-/** How often an order on the book is looked up while it lasts; a failed lookup backs off up to LOOKUP_BACKOFF_MAX_MS. */
-const BOOK_POLL_MS = 30_000;
-/** A held settle for an order not on the book is judged after this long whatever the intents say: fail-safe. */
-const UNKNOWN_SETTLE_MAX_MS = 60 * 60_000;
-
-/** Drops settled ids older than KEEP_MS. */
-function withoutStale(s: BotState, now: number): BotState {
-  const fresh = (m: Record<string, number> | undefined) => Object.fromEntries(Object.entries(m ?? {}).filter(([, at]) => now - at < KEEP_MS));
-  return { ...s, settledOrders: fresh(s.settledOrders), daemonCancels: fresh(s.daemonCancels) };
-}
-/** Ceiling of the backoff between lookups of one intent while the API keeps failing. */
-const LOOKUP_BACKOFF_MAX_MS = 15 * 60_000;
-
-const active = (s: StrategyRecord) => s.status === 'running' || s.status === 'rate_limited';
-const everyFiveSeconds = (fn: () => void) => {
-  const t = setInterval(fn, 5000);
-  t.unref();
-  return () => clearInterval(t);
-};
 
 /** A strategy's order filled: grid moves the slot to the opposite side one level away. */
 function strategyFilled(strategies: StrategyRecord[] | undefined, tag: { id: string; slot: string }) {
@@ -109,17 +77,6 @@ function userCancelled(s: BotState, orderIds: string[]): BotState {
     }),
   };
 }
-
-/** An intent the API never saw: off the books, and its strategy's placement undone. */
-function dropIntent(s: BotState, intent: OrderIntent): BotState {
-  // Resolved already (by a tick or by the make itself): resolving it twice would double the book.
-  if (!(s.intents ?? []).some((i) => i.key === intent.key)) return s;
-  return { ...s, intents: (s.intents ?? []).filter((i) => i.key !== intent.key), strategies: unplaced(s, intent) };
-}
-
-/** A strategy's placement of this intent undone, once: an order of the same millisecond keeps its own (BUG-1946). */
-const unplaced = (s: BotState, { strategy, at }: OrderIntent) =>
-  strategy ? s.strategies?.map((r) => (r.strategyId === strategy.id ? { ...r, placed: withoutOne(r.placed, at) } : r)) : s.strategies;
 
 /** An intent whose order exists: on the book under its id. */
 function adoptIntent(s: BotState, intent: OrderIntent, orderId: string): BotState {
@@ -151,7 +108,6 @@ export function takeView(order: OrderInfo, allowedPairs: string[]): Taken | unde
 export function createDispatcher(deps: Deps): Dispatcher {
   let signer: BotSigner | undefined;
   let engine: Engine | undefined;
-  let stopTicks: (() => void) | undefined;
 
   // Every state write is a read-modify-write on the latest state, one at a time: a write computed from a
   // state loaded before an await (an engine call) would undo a concurrent pause, fill or new order.
@@ -189,7 +145,6 @@ export function createDispatcher(deps: Deps): Dispatcher {
   const later = (work: () => Promise<unknown>) => {
     background = background.then(work).catch(() => undefined);
   };
-  const settleEntry = { method: 'settle' as const, riskClass: 'trade' as const };
   /**
    * Cancels one of our resting orders. Read open → cancelled and unbooked. Read taken/settling/ended, or refused
    * by the venue as no longer open → kept: it may be a trade. Status unreadable (twice) → the cancel is
@@ -322,95 +277,6 @@ export function createDispatcher(deps: Deps): Dispatcher {
     onTopologySigned: (multihash) => append({ ...settleEntry, decision: 'allow', params: { event: 'topology', multihash } }),
   };
 
-  /** Per-intent lookup state, in memory: failed lookups back off, an empty one is confirmed once more. */
-  const lookups = new Map<string, { failures: number; misses: number; next: number }>();
-
-  /**
-   * The one rule for an order on the book, taken or ours: it stays booked, with its full risk reservation,
-   * until the venue shows how it ended. Completed by us → the fill (once); taken by another account or ended
-   * → off the book with no fill; anything else (open, in progress, taker not known yet) → still booked.
-   * False when the lookup failed.
-   */
-  async function settleIfDone(e: Engine, orderId: string): Promise<boolean> {
-    const info = await e.order(orderId).catch(() => undefined);
-    if (!info) return false;
-    const taken = (await deps.state.load()).openOrders.find((o) => o.orderId === orderId)?.taken;
-    // Awaited, not queued: whoever reconciles (a tick) sees the book these leave before it acts on it.
-    if (taken && info.takenBySelf === false) await endOrder(orderId, 'taken_by_other');
-    else if (info.status === 'completed' && (!taken || info.takenBySelf === true)) await settleOrder(orderId);
-    else if (ENDED.has(info.status)) await endOrder(orderId, info.status);
-    return true;
-  }
-
-  /**
-   * Adopts the order an intent made, or drops an intent the API never saw. An intent possibly still in
-   * flight waits; one is dropped only after two empty lookups INTENT_SETTLE_MS apart.
-   */
-  async function reconcileIntents(e: Engine) {
-    const now = deps.now();
-    for (const intent of (await deps.state.load()).intents ?? []) {
-      const seen = lookups.get(intent.key) ?? { failures: 0, misses: 0, next: 0 };
-      if (now - intent.at < INTENT_SETTLE_MS || now < seen.next) continue;
-      // Orders already booked or already settled are never another intent's: adopting one would book its fill twice.
-      const now0 = await deps.state.load();
-      const known = [...now0.openOrders.map((o) => o.orderId), ...Object.keys(now0.settledOrders ?? {})];
-      const found = await e.findIntent(intent, known).then((id) => ({ id }), () => undefined);
-      if (!found) {
-        const failures = seen.failures + 1;
-        lookups.set(intent.key, { ...seen, failures, next: now + Math.min(INTENT_SETTLE_MS * 2 ** failures, LOOKUP_BACKOFF_MAX_MS) });
-        continue;
-      }
-      if (!found.id && seen.misses === 0) {
-        lookups.set(intent.key, { ...seen, misses: 1, next: now + INTENT_SETTLE_MS });
-        continue;
-      }
-      lookups.delete(intent.key);
-      // The order may already be over: one that ended with no fill is a placement that did not happen (dropped,
-      // so a strategy places it again); one that filled is booked once below; an open or unknown one is adopted.
-      const ended = found.id ? await e.order(found.id).then((o) => ENDED.has(o.status), () => false) : false;
-      const adopt = found.id !== undefined && !ended;
-      if (adopt) await adoptOrCancel(e, intent, found.id!);
-      else await mutate((s) => dropIntent(s, intent));
-      await append({ ...settleEntry, decision: 'allow', params: { event: adopt ? 'intent_adopted' : 'intent_dropped', key: intent.key, ...(found.id && { orderId: found.id }) } });
-      // It may have filled while it was an intent: its settle event found nothing on the book then.
-      if (adopt) await settleIfDone(e, found.id!);
-    }
-    // After the adoptions above have settled (awaited), so it judges the book they leave.
-    await resolveUnknownSettles();
-  }
-
-  /**
-   * Settles that found no booking while intents were unresolved. Only an intent recorded before the settle
-   * arrived can own its order, and an intent leaves the state only on an actual answer (adopted or dropped):
-   * so it is judged once those have all gone, or after the fail-safe ceiling. Booked by then → the normal
-   * path; already settled → dropped; still unknown → trading pauses like any unbooked fill.
-   */
-  async function resolveUnknownSettles() {
-    const s = await deps.state.load();
-    const now = deps.now();
-    const due = Object.entries(s.unknownSettles ?? {}).filter(
-      ([id, at]) =>
-        s.settledOrders?.[id] !== undefined ||
-        s.openOrders.some((o) => o.orderId === id) ||
-        !(s.intents ?? []).some((i) => i.at <= at) ||
-        now - at >= UNKNOWN_SETTLE_MAX_MS,
-    );
-    if (due.length === 0) return;
-    const ids = due.map(([id]) => id);
-    await mutate((x) => ({ ...x, unknownSettles: Object.fromEntries(Object.entries(x.unknownSettles ?? {}).filter(([id]) => !ids.includes(id))) }));
-    for (const id of ids) {
-      if (s.settledOrders?.[id] !== undefined) continue;
-      if (s.openOrders.some((o) => o.orderId === id)) {
-        await settleOrder(id);
-        continue;
-      }
-      await mutate((x) => ({ ...x, paused: true, pauseReason: 'unbooked_fill' }));
-      await append({ ...settleEntry, decision: 'deny', reason: 'unbooked_fill', params: { orderId: id, event: 'settled' } });
-    }
-  }
-
-  /** Per-order lookup schedule for the book, in memory: every BOOK_POLL_MS, a failed lookup backs off. */
-  const bookLookups = new Map<string, { failures: number; next: number }>();
   /**
    * The engine a take was booked with, when no earlier booking of that order existed: only then does that
    * engine's loop know every accept sent for it. In memory: a restart or a lock leaves a booking nobody can vouch for.
@@ -418,91 +284,14 @@ export function createDispatcher(deps: Deps): Dispatcher {
   const takenWith = new Map<string, Engine>();
   /** Unlocks so far: each one starts a new engine with its own settlement loop. */
   let unlocks = 0;
-
-  /** Run on unlock and on every tick: intents, then every order on the book that is due a lookup. */
-  async function reconcile(e: Engine) {
-    await reconcileIntents(e);
-    const now = deps.now();
-    const state = await deps.state.load();
-    // Pruned only when something aged out: a tick must not rewrite the state file for nothing.
-    if ([...Object.values(state.settledOrders ?? {}), ...Object.values(state.daemonCancels ?? {})].some((at) => now - at >= KEEP_MS)) await mutate((s) => withoutStale(s, now));
-    const book = state.openOrders.map((o) => o.orderId);
-    for (const id of bookLookups.keys()) if (!book.includes(id)) bookLookups.delete(id);
-    for (const orderId of book) {
-      const seen = bookLookups.get(orderId) ?? { failures: 0, next: 0 };
-      if (now < seen.next) continue;
-      const failures = (await settleIfDone(e, orderId)) ? 0 : seen.failures + 1;
-      bookLookups.set(orderId, { failures, next: now + (failures ? Math.min(BOOK_POLL_MS * 2 ** failures, LOOKUP_BACKOFF_MAX_MS) : BOOK_POLL_MS) });
-    }
-  }
+  const { reconcile, forgetSchedules } = createReconciler({ state: deps.state, now: () => deps.now(), mutate, append, settleOrder, endOrder, adoptOrCancel });
 
   const needEngine = () => {
     if (!engine) throw new RpcFault(ERROR.LOCKED, 'keystore is locked');
     return engine;
   };
 
-  // Compare-and-set on the status the step read: a stop or pause that landed during the step is never written over.
-  const setStrategy = (rec: StrategyRecord, patch: Partial<StrategyRecord>) => mutate((state) => ({ ...state, strategies: state.strategies?.map((s) => (s.strategyId === rec.strategyId && s.status === rec.status ? { ...s, ...patch } : s)) }));
-
-  /** One step of one strategy: at most one order, through the same gate, audit and engine path as an agent's. */
-  async function step(rec: StrategyRecord, limits: Limits) {
-    // Locked while the tick ran: the strategy stays as it is and resumes on unlock.
-    const e = engine;
-    if (!e) return;
-    const now = deps.now();
-    const state = await deps.state.load();
-    // Done only once every placement is a real order: an intent still unresolved may yet be dropped and need placing again.
-    const unresolved = (state.intents ?? []).some((i) => i.strategy?.id === rec.strategyId);
-    if (rec.kind === 'dca' && rec.placed.length >= dcaConfig.parse(rec.config).maxOrders) return unresolved ? undefined : setStrategy(rec, { status: 'done' });
-    // The hourly budget is one for every source: waiting here beats a refused order.
-    if (ordersLastHour(state, now) >= (deps.ordersPerHour ?? DEFAULT_ORDERS_PER_HOUR)) {
-      if (rec.status !== 'rate_limited') await setStrategy(rec, { status: 'rate_limited', reason: 'rate_limited' });
-      return;
-    }
-    const book = [...state.openOrders, ...(state.intents ?? [])];
-    if (book.length >= limits.maxOpenOrders) return;
-    let next: StrategyOrder | undefined;
-    if (rec.kind === 'grid') {
-      const open = book.flatMap((o) => (o.strategy?.id === rec.strategyId ? [o.strategy.slot] : []));
-      next = gridNext(gridConfig.parse(rec.config), rec.want, open);
-    } else {
-      const ref = (await e.referencePrices().catch(() => ({}) as Record<string, string>))[`${rec.base}/${rec.quote}`];
-      next = ref === undefined ? undefined : dcaNext(dcaConfig.parse(rec.config), rec.placed, now, ref);
-    }
-    if (!next) {
-      if (rec.status === 'rate_limited') await setStrategy(rec, { status: 'running', reason: undefined });
-      return;
-    }
-    const request = { jsonrpc: JSONRPC_VERSION, id: `${rec.strategyId}:${next.slot}`, method: 'order.make' as const, params: { base: rec.base, quote: rec.quote, side: next.side, amount: next.amount, price: next.price } };
-    try {
-      await run(request, { owner: false }, { id: rec.strategyId, slot: next.slot });
-      if (rec.status === 'rate_limited') await setStrategy(rec, { status: 'running', reason: undefined });
-    } catch (err) {
-      const reason = err instanceof RpcFault ? (err.data?.reason ?? err.message) : 'internal error';
-      // The gate's per-minute limit passes; any other refusal stops the strategy, and the daemon carries on.
-      if (reason === 'rate_limited') await setStrategy(rec, { status: 'rate_limited', reason });
-      // A lost answer is not a failure: the intent holds the slot until a tick confirms or drops it.
-      else if (err instanceof RpcFault && err.code === ERROR.UNCONFIRMED) return;
-      // A lock mid-tick is not the strategy's fault: it keeps its status and resumes on unlock.
-      else if (err instanceof RpcFault && err.code === ERROR.LOCKED) return;
-      else await setStrategy(rec, { status: err instanceof RpcFault && err.code === ERROR.DENIED ? 'denied' : 'failed', reason });
-    }
-  }
-
-  async function tick() {
-    if (!engine) return;
-    // Reconcile first and in full (its settles and pauses are awaited), then act on the state it leaves.
-    await reconcile(engine);
-    const [state, limits] = await Promise.all([deps.state.load(), deps.limits.load()]);
-    if (state.paused) return;
-    for (const { strategyId } of (state.strategies ?? []).filter(active)) {
-      // Each strategy from the latest state: an earlier step's write, or a pause, is not undone by a stale record.
-      const now = await deps.state.load();
-      if (now.paused || !engine) return;
-      const rec = now.strategies?.find((r) => r.strategyId === strategyId);
-      if (rec && active(rec)) await step(rec, limits);
-    }
-  }
+  const strategies = createStrategyLoop({ state: deps.state, limits: deps.limits, now: () => deps.now(), ordersPerHour: () => deps.ordersPerHour, every: () => deps.every, engine: () => engine, mutate, reconcile, run, later });
 
   /** Marks the strategy ended and cancels its resting orders; one that will not cancel stays on the book. */
   async function endStrategy(id: string, status: StrategyRecord['status'], reason?: string) {
@@ -530,12 +319,10 @@ export function createDispatcher(deps: Deps): Dispatcher {
   const lock = () => keyExclusive(lockNow);
   async function lockNow() {
     // Strategies stay `running` on disk: the next unlock resumes them.
-    stopTicks?.();
+    strategies.stop();
     // Lookup schedules are per session: the next unlock reconciles everything at once, whatever happened while locked.
-    lookups.clear();
-    bookLookups.clear();
+    forgetSchedules();
     takenWith.clear();
-    stopTicks = undefined;
     const running = engine;
     // The key goes first: a hung network call in a tick must never keep it in memory.
     signer?.destroy();
@@ -759,8 +546,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
         engine.start();
         // In the background: a slow API must not time the unlock out after the key is already loaded.
         const unlocked = engine;
-        lookups.clear();
-        bookLookups.clear();
+        forgetSchedules();
         later(() => reconcile(unlocked));
         // First unlock of an account registered elsewhere (the web app): onboard it and learn its party.
         // A key with no account (none made in My bots) fails here quietly and is logged; `register` says why.
@@ -772,14 +558,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
             await append({ ...settleEntry, decision: partyId ? 'allow' : 'error', params: { event: 'onboard', ...(partyId && { partyId }) }, ...(!partyId && { reason: 'not onboarded: run cancore-bot register to see why' }) });
           });
         }
-        stopTicks?.();
-        let ticking = false;
-        // One tick at a time: a slow API must not pile ticks up in the queue ahead of settlements.
-        stopTicks = (deps.every ?? everyFiveSeconds)(() => {
-          if (ticking) return;
-          ticking = true;
-          later(() => tick().finally(() => (ticking = false)));
-        });
+        strategies.start();
         return { locked: false };
       }
       case 'lock':
