@@ -391,3 +391,22 @@ describe('ipc server', () => {
     client.close();
   });
 });
+
+describe('BUG-1952 a valid JSON line that is not a response', () => {
+  it.each(['null', '42', '"x"', '[]', '{"jsonrpc":"2.0","id":1,"error":null}', '{"jsonrpc":"2.0","error":null}', '{"jsonrpc":"2.0","id":1,"error":[]}'])(
+    '%s fails the call as a malformed response and drops the connection',
+    async (line) => {
+      const path = join(dir, 'n.sock');
+      const srv = createServer((sock) => sock.once('data', () => sock.write(`${line}\n`)));
+      await new Promise<void>((r) => srv.listen(path, r));
+      try {
+        const client = await connect(path);
+        await expect(client.call('status', {})).rejects.toThrow('malformed response');
+        await new Promise((r) => setTimeout(r, 20));
+        expect(client.closed).toBe(true);
+      } finally {
+        await new Promise((r) => srv.close(r));
+      }
+    },
+  );
+});

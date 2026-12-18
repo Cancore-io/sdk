@@ -89,6 +89,7 @@ describe('security: through the dispatcher', () => {
   afterEach(() => r.cleanup());
 
   it('splitting one big order into many small ones hits the rate limit', async () => {
+    await r.cleanup();
     r = await rig({ ...LIMITS, maxCommandsPerMinute: 3, maxOpenOrders: 100, maxDailyVolume: { CC: '10000' } });
     await r.unlock();
     const results = [];
@@ -106,6 +107,7 @@ describe('security: through the dispatcher', () => {
   });
 
   it('parallel makes cannot together exceed the position cap', async () => {
+    await r.cleanup();
     r = await rig({ ...LIMITS, maxOpenOrders: 100, maxPosition: { CC: '250' }, maxOrderNotional: { USDCx: '100' }, maxDailyVolume: { CC: '10000' } });
     await r.unlock();
     r.engine.makeDelayMs = 20;

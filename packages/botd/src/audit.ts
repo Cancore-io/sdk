@@ -27,6 +27,9 @@ function canonical(v: unknown): string {
   return JSON.stringify(v);
 }
 
+const isEntryShaped = (v: unknown): v is AuditEntry =>
+  typeof v === 'object' && v !== null && Number.isSafeInteger((v as AuditEntry).seq) && typeof (v as AuditEntry).hash === 'string';
+
 export function hashEntry(entry: Omit<AuditEntry, 'hash'> & { hash?: string }): string {
   const { hash: _omit, ...rest } = entry;
   return createHash('sha256').update(canonical(rest)).digest('hex');
@@ -88,7 +91,8 @@ export async function openAuditLog(path: string): Promise<OpenedAuditLog> {
   let prev = GENESIS;
   const last = tail.lines[0];
   if (last !== undefined) {
-    const e = JSON.parse(last) as AuditEntry; // a complete but unparsable last line is corruption: refuse
+    const e: unknown = JSON.parse(last); // a complete but unparsable last line is corruption: refuse
+    if (!isEntryShaped(e)) throw new Error(`audit log ${path}: the last line is not an entry`);
     seq = e.seq + 1;
     prev = e.hash;
   }
@@ -134,14 +138,14 @@ export async function verifyAuditFile(path: string) {
   let expectPrev = GENESIS;
   const rl = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
   for await (const line of rl) {
-    let e: AuditEntry;
+    let e: unknown;
     try {
-      e = JSON.parse(line) as AuditEntry;
+      e = JSON.parse(line);
     } catch {
       rl.close();
       return { ok: false as const, brokenAt: expectSeq };
     }
-    if (e.seq !== expectSeq || e.prev !== expectPrev || e.hash !== hashEntry(e)) {
+    if (!isEntryShaped(e) || e.seq !== expectSeq || e.prev !== expectPrev || e.hash !== hashEntry(e)) {
       rl.close();
       return { ok: false as const, brokenAt: expectSeq };
     }

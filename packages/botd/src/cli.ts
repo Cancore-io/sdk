@@ -7,7 +7,7 @@ import { hexToBytes } from '@cancore/wallet';
 import { connect, RpcCallError } from './ipc/client';
 import { createKeystore, generateMnemonic } from './keystore';
 import { verifyAuditFile } from './audit';
-import { flag, loadConfig, paths, type BotConfig } from './config';
+import { flag, loadConfig, paths, withoutFlag, type BotConfig } from './config';
 import { install } from './service/index';
 import type { Method, Params, Result } from './protocol/index';
 
@@ -96,10 +96,10 @@ async function rpc<M extends Method>(config: BotConfig, method: M, params: Param
 const print = (v: unknown) => process.stdout.write(`${JSON.stringify(v, null, 2)}\n`);
 
 export async function main(argv: string[]): Promise<number> {
-  const config = loadConfig(flag(argv, 'config'));
-  const args = argv.filter((a, i) => a !== '--config' && argv[i - 1] !== '--config');
-  const [cmd, sub, arg] = args;
   try {
+    const config = loadConfig(flag(argv, 'config'));
+    const args = withoutFlag(argv, 'config');
+    const [cmd, sub, arg] = args;
     switch (cmd) {
       case 'init': {
         const keyFile = flag(args, 'import-key');
@@ -186,5 +186,11 @@ export async function main(argv: string[]): Promise<number> {
 
 // shortcut: argv-based entry detection because jest runs this as CJS (no import.meta); breaks if the bin is renamed.
 if (/(?:cancore-bot|cli\.js)$/.test(process.argv[1] ?? '')) {
-  void main(process.argv.slice(2)).then((code) => process.exit(code));
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (err: Error) => {
+      process.stderr.write(`cancore-bot: ${err.message}\n`);
+      process.exit(1);
+    },
+  );
 }

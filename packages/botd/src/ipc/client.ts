@@ -15,6 +15,18 @@ export class RpcCallError extends Error {
   }
 }
 
+/** Valid JSON is not yet a response: `null`, a number or `error: null` would throw where its fields are read. */
+function parseResponse(line: string): RpcResponse | undefined {
+  let v: unknown;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined;
+  return !('error' in v) || (typeof v.error === 'object' && v.error !== null && !Array.isArray(v.error)) ? (v as RpcResponse) : undefined;
+}
+
 export function connect(socketPath: string): Promise<IpcClient> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath);
@@ -30,10 +42,8 @@ export function connect(socketPath: string): Promise<IpcClient> {
       buffer += chunk;
       let nl: number;
       while ((nl = buffer.indexOf('\n')) >= 0) {
-        let response: RpcResponse;
-        try {
-          response = JSON.parse(buffer.slice(0, nl)) as RpcResponse;
-        } catch {
+        const response = parseResponse(buffer.slice(0, nl));
+        if (!response) {
           // A garbled line means the stream is no longer trustworthy: fail every call and drop it.
           failAll(new Error('malformed response'));
           socket.destroy();

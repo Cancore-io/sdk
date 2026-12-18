@@ -100,8 +100,15 @@ export const paths = (config: BotConfig) => ({
   audit: join(config.stateDir, 'audit.jsonl'),
 });
 
-/** Value of `--name <v>` in argv. */
+/** Value of `--name <v>` or `--name=<v>` in argv. A flag given without a value throws: read as absent it would change what runs. */
 export function flag(argv: string[], name: string): string | undefined {
+  const inline = argv.find((a) => a.startsWith(`--${name}=`));
   const i = argv.indexOf(`--${name}`);
-  return i >= 0 ? argv[i + 1] : undefined;
+  if (inline === undefined && i < 0) return undefined;
+  const value = inline?.slice(name.length + 3) ?? argv[i + 1];
+  if (!value || value.startsWith('--')) throw new Error(`--${name} needs a value`);
+  return value;
 }
+
+export const withoutFlag = (argv: string[], name: string) =>
+  argv.filter((a, i) => a !== `--${name}` && !a.startsWith(`--${name}=`) && argv[i - 1] !== `--${name}`);

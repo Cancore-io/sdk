@@ -321,6 +321,18 @@ describe('start', () => {
     expect(getState().locked).toBe(true);
   });
 
+  it('BUG-1952 without a clients group (--dev) the agent socket is 0600, not open to the primary group', async () => {
+    const { deps } = fakeDeps([]);
+    const config = { ...DEFAULTS, clientsGroup: undefined as never, agentSocket: join(dir, 'bot.sock'), ownerSocket: join(dir, 'owner.sock') };
+    const stop = await start(config, deps);
+    try {
+      expect(statSync(config.agentSocket).mode & 0o777).toBe(0o600);
+      expect(statSync(config.ownerSocket).mode & 0o777).toBe(0o600);
+    } finally {
+      await stop();
+    }
+  });
+
   it('BUG-1930: a second stop (SIGTERM then SIGINT) is the same stop and closes the audit log once', async () => {
     const { deps } = fakeDeps([]);
     const config = { ...DEFAULTS, clientsGroup: undefined as never, agentSocket: join(dir, 'bot.sock'), ownerSocket: join(dir, 'owner.sock') };

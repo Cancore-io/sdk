@@ -983,7 +983,7 @@ export async function start(config: BotConfig, deps: Deps): Promise<() => Promis
     const { lastAuditSeq: _seq, lastAuditHash: _hash, ...rest } = state;
     await deps.state.save(intact ? { ...state, locked: true } : { ...rest, locked: true, paused: true, pauseReason: 'audit log truncated or broken' });
     servers.push(await listen(config.ownerSocket, (r) => dispatcher.handle(r, { owner: true }), { mode: 0o600 }));
-    servers.push(await listen(config.agentSocket, (r) => dispatcher.handle(r, { owner: false }), { mode: 0o660, group: config.clientsGroup, maxConnections: 32 }));
+    servers.push(await listen(config.agentSocket, (r) => dispatcher.handle(r, { owner: false }), { mode: config.clientsGroup ? 0o660 : 0o600, group: config.clientsGroup, maxConnections: 32 }));
   } catch (error) {
     try { await Promise.all(servers.map((server) => server.close())); }
     finally { await deps.audit.close(); }

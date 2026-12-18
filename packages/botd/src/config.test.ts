@@ -1,7 +1,7 @@
 import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { DEFAULTS, loadConfig } from './config';
+import { DEFAULTS, flag, loadConfig, withoutFlag } from './config';
 
 const file = (body: unknown) => {
   const path = join(mkdtempSync(join(tmpdir(), 'botd-config-')), 'config.json');
@@ -38,5 +38,24 @@ describe('loadConfig', () => {
     const link = `${path}.link`;
     symlinkSync(path, link);
     expect(() => loadConfig(link)).toThrow();
+  });
+});
+
+describe('BUG-1952 flag', () => {
+  it('reads --name value and --name=value, and an absent flag as undefined', () => {
+    expect(flag(['init', '--import-key', '/k'], 'import-key')).toBe('/k');
+    expect(flag(['init', '--import-key=/k'], 'import-key')).toBe('/k');
+    expect(flag(['init', '--import'], 'import-key')).toBeUndefined();
+  });
+
+  it('refuses a flag given without a value instead of reading it as absent', () => {
+    expect(() => flag(['init', '--import-key'], 'import-key')).toThrow('--import-key needs a value');
+    expect(() => flag(['init', '--import-key='], 'import-key')).toThrow('--import-key needs a value');
+    expect(() => flag(['init', '--import-key', '--config', '/c'], 'import-key')).toThrow('--import-key needs a value');
+  });
+
+  it('withoutFlag drops both spellings with their value', () => {
+    expect(withoutFlag(['--config', '/c', 'status'], 'config')).toEqual(['status']);
+    expect(withoutFlag(['--config=/c', 'status'], 'config')).toEqual(['status']);
   });
 });

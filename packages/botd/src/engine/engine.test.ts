@@ -287,3 +287,34 @@ describe('engine.cancel (CAN-2826)', () => {
   });
 });
 
+describe('BUG-1952 engine reference and USD prices', () => {
+  it('a pair listed both ways keeps its own rate, and an inverse that floors to zero is not a reference', async () => {
+    const pairs = [
+      { id: 'a', sourceToken: 'CC', targetToken: 'USDCx', marketRate: '0.15' },
+      { id: 'b', sourceToken: 'USDCx', targetToken: 'CC', marketRate: '6.6666666667' },
+      { id: 'c', sourceToken: 'CBTC', targetToken: 'CC', marketRate: '20000000000' },
+    ];
+    const e = await engineOver({ swap: { pairs: async () => pairs } });
+    const prices = await e.referencePrices();
+    expect(prices).toMatchObject({ 'CC/USDCx': '0.15', 'USDCx/CC': '6.6666666667', 'CBTC/CC': '20000000000' });
+    expect(prices).not.toHaveProperty(['CC/CBTC']);
+  });
+
+  it('of several pairs quoting one source token in USD takes the highest, in any order', async () => {
+    const pairs = [
+      { id: 'a', sourceToken: 'CC', targetToken: 'USDCx', marketRate: '0.15', sourcePriceUsd: '0.16' },
+      { id: 'b', sourceToken: 'CC', targetToken: 'CBTC', marketRate: '0.0000015', sourcePriceUsd: '0.15' },
+    ];
+    expect((await (await engineOver({ swap: { pairs: async () => pairs } })).usdPrices()).CC).toBe('0.16');
+    expect((await (await engineOver({ swap: { pairs: async () => [...pairs].reverse() } })).usdPrices()).CC).toBe('0.16');
+  });
+
+  it('a highest derived price past the 20 integer digits the gate reads leaves the token unpriced, not priced lower', async () => {
+    const pairs = [
+      { id: 'a', sourceToken: 'CC', targetToken: 'X', marketRate: '0.0000000001', sourcePriceUsd: '99999999999' },
+      { id: 'b', sourceToken: 'USDCx', targetToken: 'X', marketRate: '1', sourcePriceUsd: '1' },
+    ];
+    const e = await engineOver({ swap: { pairs: async () => pairs } });
+    expect(await e.usdPrices()).toEqual({ CC: '99999999999', USDCx: '1' });
+  });
+});

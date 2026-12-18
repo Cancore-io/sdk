@@ -183,3 +183,17 @@ describe('audit log', () => {
     expect(Date.now() - t0).toBeLessThan(5000);
   });
 });
+
+describe('BUG-1952 a valid JSON line that is not an entry', () => {
+  test.each(['null', '42', '[]', '{}'])('verify reports %s as the break, not a TypeError', async (line) => {
+    await seed(1);
+    fs.appendFileSync(file, `${line}\n`);
+    expect(await verifyAuditFile(file)).toEqual({ ok: false, brokenAt: 1 });
+  });
+
+  test.each(['null', '{}', '{"seq":"1","hash":"x"}'])('open refuses %s as the last line instead of chaining from it', async (line) => {
+    await seed(1);
+    fs.appendFileSync(file, `${line}\n`);
+    await expect(openAuditLog(file)).rejects.toThrow(/the last line is not an entry/);
+  });
+});
