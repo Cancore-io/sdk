@@ -1,10 +1,10 @@
 import type { Hex } from '@cancore/contracts';
-import { canonicalDecimal, checkHoldingsTransfer, checkRegistryAccept, isOwnParty } from './checks';
+import { canonicalDecimal, checkHoldingsTransfer, checkRegistryAccept, checkTransferExercise, isOwnParty } from './checks';
 import { CANTON_TRANSFER_FACTORIES } from './factories';
 import { NODE_KEY, OTHER_KEY, party } from './fixtures';
 import { CantonRefusal } from './legs';
 import type { PreparedOf } from './operations';
-import type { CantonTransaction, DamlValue, TransactionNode } from './transaction';
+import type { CantonTransaction, DamlValue, ExerciseNode, TransactionNode } from './transaction';
 
 const KEY = `0x${NODE_KEY}` as Hex;
 const ME = party();
@@ -91,6 +91,21 @@ describe('registry.accept', () => {
   ])('%s: refused', (_name, run, detail) => refused(run, detail));
 });
 
+describe('BUG-1936: a node id named after an Object.prototype key is a missing node, refused as a CantonRefusal', () => {
+  const summary = { fillerId: 'cancore-dev-1', party: ME, operator: OPERATOR, proposalCid: 'aa'.repeat(34) };
+  const prepared = { summary } as unknown as PreparedOf<'registry.accept'>;
+  const check = checkRegistryAccept({ fillerId: 'cancore-dev-1', publicKey: KEY });
+  const accept = (children: string[]): TransactionNode => ({
+    nodeId: '0', kind: 'exercise', contractId: summary.proposalCid, packageName: 'cancore-intent', templateId: `${PKG}:Intent.FillerRegistry:FillerRegistryEntryProposal`,
+    choice: 'FillerRegistryEntryProposal_Accept', chosenValue: v.record({}), actingParties: [ME], signatories: [OPERATOR], stakeholders: [OPERATOR, ME], consuming: true, children,
+  });
+  const PROTOTYPE_KEYS = ['toString', '__proto__', 'constructor', 'valueOf'];
+
+  test.each(PROTOTYPE_KEYS)('a root %s', (id) => refused(() => check(prepared, [{ ...tx([accept([])]), roots: [id] }]), /the root is not an exercise/));
+
+  test.each(PROTOTYPE_KEYS)('a child %s', (id) => refused(() => check(prepared, [tx([accept([id])])]), new RegExp(`node ${id} is not in the transaction`)));
+});
+
 describe('holdings.transfer', () => {
   const params = { asset: { admin: 'registrar::1220aa', id: 'CNRX' }, amount: '25', toParty: RECEIVER };
   const executeBefore = String(NOW / 1000 + 600);
@@ -142,6 +157,16 @@ describe('holdings.transfer', () => {
     ['another executeBefore', () => check(prepared(), [honest({ arg: transferArg({ executeBefore: v.time(1n) }) })]), /executeBefore is not/],
     ['a factory not pinned for the admin', () => check(prepared(), [honest({ children: [holding('1', ME)] })]), /not a pinned factory/],
   ])('%s: refused', (_name, run, detail) => refused(run, detail));
+
+  test.each(['1e12', '0x10', '', ' 1790000000'])('BUG-1940: an executeBefore %p that is not unix seconds is a refusal, not a SyntaxError', (stated) => {
+    refused(() => check(prepared({ ...summary, executeBefore: stated }), [honest()]), /executeBefore is not unix seconds/);
+  });
+
+  test('BUG-1940: checkTransferExercise refuses an executeBefore that is not unix seconds, whoever calls it', () => {
+    const tx = honest();
+    const root = tx.nodes[tx.roots[0]!] as ExerciseNode;
+    refused(() => checkTransferExercise(tx, root, { sender: ME, asked: params, stated: ['h1', 'h2'], executeBefore: '1e12', factories: CANTON_TRANSFER_FACTORIES }), /executeBefore is not unix seconds/);
+  });
 
   test('an executeBefore already passed is refused', () => {
     const past = String(NOW / 1000 - 1);

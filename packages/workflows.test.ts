@@ -366,3 +366,21 @@ describe('BUG-1639 npm publication plan', () => {
     });
   });
 });
+
+describe('BUG-1949 CI steps stop where their input failed', () => {
+  test('test-dispatch runs Integration tests and Summary only after a successful build', () => {
+    const text = read('test-dispatch.yml');
+    expect(text).toMatch(/- id: build\n\s+run: npm run build\n/);
+    for (const step of ['Integration tests', 'Summary']) {
+      const cond = new RegExp(`- name: ${step}[^\\n]*\\n\\s+if: ([^\\n]*)`).exec(text)?.[1];
+      expect(cond).toContain("steps.build.outcome == 'success'");
+    }
+  });
+
+  test('botd-systemd names its privileged container per run and always removes it', () => {
+    const job = read('ci.yml').split('\n  botd-systemd:\n')[1]?.split(/\n  [A-Za-z0-9_-]+:\n/)[0] ?? '';
+    expect(job).toContain('BOTD_CTR: botd-systemd-${{ github.run_id }}-${{ github.run_attempt }}');
+    expect(job).not.toMatch(/--name botd-systemd\b/);
+    expect(job).toMatch(/if: always\(\)\n\s+run: docker rm -f "\$BOTD_CTR"/);
+  });
+});

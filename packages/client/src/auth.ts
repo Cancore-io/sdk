@@ -87,7 +87,7 @@ type PollAnswer =
   | { status: 'pending' }
   | { status: 'denied' }
   | { status: 'granted'; token: string }
-  | { status: 'slow_down'; retryAfter?: unknown };
+  | { status: 'slow_down'; retryAfterMs?: number };
 
 const SPEND_SCOPES = ['orders:write', 'pool:trade'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -139,6 +139,7 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
   const http = createHttp(options);
   const start = await http.post<DeviceStart>('/auth/device/authorize', { appName, scopes, ...(limits ? { limits } : {}) });
   const initialIntervalMs = (start.interval > 0 ? start.interval : 5) * 1000;
+  const expiresAtMs = Date.now() + start.expiresIn * 1000;
 
   async function poll(): Promise<PollAnswer> {
     try {
@@ -148,7 +149,7 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
       // Unknown, expired and already collected are one answer on purpose.
       if (err.status === 404) throw new GrantExpiredError();
       // The API sends no RFC 8628 `slow_down` body; a 429 is the only way it asks for one.
-      if (err.status === 429) return { status: 'slow_down', retryAfter: (err.body as { retryAfter?: unknown } | undefined)?.retryAfter };
+      if (err.status === 429) return { status: 'slow_down', retryAfterMs: err.retryAfterMs };
       throw err;
     }
   }
@@ -156,7 +157,7 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
   return {
     userCode: start.userCode,
     verificationUri: appUrl && start.verificationUri.startsWith('/') ? `${appUrl.replace(/\/+$/, '')}${start.verificationUri}` : start.verificationUri,
-    expiresAt: new Date(Date.now() + start.expiresIn * 1000),
+    expiresAt: new Date(expiresAtMs),
 
     async wait({ signal, sleep } = {}) {
       let intervalMs = initialIntervalMs;
@@ -177,7 +178,8 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
           case 'slow_down':
             // RFC 8628 §3.5: five seconds more, for the rest of this wait.
             intervalMs += 5000;
-            delayMs = Math.max(intervalMs, positive(answer.retryAfter) ? answer.retryAfter * 1000 : 0);
+            // Retry-After is capped at the grant's expiry (past 2^31-1 ms a timer fires at once); the interval is the floor.
+            delayMs = Math.max(intervalMs, Math.min(answer.retryAfterMs ?? 0, Math.max(0, expiresAtMs - Date.now()) || 0));
             break;
           default:
             throw new Error(`POST /auth/device/token answered an unknown status: ${JSON.stringify(answer)}`);
@@ -198,11 +200,12 @@ function pause(ms: number, signal?: AbortSignal, sleep?: (ms: number) => Promise
     };
     if (signal?.aborted) return onAbort();
     signal?.addEventListener('abort', onAbort, { once: true });
-    const done = () => {
+    const settle = (finish: () => void) => {
       signal?.removeEventListener('abort', onAbort);
-      resolve();
+      finish();
     };
-    if (sleep) sleep(ms).then(done, reject);
+    const done = () => settle(resolve);
+    if (sleep) Promise.resolve().then(() => sleep(ms)).then(done, (err: unknown) => settle(() => reject(err)));
     else timer = setTimeout(done, ms);
   });
 }

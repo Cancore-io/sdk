@@ -136,6 +136,73 @@ live('CAN-2776: a block the answering node does not have yet, on anvil', () => {
     expect(sleeps).toEqual([]);
   });
 
+  test('BUG-1937-01: the node lacks the block and the spare endpoint is down: the read still waits and reads anvil’s value', async () => {
+    const { rpc, state } = lagging(anvil, { label: 'lb', behind: 1n, misses: 2 });
+    const down = { ...httpRpc('http://127.0.0.1:9'), label: 'down' };
+    const expected = BigInt(await anvil.request<string>({ method: 'eth_getBalance', params: [HOLDER, 'latest'] }));
+    await expect(client([rpc, down]).balance(HOLDER, { confirmations: 1 })).resolves.toBe(expected);
+    expect(state.missed).toBe(2);
+    expect(sleeps).toEqual([50, 100]);
+  });
+
+  test('BUG-1937-02: the node lacks the block and the spare endpoint serves another chain: the read still waits and reads anvil’s value', async () => {
+    const { rpc, state } = lagging(anvil, { label: 'lb', behind: 1n, misses: 2 });
+    const otherChain: EvmRpc = {
+      label: 'other-chain',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_chainId' ? Promise.resolve('0x1' as T) : anvil.request<T>(req)),
+    };
+    const expected = BigInt(await anvil.request<string>({ method: 'eth_getBalance', params: [HOLDER, 'latest'] }));
+    await expect(client([rpc, otherChain]).balance(HOLDER, { confirmations: 1 })).resolves.toBe(expected);
+    expect(state.missed).toBe(2);
+    expect(sleeps).toEqual([50, 100]);
+  });
+
+  test('BUG-1937-03: the node lacks the block and the spare endpoint, checked while up, goes down: the read still waits and reads anvil’s value', async () => {
+    const { rpc, state } = lagging(anvil, { label: 'lb', behind: 1n, misses: 2 });
+    let up = true;
+    const dying: EvmRpc = {
+      label: 'dying',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (up ? anvil.request<T>(req) : Promise.reject(new TypeError('fetch failed'))),
+    };
+    const c = client([rpc, dying]);
+    await c.head();
+    up = false;
+    const expected = BigInt(await anvil.request<string>({ method: 'eth_getBalance', params: [HOLDER, 'latest'] }));
+    await expect(c.balance(HOLDER, { confirmations: 1 })).resolves.toBe(expected);
+    expect(state.missed).toBe(2);
+    expect(sleeps).toEqual([50, 100]);
+  });
+
+  test('BUG-1937-04: the node answers logs that are not a list and the spare endpoint is down: malformed, not unavailable', async () => {
+    const garbled: EvmRpc = {
+      label: 'garbled',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_getLogs' ? Promise.resolve('not a list' as T) : anvil.request<T>(req)),
+    };
+    const down = { ...httpRpc('http://127.0.0.1:9'), label: 'down' };
+    const head = BigInt(await anvil.request<string>({ method: 'eth_blockNumber', params: [] }));
+    const error = await client([garbled, down]).logs({ address: HOLDER, topics: [] }, head, head).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: 'malformed' });
+    expect(sleeps).toEqual([]);
+  });
+
+  test('BUG-1937-06: the node lacks the block and the spare endpoint answers logs that are not a list: not a missing block, no waiting', async () => {
+    const { rpc } = lagging(anvil, { label: 'lb', behind: 1n, misses: 1_000 });
+    const garbled: EvmRpc = {
+      label: 'garbled',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_getLogs' ? Promise.resolve('not a list' as T) : anvil.request<T>(req)),
+    };
+    const head = BigInt(await anvil.request<string>({ method: 'eth_blockNumber', params: [] }));
+    const error = await client([rpc, garbled]).logs({ address: HOLDER, topics: [] }, head, head).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: 'unavailable', blockMissing: false });
+    expect(sleeps).toEqual([]);
+  });
+
   test('BUG-1879-08: a read pinned to a block hash anvil does not know: anvil\'s own answer is taken as a missing block and retried', async () => {
     const unknownHash = `0x${'5a'.repeat(32)}` as Hex;
     const raw = await anvil.request({ method: 'eth_getBalance', params: [HOLDER, { blockHash: unknownHash, requireCanonical: true }] }).then(

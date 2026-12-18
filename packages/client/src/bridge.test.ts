@@ -52,6 +52,32 @@ test('registerDeposit sends the hash lowercase, as the chain recorder stores it'
   expect(calls[0]?.body).toEqual({ amount: '25', evmTxHash: `0x${'ab'.repeat(32)}`, sourceChainId: '1' });
 });
 
+describe('BUG-1943 every route that names a deposit sends its hash lowercase', () => {
+  const MIXED = `0x${'Ab'.repeat(32)}`;
+  const LOWER = `0x${'ab'.repeat(32)}`;
+
+  test('mint, prepareInteractive, buildLoopCommand, reportLoopResult and executeLoop (its command, report and result) match the row registerDeposit wrote', async () => {
+    const { calls, client } = fakeApi({ submissionKey: 'sk', preparedTransactionHash: 'aGFzaA==', ...COMMAND });
+
+    await client.mint({ evmTxHash: MIXED, sourceChainId: '1' });
+    await client.prepareInteractive({ operation: 'mint', amount: '25', evmTxHash: MIXED, sourceChainId: '1' });
+    await client.reportLoopResult({ operationType: 'bridgeMint', success: true, evmTxHash: MIXED });
+    const reported = await client.executeLoop(
+      { operationType: 'bridgeMint', params: { agreementCid: '00ag', evmTxHash: MIXED } },
+      async () => ({ update_id: 'u1' }),
+    );
+    await client.buildLoopCommand({ operationType: 'bridgeMint', params: { agreementCid: '00ag', evmTxHash: MIXED } });
+
+    expect(calls[0]?.body).toEqual({ evmTxHash: LOWER, sourceChainId: '1' });
+    expect(calls[1]?.body).toEqual({ operationType: 'bridgeMint', params: { amount: '25', evmTxHash: LOWER, sourceChainId: '1' } });
+    expect(calls[2]?.body).toEqual({ operationType: 'bridgeMint', success: true, evmTxHash: LOWER });
+    expect(calls[3]?.body).toEqual({ operationType: 'bridgeMint', params: { agreementCid: '00ag', evmTxHash: LOWER } });
+    expect(calls[4]?.body).toEqual({ operationType: 'bridgeMint', success: true, transactionId: 'u1', evmTxHash: LOWER });
+    expect(reported.evmTxHash).toBe(LOWER);
+    expect(calls[5]?.body).toEqual(calls[3]?.body);
+  });
+});
+
 // The self-custody path is the reason the client exists next to the direct
 // routes: the hash goes OUT to a signer the client never sees, and only the
 // signature comes back in. The signer here proves that is the only exchange.

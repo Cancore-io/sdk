@@ -199,6 +199,8 @@ function isMissingBlock(error: unknown): boolean {
   return rpcCodes(error).includes(ANVIL_RESOURCE_NOT_FOUND) && /resource not found/i.test(text);
 }
 
+type FailureCounts = { missing: number; malformed: number; unverified: number };
+
 export class ChainClient {
   readonly chain: EvmChainId;
   private readonly endpoints: Endpoint[];
@@ -223,8 +225,8 @@ export class ChainClient {
   /**
    * `request`, where an answer `has` refuses (a `null` block) counts as this
    * endpoint lacking the block: the next endpoint is asked. When every
-   * endpoint failed and each failure was a missing block, the error is
-   * `unavailable` with `blockMissing`.
+   * endpoint failed, one of them lacked the block and none answered
+   * malformed, the error is `unavailable` with `blockMissing`.
    */
   private ask<T>(method: string, params: readonly unknown[], has?: (result: T) => boolean): Promise<T> {
     return this.onEndpoint(method, async (rpc) => {
@@ -237,9 +239,12 @@ export class ChainClient {
   private async onEndpoint<T>(method: string, read: (rpc: EvmRpc) => Promise<T | typeof NO_BLOCK>): Promise<T> {
     const ordered = [...this.endpoints.filter((e) => !e.lagging), ...this.endpoints.filter((e) => e.lagging)];
     const errors: string[] = [];
-    const counts = { missing: 0, malformed: 0 };
+    const counts: FailureCounts = { missing: 0, malformed: 0, unverified: 0 };
     for (const endpoint of ordered) {
-      if (!(await this.verified(endpoint, errors))) continue;
+      if (!(await this.verified(endpoint, errors))) {
+        counts.unverified += 1;
+        continue;
+      }
       try {
         const result = await read(endpoint.rpc);
         if (result !== NO_BLOCK) return result;
@@ -254,7 +259,7 @@ export class ChainClient {
   }
 
   /** Records one endpoint's failure; a revert is the chain's answer and is thrown at once. */
-  private endpointFailed(method: string, label: string, error: unknown, errors: string[], counts: { missing: number; malformed: number }): void {
+  private endpointFailed(method: string, label: string, error: unknown, errors: string[], counts: FailureCounts): void {
     if (isRevert(error)) throw new ChainReadError(this.chain, 'reverted', `${method} reverted: ${describeError(error)}`, { cause: error });
     if (isMissingBlock(error)) counts.missing += 1;
     if (error instanceof ChainReadError && error.reason === 'malformed') counts.malformed += 1;
@@ -262,12 +267,18 @@ export class ChainClient {
     this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: label, method, error: describeError(error) });
   }
 
-  /** Every endpoint failed: `malformed` or a missing block when each failure was one, else `exhausted`. */
-  private failedOnEvery(method: string, errors: string[], counts: { missing: number; malformed: number }): ChainReadError {
-    if (counts.malformed > 0 && counts.malformed === errors.length) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint answered malformed (${errors.join('; ')})`);
+  /**
+   * Every endpoint failed: `malformed` when every endpoint that passed the
+   * chain check (this time or before) answered so; a missing block when one of them lacked the block
+   * and none answered malformed (a spare that is down is no proof the block is
+   * not coming: the bounded retry is cheaper than a declined fill); else `exhausted`.
+   */
+  private failedOnEvery(method: string, errors: string[], counts: FailureCounts): ChainReadError {
+    const onChain = errors.length - counts.unverified;
+    if (counts.malformed > 0 && counts.malformed === onChain) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint on this chain answered malformed (${errors.join('; ')})`);
     const error = this.exhausted(method, errors);
-    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === errors.length) {
-      return new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
+    if (error.reason === 'unavailable' && counts.missing > 0 && counts.malformed === 0) {
+      return new ChainReadError(this.chain, 'unavailable', `${method}: an endpoint lacks the block and none answered (${errors.join('; ')})`, { blockMissing: true });
     }
     return error;
   }

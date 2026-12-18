@@ -240,6 +240,22 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
   });
 
+  test('TC-SDK-BUG-1911-04: another replica claims between the read and the claim → looked at again when its lease ends, taken over', async () => {
+    const h = harness({ script: ['closed-at-prepare'] });
+    await h.seed(h.ticket);
+    const withOrder = h.store.withOrder.bind(h.store);
+    let calls = 0;
+    h.store.withOrder = (async (hash: Hex, fn: Parameters<typeof withOrder>[1]) => {
+      if (++calls === 2) await withOrder(hash, (tx) => tx.putFill(dead(START + 10_000)));
+      return withOrder(hash, fn);
+    }) as typeof h.store.withOrder;
+    await expect(h.run()).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('another replica') });
+    expect(h.calls).toHaveLength(0);
+    await h.advance(10_001);
+    expect(h.calls).toHaveLength(1);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
+  });
+
   test('TC-SDK-1867-47: its lease expired and no time is left → sent, not pending forever', async () => {
     const h = harness({ validUntilSec: START / 1000 + 10, script: [] });
     await h.seed(h.ticket);
@@ -279,6 +295,35 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     return w;
   }
   const outcomeUnknown = (h: ReturnType<typeof harness>) => h.events.events.filter((e) => e.type === 'stage' && e.stage === 'fill.sent' && e.detail?.outcome === 'unknown');
+
+  test('TC-SDK-BUG-1911-12: the claim CAS is lost and its commit answers after the other lease ended → delivered again once this delivery returns, taken over', async () => {
+    const h = harness({ script: ['closed-at-prepare'] });
+    await h.seed(receipted(h));
+    const { executor } = wired(h);
+    const withOrder = h.store.withOrder.bind(h.store);
+    let calls = 0;
+    let commit!: () => void;
+    const committed = new Promise<void>((resolve) => (commit = resolve));
+    h.store.withOrder = (async (hash: Hex, fn: Parameters<typeof withOrder>[1]) => {
+      if (++calls !== 3) return withOrder(hash, fn); // 1: the ticket, 2: the fill read, 3: the claim CAS
+      await withOrder(hash, (tx) => tx.putFill(dead(START + 10_000)));
+      const result = await withOrder(hash, fn);
+      await committed; // the COMMIT of the lost CAS answers late
+      return result;
+    }) as typeof h.store.withOrder;
+    const first = executor.deliver(ORDER_HASH, 0);
+    await flush();
+    expect(calls).toBe(3);
+    h.clock.advance(10_001); // the takeover wake-up fires while this delivery still waits on its commit
+    await flush();
+    expect(h.calls).toHaveLength(0);
+    commit();
+    await expect(first).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('another replica') });
+    await flush();
+    expect(h.calls).toHaveLength(1);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
+    executor.stop();
+  });
 
   test('TC-SDK-BUG-1610-01: it signed, and ticket.expired came before the restart → resume closes it sent, outcome unknown, never prepared again; the settlement takes it up', async () => {
     const h = harness({ script: ['commit'] });

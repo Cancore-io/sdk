@@ -64,8 +64,10 @@ stand can move its RPC endpoint without your build changing.
 The owner can revoke a grant from their wallet at any moment; every later call then fails with
 `4900`.
 
-`runConnectCeremony({ host, appName, scopes, win })` runs only the ceremony, if you want to
-obtain a grant without constructing a provider.
+`runConnectCeremony({ host, appName, scopes, win, signal })` runs only the ceremony, if you want to
+obtain a grant without constructing a provider. Aborting `signal` closes the consent window and
+rejects with `4900`; the provider does the same on `close()` and `disconnect`. A second `connect`
+while the window is open waits for that same ceremony.
 
 ## Methods
 

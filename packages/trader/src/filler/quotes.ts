@@ -26,11 +26,11 @@
  * the firm price until its `validUntil` (T-4).
  */
 import {
-  cantonNetworkOfDestination,
   FILLER_PROTOCOL_DOMAIN,
   FILLER_QUOTE_TYPES,
   hashTypedData,
   fillerIdHash,
+  isCantonOriginId,
   requestIdHash,
   type DecString,
   type Hex,
@@ -41,7 +41,7 @@ import {
   type QuoteRequest,
   type TypedDataInput,
 } from '@cancore/contracts';
-import { isEvmChainId, type EvmChainId } from './chains';
+import { isCantonChainId, isEvmChainId, type EvmChainId } from './chains';
 import type { EventSink, FillerStage } from './events';
 import { cantonFillerPayout, evmFillerPayout } from './payout';
 import { reconfirmOutcome, type ReconfirmDecision } from './price-moved';
@@ -51,6 +51,7 @@ import { QuoteTimings } from './quote-timings';
 import type { Clock, Logger } from './runtime';
 import { signTypedDataChecked, type FillSigner, type QuoteSigner } from './signer';
 import type { FillerStore, StoredQuote } from './store';
+import { CANTON_ORIGIN_FLOOR, chainsOf, type OrderChains } from './tickets/terms';
 
 export { cantonFillerPayout, evmFillerPayout };
 
@@ -157,16 +158,37 @@ export const DEFAULT_RECONFIRM_MARGIN_S = 30;
 /** Reconciliation after a login looks this far back. */
 export const DEFAULT_RECONCILE_LOOKBACK_MS = 15 * 60_000;
 
-/** Lower bound of the Canton origin ids (`CANTON_ORIGIN_ID` = 2⁶³ + n, protocol §3.8). */
-const CANTON_ORIGIN_FLOOR = 1n << 63n;
 const DEC = /^(0|[1-9][0-9]*)$/;
 
 const decimal = (value: unknown): bigint | undefined => (typeof value === 'string' && DEC.test(value) ? BigInt(value) : undefined);
 const millis = (value: unknown): number | undefined => (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
 
+function wellFormedRequestId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    requestIdHash(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const isRouteChain = (chain: string): boolean => isEvmChainId(chain) || isCantonChainId(chain);
+const isOrderOrigin = (origin: bigint): boolean => (origin > 0n && origin < CANTON_ORIGIN_FLOOR) || isCantonOriginId(origin);
+
 function uintOf(value: unknown, bound: bigint): bigint | undefined {
   const n = typeof value === 'bigint' ? value : decimal(value);
   return n !== undefined && n >= 0n && n < bound ? n : undefined;
+}
+
+/** The amounts and chains of a reconfirmed order; undefined when a field is malformed or no chain is its destination. */
+function reconfirmTerms(order: OrderJson): { minReceived: bigint; total: bigint; feeBps: bigint; chains: OrderChains } | undefined {
+  const minReceived = uintOf(order.minReceived, UINT256);
+  const total = uintOf(order.inputAmount, UINT256);
+  const feeBps = uintOf(order.feeBps, 65536n);
+  const chains = chainsOf(order);
+  if (minReceived === undefined || minReceived === 0n || total === undefined || feeBps === undefined || !chains || !isOrderOrigin(chains.origin)) return undefined;
+  return chains.canton || chains.destination ? { minReceived, total, feeBps, chains } : undefined;
 }
 
 export interface ReconcileReport {
@@ -298,7 +320,7 @@ export class QuoteDesk {
     const replyBy = millis(reconfirm.replyBy);
     const ticketTtl = millis(reconfirm.ticketTtl);
     const orderHash = typeof reconfirm.orderHash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(reconfirm.orderHash) ? (reconfirm.orderHash.toLowerCase() as Hex) : undefined;
-    const requestId = typeof reconfirm.requestId === 'string' ? reconfirm.requestId : undefined;
+    const requestId = wellFormedRequestId(reconfirm.requestId) ? reconfirm.requestId : undefined;
     if (replyBy === undefined || ticketTtl === undefined || !orderHash || !requestId) {
       this.options.logger.warn('quotes: malformed quote.reconfirm ignored');
       return { skipped: 'malformed' };
@@ -311,23 +333,19 @@ export class QuoteDesk {
     };
 
     const order = reconfirm.order as OrderJson | undefined;
-    const minReceived = decimal(order?.minReceived);
-    const amountOut = decimal(reconfirm.amountOut);
-    const total = decimal(order?.inputAmount);
-    const feeBps = uintOf(order?.feeBps, 65536n);
-    const origin = decimal(order?.originChainId);
-    if (!order || minReceived === undefined || amountOut === undefined || total === undefined || origin === undefined || feeBps === undefined) {
-      return decline('malformed');
-    }
     // FS-14: only the filler the user picked is asked; another filler's order gets no answer at all.
-    if (typeof order.fillerId !== 'string' || order.fillerId.toLowerCase() !== fillerIdHash(this.options.fillerId)) {
+    if (order && (typeof order.fillerId !== 'string' || order.fillerId.toLowerCase() !== fillerIdHash(this.options.fillerId))) {
       this.options.logger.warn('quotes: quote.reconfirm for an order of another filler ignored', { orderHash });
       return { skipped: 'not-ours' };
     }
+    const terms = order ? reconfirmTerms(order) : undefined;
+    const amountOut = decimal(reconfirm.amountOut);
+    if (!terms || amountOut === undefined) return decline('malformed');
+    const { minReceived, total, feeBps, chains } = terms;
     if (amountOut !== minReceived) return decline('price-changed');
     // T-12: a Canton source pays by the ledger formula, never the EVM one.
-    const payoutOf = origin >= CANTON_ORIGIN_FLOOR ? cantonFillerPayout : evmFillerPayout;
-    if (!this.fillerForOrder(origin, order.destination)) return decline('no-fill-key');
+    const payoutOf = chains.origin >= CANTON_ORIGIN_FLOOR ? cantonFillerPayout : evmFillerPayout;
+    if (!this.fillerForOrder(chains)) return decline('no-fill-key');
     if ((await this.options.store.getOverrides()).paused) return decline('paused');
 
     const answer = await this.askHook(reconfirm, orderHash, payoutOf(total, Number(feeBps)), total);
@@ -404,38 +422,32 @@ export class QuoteDesk {
   private parseRequest(
     request: QuoteRequest,
   ): { total: bigint; windowCloseAt: number; quoteTtlMs: number; payoutOf: (total: bigint, feeBps: number) => bigint } | QuoteSkipReason {
-    try {
-      requestIdHash(request.requestId);
-    } catch {
-      return 'malformed';
-    }
-    const total = decimal(request.inputAmount);
+    if (!wellFormedRequestId(request.requestId)) return 'malformed';
+    const total = uintOf(request.inputAmount, UINT256);
     const windowCloseAt = millis(request.windowCloseAt);
     const quoteTtlMs = millis(request.quoteTtlMs);
     const route = request.route as { src?: unknown; dst?: unknown } | undefined;
     if (total === undefined || windowCloseAt === undefined || quoteTtlMs === undefined || typeof route?.src !== 'string' || typeof route.dst !== 'string') return 'malformed';
     if (!Number.isSafeInteger(request.feeBps) || request.feeBps < 0 || request.feeBps > 0xffff) return 'malformed';
-    const cantonSource = route.src.startsWith('canton:');
-    if (!cantonSource && !isEvmChainId(route.src)) return 'malformed';
+    if (!isRouteChain(route.src) || !isRouteChain(route.dst)) return 'malformed';
+    const cantonSource = isCantonChainId(route.src);
     // No quote without a key to act on the order: the fill key of an EVM
     // destination; for a Canton destination, the one of the (EVM) source, which settles.
     // Any EVM source settles, so it needs its own fill key on an EVM destination too (BUG-1902).
     const keyed = [route.dst, route.src].filter(isEvmChainId);
-    if (!this.options.cantonEnabled && (cantonSource || route.dst.startsWith('canton:'))) return 'no-fill-key';
+    if (!this.options.cantonEnabled && (cantonSource || isCantonChainId(route.dst))) return 'no-fill-key';
     if (keyed.length === 0 || keyed.some((chain) => !this.options.fillSigners[chain])) return 'no-fill-key';
     // T-12: a Canton source pays by the ledger formula, never the EVM one.
     const payoutOf = cantonSource ? cantonFillerPayout : evmFillerPayout;
     return { total, windowCloseAt, quoteTtlMs, payoutOf };
   }
 
-  /** The fill key's address for an opened EVM-source order: by `destination` (`bytes32(chainId)` for EVM, §3.7); undefined without a fill key on an EVM source, which settles. */
-  private fillerForOrder(origin: bigint, destination: unknown): Hex | undefined {
-    const canton = typeof destination === 'string' && cantonNetworkOfDestination(destination as Hex);
-    if (!this.options.cantonEnabled && (origin >= CANTON_ORIGIN_FLOOR || canton)) return undefined;
-    const dst = typeof destination === 'string' && /^0x[0-9a-fA-F]{64}$/.test(destination) ? BigInt(destination) : undefined;
-    const chain: EvmChainId = !canton && dst !== undefined && dst > 0n && dst < CANTON_ORIGIN_FLOOR ? `eip155:${dst}` : `eip155:${origin}`;
-    if (origin > 0n && origin < CANTON_ORIGIN_FLOOR && !this.options.fillSigners[`eip155:${origin}`]) return undefined;
-    return this.options.fillSigners[chain]?.address.toLowerCase() as Hex | undefined;
+  /** The fill key's address for an opened order: of its EVM destination, or, for a Canton destination, of its EVM source, which settles (§3.7); undefined without a fill key on an EVM source. */
+  private fillerForOrder(chains: OrderChains): Hex | undefined {
+    if (!this.options.cantonEnabled && (chains.canton || chains.origin >= CANTON_ORIGIN_FLOOR)) return undefined;
+    if (chains.source && !this.options.fillSigners[chains.source]) return undefined;
+    const chain = chains.destination ?? chains.source;
+    return chain ? (this.options.fillSigners[chain]?.address.toLowerCase() as Hex | undefined) : undefined;
   }
 
   private async sign(requestId: string, amountOut: bigint, validUntil: bigint, nonce: bigint): Promise<{ message: { sig: Hex }; quoteHash: Hex }> {

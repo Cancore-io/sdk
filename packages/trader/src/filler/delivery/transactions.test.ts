@@ -212,7 +212,7 @@ describe('BUG-1879: broadcast takes only a "known transaction" answer as the nod
 
 describe('BUG-1909: recordedSend — what a send that threw left on its nonce', () => {
   const ROUTER = '0x5FbDB2315678afecb367f032d93F642f64180aa3' as Hex;
-  const lease: NonceLease = { chain: 'eip155:1', address: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8', nonce: 7n, owner: 'r1', expiresAtMs: 0 };
+  const lease: NonceLease = { chain: 'eip155:1', address: '0x70997970c51812dc3a010c7d01b50e0d17dc79c8', nonce: 7n, owner: 'r1', expiresAtMs: 0, generation: 0 };
   const call = { to: ROUTER, data: '0xabcdef' as Hex, value: 0n };
   const purpose = { kind: 'fill' as const, orderHash: `0x${'aa'.repeat(32)}` as Hex, attempt: 0 };
   const own: InFlightTransaction = { hash: `0x${'01'.repeat(32)}`, raw: '0x02', ...purpose, to: ROUTER.toLowerCase() as Hex, data: call.data, value: 0n, gasLimit: 21_000n, ...fees(GWEI, GWEI), sentAtMs: 0 };

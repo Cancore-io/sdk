@@ -9,7 +9,7 @@ import { applyFill, auditIntact, createStateStore, rollDaily, type StateStore } 
 import { fileLimits, parseLimits } from './limits';
 import { check, checkTake, dcaConfig, DEFAULT_ORDERS_PER_HOUR, gridConfig } from './riskgate';
 import { gridRefill, gridSlots } from './engine/grid';
-import { createReconciler, dropIntent, ENDED, settleEntry, withoutStale } from './reconcile';
+import { createReconciler, dropIntent, ENDED, settleEntry, unplaced, withoutOne, withoutStale } from './reconcile';
 import { active, createStrategyLoop } from './strategy-loop';
 import { createEngine, NoAccountError, pinnedVenue, type EngineOptions } from './engine/index';
 import { assertNever, makeFailure, tradingNetwork } from './network';
@@ -49,12 +49,6 @@ export interface Dispatcher {
 
 /** Params as they may be written to the audit log: secrets dropped. */
 const auditable = (request: RpcRequest) => (request.method === 'unlock' || request.method === 'register' ? undefined : request.params);
-
-/** `list` without one occurrence of `value`: two orders in the same millisecond keep the other's slot. */
-const withoutOne = (list: number[], value: number) => {
-  const i = list.indexOf(value);
-  return i < 0 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
-};
 
 /** How long a lock waits for background work after the key is wiped. */
 const LOCK_DRAIN_MS = 5_000;
@@ -205,7 +199,9 @@ export function createDispatcher(deps: Deps): Dispatcher {
     // A lock since the make started counts as a pause: nothing serves this order until the next unlock.
     const late = halted || engine !== e;
     if (!late || (await cancelResting(e, orderId, true)) !== 'cancelled') return false;
-    await mutate((s) => ({ ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId) }));
+    // BUG-1946: a cancelled order is a placement that did not happen, so a DCA places that seq again after unlock.
+    // Only by the call that unbooks it: a make and a tick both adopting this order must not undo the placement twice.
+    await mutate((s) => (booked(s, orderId) ? { ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId), strategies: unplaced(s, intent) } : s));
     return true;
   }
   /** The one place a fill is booked: serve's settle event and reconcile both come here, once per order id. */

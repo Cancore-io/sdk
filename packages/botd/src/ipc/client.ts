@@ -71,7 +71,8 @@ export function connect(socketPath: string): Promise<IpcClient> {
               if (err && pending.delete(id)) rej(err);
             });
           }),
-        close: () => socket.end(),
+        // Not end(): the daemon reads no EOF while it holds queued requests, and would run them for nobody.
+        close: () => socket.destroy(),
         get closed() {
           return closed || socket.destroyed;
         },

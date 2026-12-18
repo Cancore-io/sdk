@@ -67,4 +67,8 @@ mk; wf "jobs:\n  a:\n    runs-on: cancore-runners\n    strategy:\n      matrix:\
 mk; wf "jobs:\n  a:\n    runs-on: cancore-runners\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          container: x\n"; expect_fail "container key inside with is not a job container" "setup-node26"
 mk; wf "jobs:\n      # a comment deeper than the jobs\n  a:\n    runs-on: cancore-runners\n$SN"; expect_fail "comment under jobs does not set the jobs indent" "setup-node26"
 mk; wf "jobs:\n  \"a\":\n    runs-on: cancore-runners\n$SN"; expect_fail "quoted job id" "setup-node26"
+mk; wf "jobs:\n  a:\n    runs-on: \${{ needs.p.outputs.r && fromJSON(needs.p.outputs.r) || 'ubuntu-latest' }}\n$SN"; expect_fail "BUG-1949 expression runner with a hosted fallback counts as self-hosted" "setup-node26"
+mk; wf "jobs:\n    a:\n        runs-on: ubuntu-latest\n        steps:\n            - uses: actions/setup-node@v4\n"; expect_pass "BUG-1949 4-space indented hosted job"
+mk; wf "jobs:\n    a:\n        runs-on: cancore-runners\n        container: node:26-bookworm-slim\n        steps:\n            - uses: actions/setup-node@v4\n"; expect_pass "BUG-1949 4-space indented container job"
+mk; printf '      - run: |\n          docker build - <<EOF\n          FROM node\n          EOF\n' >> .github/workflows/ci.yml; expect_fail "BUG-1949 untagged FROM node in a heredoc" "floating node tag"
 echo "check-node-pins self-test: all ok"

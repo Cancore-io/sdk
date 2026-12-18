@@ -8,7 +8,7 @@ import type { TransactionReceipt } from './transactions';
 const CHAIN = 'eip155:8453' as const;
 const ORDER: Hex = `0x${'ab'.repeat(32)}`;
 const BLOCK_HASH: Hex = `0x${'b0'.repeat(32)}`;
-const lease: NonceLease = { chain: CHAIN, address: `0x${'01'.repeat(20)}`, nonce: 7n, owner: 'r1', expiresAtMs: 0 };
+const lease: NonceLease = { chain: CHAIN, address: `0x${'01'.repeat(20)}`, nonce: 7n, owner: 'r1', expiresAtMs: 0, generation: 0 };
 const fill: InFlightTransaction = {
   hash: `0x${'f1'.repeat(32)}`,
   raw: '0x',

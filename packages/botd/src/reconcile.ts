@@ -21,18 +21,22 @@ export function withoutStale(s: BotState, now: number): BotState {
 /** Ceiling of the backoff between lookups of one intent while the API keeps failing. */
 const LOOKUP_BACKOFF_MAX_MS = 15 * 60_000;
 
+/** `list` without one occurrence of `value`: two orders in the same millisecond keep the other's slot. */
+export const withoutOne = (list: number[], value: number) => {
+  const i = list.indexOf(value);
+  return i < 0 ? list : [...list.slice(0, i), ...list.slice(i + 1)];
+};
+
 /** An intent the API never saw: off the books, and its strategy's placement undone. */
 export function dropIntent(s: BotState, intent: OrderIntent): BotState {
   // Resolved already (by a tick or by the make itself): resolving it twice would double the book.
   if (!(s.intents ?? []).some((i) => i.key === intent.key)) return s;
-  return {
-    ...s,
-    intents: (s.intents ?? []).filter((i) => i.key !== intent.key),
-    strategies: intent.strategy
-      ? s.strategies?.map((r) => (r.strategyId === intent.strategy!.id ? { ...r, placed: r.placed.filter((t) => t !== intent.at) } : r))
-      : s.strategies,
-  };
+  return { ...s, intents: (s.intents ?? []).filter((i) => i.key !== intent.key), strategies: unplaced(s, intent) };
 }
+
+/** A strategy's placement of this intent undone, once: an order of the same millisecond keeps its own (BUG-1946). */
+export const unplaced = (s: BotState, { strategy, at }: OrderIntent) =>
+  strategy ? s.strategies?.map((r) => (r.strategyId === strategy.id ? { ...r, placed: withoutOne(r.placed, at) } : r)) : s.strategies;
 
 export const settleEntry = { method: 'settle' as const, riskClass: 'trade' as const };
 

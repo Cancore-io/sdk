@@ -10,7 +10,7 @@ const client = (
   endpoints: ConstructorParameters<typeof ChainClient>[0]['endpoints'],
   maxHeadLagBlocks = 5,
   chain: `eip155:${string}` = 'eip155:1',
-) => new ChainClient({ chain, endpoints, maxHeadLagBlocks, logger: createRecordingLogger() });
+) => new ChainClient({ chain, endpoints, maxHeadLagBlocks, logger: createRecordingLogger(), sleep: async () => {} });
 
 const rejection = async (promise: Promise<unknown>): Promise<ChainReadError> => {
   try {
@@ -164,14 +164,15 @@ describe('one check reads one block, whichever endpoint serves it (EIP-1898)', (
     expect(call.params![1]).toEqual({ blockHash: chain.blockHash(198n), requireCanonical: true });
   });
 
-  test('an endpoint on another fork cannot answer for the pinned block: the read fails, never reads its own block at that height', async () => {
+  test('BUG-1937-05: an endpoint on another fork cannot answer for the pinned block: the read is tried again as a missing block, then fails, never reads its own block at that height', async () => {
     const chain = new FakeChain(1n);
     chain.head = 200n;
     chain.router(ROUTER).openIntent(ORDER_HASH, { refundAfter: 2_000n, openedAt: 1_000n, atBlock: 190n });
     const resolver = chain.endpoint({ label: 'resolver', failing: ['eth_call'] });
     const forked = chain.endpoint({ label: 'forked', fork: 'other' });
     const error = await rejection(new RouterReader('eip155:1', ROUTER, client([resolver, forked])).intents(ORDER_HASH, { confirmations: 3 }));
-    expect(error.reason).toBe('unavailable');
+    expect(error).toMatchObject({ reason: 'unavailable', blockMissing: true });
+    expect(forked.calls.filter((c) => c.method === 'eth_call')).toHaveLength(4);
     expect(forked.calls.find((c) => c.method === 'eth_call')!.params![1]).toEqual({ blockHash: chain.blockHash(198n), requireCanonical: true });
   });
 
