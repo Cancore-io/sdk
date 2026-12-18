@@ -13,17 +13,15 @@ async function storeWith(fill?: Partial<FillRecord>) {
   return { read, replica: { store, instanceId: SELF } };
 }
 
-describe('BUG-1939: closeUnclaimed closes only a pending attempt no live claim holds', () => {
-  test('BUG-1939: a pending attempt a retry released, or one whose holder\'s claim ran out, is closed failed with the refusal', async () => {
-    for (const held of [{ owner: SELF, leaseUntilMs: 0 }, { owner: 'r2', leaseUntilMs: -1 }]) {
-      const w = await storeWith(held);
-      expect(await closeUnclaimed(w.replica, ORDER, 0, 'send-guard: late')).toBe(true);
-      expect(await w.read()).toMatchObject({ state: 'failed', reason: 'send-guard: late' });
-    }
+describe('BUG-1939: closeUnclaimed closes only a pending attempt whose claim this replica released', () => {
+  test('BUG-1939: a pending attempt whose claim this replica released (a retry) is closed failed with the refusal', async () => {
+    const w = await storeWith({ owner: SELF, leaseUntilMs: 0 });
+    expect(await closeUnclaimed(w.replica, ORDER, 0, 'send-guard: late')).toBe(true);
+    expect(await w.read()).toMatchObject({ state: 'failed', reason: 'send-guard: late' });
   });
 
-  test('BUG-1939: another replica\'s live claim is left alone', async () => {
-    const w = await storeWith({ owner: 'r2', leaseUntilMs: Number.MAX_SAFE_INTEGER });
+  test.each([['live', Number.MAX_SAFE_INTEGER], ['expired', -1]])('BUG-1939: another replica\'s %s claim is left alone: its holder may still record the fill on a nonce', async (_, leaseUntilMs) => {
+    const w = await storeWith({ owner: 'r2', leaseUntilMs });
     const before = await w.read();
     expect(await closeUnclaimed(w.replica, ORDER, 0, 'send-guard: late')).toBe(false);
     expect(await w.read()).toEqual(before);

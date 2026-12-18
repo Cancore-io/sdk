@@ -265,16 +265,16 @@ describe('Executor — nothing is sent', () => {
     expect(sendCalls(w)).toHaveLength(0);
   });
 
-  test('BUG-1939: a pending attempt whose fill is already on a nonce (its sender died before the record) is tracked, never closed, by a refusal', async () => {
+  test('BUG-1939: a pending attempt of this replica whose fill is already on a nonce (it died before the fill record) is tracked, never closed, by a refusal', async () => {
     const w = await world({ amountOut: 98n });
     const now = await w.store.now();
-    await w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '99', state: 'pending', owner: 'r0', leaseUntilMs: now - 1, updatedAtMs: now }));
+    await w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '99', state: 'pending', owner: 'r1', leaseUntilMs: 0, updatedAtMs: now }));
     const lease = await w.store.nonces.allocate({ chain: DST, address: fillSigner.address.toLowerCase() as Hex, owner: 'r0', ttlMs: 60_000, chainNonce: 0n });
     const hash: Hex = `0x${'f1'.repeat(32)}`;
     const journaled = { hash, raw: '0x02' as Hex, kind: 'fill' as const, orderHash: w.orderHash.toLowerCase() as Hex, attempt: 0, to: DST_ROUTER, data: '0x' as Hex, value: 0n, gasLimit: 100_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, sentAtMs: now };
     expect(await w.store.nonces.recordTransaction(lease, journaled)).toBe(true);
     expect(await w.executor().deliver(w.orderHash, 0)).toEqual({ status: 'tracking', txHash: hash });
-    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r0' });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r1' });
     expect(w.stages('fill.refused')).toEqual([]);
   });
 

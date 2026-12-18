@@ -1026,14 +1026,16 @@ live('Executor against the stand router (make intent-genesis)', () => {
     });
   }, SLOW);
 
-  test('BUG-1939-INT-02: a pending attempt whose holder died (its claim ran out) is closed failed when the send guard refuses here: nothing sent on the real router', async () => {
+  test('BUG-1939-INT-02: a pending attempt another replica claimed, its claim expired, is left to it when the send guard refuses here: tracked, not closed, nothing sent on the real router', async () => {
     const s = await scenario({ ttlS: 5, instanceId: 'int-1939-next' });
     const now = await s.store.now();
-    await s.store.withOrder(s.orderHash, (tx) => tx.putFill({ orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'pending', owner: 'int-1939-dead', leaseUntilMs: now - 1, updatedAtMs: now }));
+    const held: FillRecord = { orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'pending', owner: 'int-1939-slow', leaseUntilMs: now - 1, updatedAtMs: now };
+    await s.store.withOrder(s.orderHash, (tx) => tx.putFill(held));
     const nonce = await pendingNonce();
-    expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'send-guard' });
-    expect(await s.fill()).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^send-guard: /) });
-    expect((await s.store.listOpenOrders()).map((h) => h.toLowerCase())).not.toContain(s.orderHash.toLowerCase());
+    expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    // Its holder may still record the fill on a nonce under that claim: closing it here could fail a fill that went out.
+    expect(await s.fill()).toEqual(held);
+    expect(s.stages('fill.refused')).toEqual([]);
     expect(await pendingNonce()).toBe(nonce);
   }, SLOW);
 
