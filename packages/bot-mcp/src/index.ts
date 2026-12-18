@@ -18,12 +18,22 @@ export async function startServer(options: BotMcpOptions): Promise<void> {
   // Lazy and retried: the daemon may start after the agent, and a dead socket must not kill the MCP session.
   const getClient = async (): Promise<BotClient> => {
     // A daemon restart closes the cached socket: drop it and reconnect instead of writing into a dead one.
-    if (client && (await client.catch(() => undefined))?.closed) client = undefined;
-    client ??= connect(options.socketPath).catch((err) => {
-      client = undefined;
-      throw new SocketError(socketErrorMessage(options.socketPath, err));
-    });
+    // Only the call that saw this very connection die drops it, so concurrent callers share one reconnect.
+    const cached = client;
+    if (cached && (await cached.catch(() => undefined))?.closed && client === cached) client = undefined;
+    if (!client) {
+      const connecting: Promise<IpcClient> = connect(options.socketPath).catch((err) => {
+        if (client === connecting) client = undefined;
+        throw new SocketError(socketErrorMessage(options.socketPath, err));
+      });
+      client = connecting;
+    }
     return client as Promise<BotClient>;
   };
-  await createServer(getClient, options.version ?? '0.0.0').connect(new StdioServerTransport());
+  const transport = new StdioServerTransport();
+  // The stdio transport ignores EOF and the daemon socket keeps the loop alive: without this a finished agent
+  // session leaves the process running and holding one of the daemon's connection slots for good.
+  transport.onclose = () => void client?.then((c) => c.close(), () => undefined);
+  process.stdin.once('end', () => void transport.close());
+  await createServer(getClient, options.version ?? '0.0.0').connect(transport);
 }

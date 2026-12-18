@@ -224,6 +224,42 @@ describe('ipc server', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('BUG-1944: after an oversize message a half-open peer cannot get anything more run, and the server drops it', async () => {
+    const path = join(dir, 's.sock');
+    const handler = jest.fn();
+    server = await listen(path, handler, { maxMessageBytes: 1024 });
+    const socket = createConnection({ path, allowHalfOpen: true });
+    const gone = new Promise((r) => socket.on('close', r));
+    const answered = new Promise<string>((r) => socket.once('data', (d) => r(d.toString())));
+    socket.write(`${'x'.repeat(2048)}\n`);
+    expect(JSON.parse(await answered)).toMatchObject({ error: { code: ERROR.INVALID_REQUEST, message: 'message too large' } });
+    socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'status', params: {} })}\n`);
+    await gone;
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('BUG-1944: requests still waiting when the peer disconnects never run', async () => {
+    const path = join(dir, 's.sock');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const started: unknown[] = [];
+    const handler = async (r: RpcRequest) => {
+      started.push(r.id);
+      await gate;
+      return { jsonrpc: JSONRPC_VERSION, id: r.id, result: {} } as RpcResponse;
+    };
+    server = await listen(path, handler, { maxInFlight: 1 });
+    const socket = createConnection(path);
+    await new Promise((r) => socket.once('connect', r));
+    socket.write(Array.from({ length: 20 }, (_, i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'status', params: {} })}\n`).join(''));
+    await new Promise((r) => setTimeout(r, 20));
+    socket.destroy();
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(started).toEqual([0]);
+  });
+
   it('maps RpcFault to its code and hides other errors', async () => {
     const path = join(dir, 's.sock');
     server = await listen(path, async (r) => {

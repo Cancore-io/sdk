@@ -38,6 +38,9 @@ const reply = (socket: Socket, response: RpcResponse) => {
   if (socket.writable) socket.write(`${JSON.stringify(response)}\n`);
 };
 const fail = (id: RpcResponse['id'], error: RpcError): RpcResponse => ({ jsonrpc: JSONRPC_VERSION, id, error });
+const TOO_LARGE = `${JSON.stringify(fail(null, { code: ERROR.INVALID_REQUEST, message: 'message too large' }))}\n`;
+/** A peer that never reads would keep the half-closed socket, and its connection slot, forever. */
+const OVERSIZE_FLUSH_MS = 1_000;
 
 function gid(group: string): number {
   const line = readFileSync('/etc/group', 'utf8').split('\n').find((l) => l.split(':')[0] === group);
@@ -102,14 +105,28 @@ export async function listen(socketPath: string, handler: Handler, options: List
 
   const server = createServer((socket) => {
     sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
-    socket.on('error', () => socket.destroy());
     let buffer = Buffer.alloc(0);
     // One peer cannot run unbounded work at once by pipelining: at most maxInFlight run, the rest wait,
     // and the socket stops reading while any wait, so the queue never outgrows one read.
     let inFlight = 0;
     const waiting: RpcRequest[] = [];
+    socket.on('close', () => {
+      sockets.delete(socket);
+      waiting.length = 0;
+    });
+    socket.on('error', () => socket.destroy());
+    // After an oversize message nothing more from this peer may run, even if it keeps writing into a half-open socket.
+    const rejectOversize = () => {
+      buffer = Buffer.alloc(0);
+      waiting.length = 0;
+      socket.removeAllListeners('data');
+      socket.pause();
+      socket.end(TOO_LARGE, () => socket.destroy());
+      setTimeout(() => socket.destroy(), OVERSIZE_FLUSH_MS).unref();
+    };
     const pump = () => {
+      // A request whose answer can no longer reach the peer (gone or rejected) must not run: it may be a trade.
+      if (!socket.writable) return void (waiting.length = 0);
       // A closed server starts nothing new: a request still waiting must not run after the daemon has locked for shutdown.
       while (!closing && inFlight < maxInFlight && waiting.length > 0) {
         inFlight++;
@@ -128,7 +145,7 @@ export async function listen(socketPath: string, handler: Handler, options: List
       while ((nl = buffer.indexOf(0x0a)) >= 0) {
         const line = buffer.subarray(0, nl);
         buffer = buffer.subarray(nl + 1);
-        if (line.length > max) return void socket.end(`${JSON.stringify(fail(null, { code: ERROR.INVALID_REQUEST, message: 'message too large' }))}\n`);
+        if (line.length > max) return rejectOversize();
         if (line.length === 0) continue;
         let raw: unknown;
         try {
@@ -144,7 +161,7 @@ export async function listen(socketPath: string, handler: Handler, options: List
           pump();
         }
       }
-      if (buffer.length > max) socket.end(`${JSON.stringify(fail(null, { code: ERROR.INVALID_REQUEST, message: 'message too large' }))}\n`);
+      if (buffer.length > max) rejectOversize();
     });
   });
 
