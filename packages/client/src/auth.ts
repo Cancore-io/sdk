@@ -87,7 +87,7 @@ type PollAnswer =
   | { status: 'pending' }
   | { status: 'denied' }
   | { status: 'granted'; token: string }
-  | { status: 'slow_down'; retryAfter?: unknown };
+  | { status: 'slow_down'; retryAfterMs?: number };
 
 const SPEND_SCOPES = ['orders:write', 'pool:trade'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -148,7 +148,7 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
       // Unknown, expired and already collected are one answer on purpose.
       if (err.status === 404) throw new GrantExpiredError();
       // The API sends no RFC 8628 `slow_down` body; a 429 is the only way it asks for one.
-      if (err.status === 429) return { status: 'slow_down', retryAfter: err.retryAfterMs === undefined ? undefined : err.retryAfterMs / 1000 };
+      if (err.status === 429) return { status: 'slow_down', retryAfterMs: err.retryAfterMs };
       throw err;
     }
   }
@@ -177,7 +177,7 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
           case 'slow_down':
             // RFC 8628 §3.5: five seconds more, for the rest of this wait.
             intervalMs += 5000;
-            delayMs = Math.max(intervalMs, positive(answer.retryAfter) ? answer.retryAfter * 1000 : 0);
+            delayMs = Math.max(intervalMs, answer.retryAfterMs ?? 0);
             break;
           default:
             throw new Error(`POST /auth/device/token answered an unknown status: ${JSON.stringify(answer)}`);

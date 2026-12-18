@@ -7,7 +7,7 @@ const jwt = (sub: string, exp: number) => `h.${Buffer.from(JSON.stringify({ sub,
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 describe('BUG-1943 session transport', () => {
-  test('a 401 body is cancelled before the request is sent again, so its connection goes back to the pool', async () => {
+  test('a 401 body is cancelled when the request is sent again, so its connection goes back to the pool', async () => {
     let cancelled = false;
     let dataCalls = 0;
     const fetchImpl: FetchLike = async (url) => {

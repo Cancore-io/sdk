@@ -56,18 +56,23 @@ describe('BUG-1943 every route that names a deposit sends its hash lowercase', (
   const MIXED = `0x${'Ab'.repeat(32)}`;
   const LOWER = `0x${'ab'.repeat(32)}`;
 
-  test('mint, prepareInteractive, reportLoopResult and executeLoop match the row registerDeposit wrote', async () => {
+  test('mint, prepareInteractive, reportLoopResult and executeLoop (its command, report and result) match the row registerDeposit wrote', async () => {
     const { calls, client } = fakeApi({ submissionKey: 'sk', preparedTransactionHash: 'aGFzaA==', ...COMMAND });
 
     await client.mint({ evmTxHash: MIXED, sourceChainId: '1' });
     await client.prepareInteractive({ operation: 'mint', amount: '25', evmTxHash: MIXED, sourceChainId: '1' });
     await client.reportLoopResult({ operationType: 'bridgeMint', success: true, evmTxHash: MIXED });
-    await client.executeLoop({ operationType: 'bridgeMint', params: { agreementCid: '00ag', evmTxHash: MIXED } }, async () => ({ update_id: 'u1' }));
+    const reported = await client.executeLoop(
+      { operationType: 'bridgeMint', params: { agreementCid: '00ag', evmTxHash: MIXED } },
+      async () => ({ update_id: 'u1' }),
+    );
 
     expect(calls[0]?.body).toEqual({ evmTxHash: LOWER, sourceChainId: '1' });
     expect(calls[1]?.body).toEqual({ operationType: 'bridgeMint', params: { amount: '25', evmTxHash: LOWER, sourceChainId: '1' } });
     expect(calls[2]?.body).toEqual({ operationType: 'bridgeMint', success: true, evmTxHash: LOWER });
+    expect(calls[3]?.body).toEqual({ operationType: 'bridgeMint', params: { agreementCid: '00ag', evmTxHash: LOWER } });
     expect(calls[4]?.body).toEqual({ operationType: 'bridgeMint', success: true, transactionId: 'u1', evmTxHash: LOWER });
+    expect(reported.evmTxHash).toBe(LOWER);
   });
 });
 

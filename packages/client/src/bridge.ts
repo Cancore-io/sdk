@@ -292,7 +292,8 @@ export function createBridgeClient(http: Http): BridgeClient {
     });
   const submitInteractive = (input: { submissionKey: string; signature: string }) =>
     http.post<unknown>('/canton-wallet/bridge/submit-interactive', input);
-  const buildLoopCommand = (input: LoopCommandInput) => http.post<LoopCommand>('/canton-wallet/bridge/loop-command', input);
+  const buildLoopCommand = (input: LoopCommandInput) =>
+    http.post<LoopCommand>('/canton-wallet/bridge/loop-command', { ...input, params: withLowercaseHash(input.params) });
   const reportLoopResult = (result: LoopResult) => http.post<void>('/canton-wallet/bridge/loop-result', withLowercaseHash(result));
 
   return {
@@ -314,7 +315,8 @@ export function createBridgeClient(http: Http): BridgeClient {
     depositAttestation: (query = {}) => http.post('/canton-wallet/bridge/deposit-attestation', query),
     buildLoopCommand,
     reportLoopResult,
-    async executeLoop(input, submit, checks = {}) {
+    async executeLoop(asGiven, submit, checks = {}) {
+      const input = { ...asGiven, params: withLowercaseHash(asGiven.params) };
       const command = await buildLoopCommand(input);
       const reported = Object.fromEntries(
         REPORTED_FIELDS.filter((k) => input.params[k] != null).map((k) => [k, input.params[k]]),

@@ -199,6 +199,7 @@ export function createSession({ baseUrl, signer, fetchImpl, now = Date.now, slee
         return;
       } catch {
         // A spent or revoked refresh token — the key can always sign in again.
+        if (signIns !== signInsBefore) return;
       }
     }
     await login();
@@ -229,7 +230,7 @@ export function createSession({ baseUrl, signer, fetchImpl, now = Date.now, slee
     const res = await send(url, withBearer(init, bearer));
     if (res.status !== 401) return res;
     // An unread body holds its connection until GC; on an HTTP/1.1 pool that starves the retry.
-    await res.body?.cancel().catch(() => undefined);
+    void res.body?.cancel().catch(() => undefined);
     // A 401 means the request was not processed, so sending it again is safe:
     // the token was revoked (a migration cutover revokes sessions) or expired
     // early. The refresh token is suspect too — sign in again.

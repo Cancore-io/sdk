@@ -13,7 +13,7 @@ function fakeApi(polls: Array<{ status?: number; body: unknown; headers?: Record
     const path = new URL(url).pathname;
     calls.push({ path, body: JSON.parse(String(init.body)) });
     const reply = path === '/auth/device/authorize' ? { body: START } : (polls[Math.min(i++, polls.length - 1)] ?? { body: {} });
-    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200, headers: 'headers' in reply ? reply.headers : undefined });
+    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200, headers: reply.headers });
   };
   const slept: number[] = [];
   const sleep = async (ms: number) => {
