@@ -327,6 +327,26 @@ describe('idb keystore', () => {
     }
   });
 
+  it('BUG-1950 an open that fails after a block leaves no grace timer behind', async () => {
+    jest.useFakeTimers();
+    try {
+      const failure = new Error('open failed');
+      const request: { error?: Error; onblocked?: () => void; onerror?: () => void } = {};
+      (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
+        queueMicrotask(() => {
+          request.onblocked?.();
+          request.error = failure;
+          request.onerror?.();
+        });
+        return request;
+      };
+      await expect(getPersistedWallet()).rejects.toBe(failure);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('BUG-1950 rejects when another tab blocks the upgrade past the grace period, and closes a late connection', async () => {
     const BLOCKED_UPGRADE_GRACE_MS = 3_000;
     jest.useFakeTimers();

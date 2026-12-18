@@ -20,5 +20,7 @@ export function cleanCheckoutCommit(src) {
   }
   const dirty = git('status', '--porcelain');
   if (dirty === null || dirty !== '') throw new Error(`${src} has uncommitted changes; sync from a clean checkout`);
-  return git('rev-parse', 'HEAD');
+  const commit = git('rev-parse', 'HEAD');
+  if (!commit) throw new Error(`${src} has no commit yet; sync from a checkout with one`);
+  return commit;
 }
