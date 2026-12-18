@@ -115,3 +115,13 @@ test('expiry and session id survive a round trip, and a grant without them still
   expect(loadGrant(path, DEV)).toMatchObject({ expiresAt: 4_102_444_800, sessionId: 'ses_1' });
   expect(loadGrant(path, MAINNET)?.token).toBe('legacy');
 });
+
+test('BUG-1953 a grant file holding a JSON array is replaced by a map, not rewritten as []', () => {
+  const path = tempPath();
+  writeFileSync(path, '[]\n', { mode: 0o600 });
+
+  saveGrant(path, DEV, { token: 'tok', scopes: [], appName: 'Claude' });
+
+  expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ [DEV]: { token: 'tok' } });
+  expect(loadGrant(path, DEV)?.token).toBe('tok');
+});

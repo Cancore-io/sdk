@@ -636,3 +636,14 @@ describe('the consent link (BUG-1618)', () => {
     expect(opened).toEqual([]);
   });
 });
+
+test.each(['', '.', '..'])('BUG-1953 intent id %p is refused before any request goes out', async (intentId) => {
+  const path = tempPath();
+  saveGrant(path, API, { token: 'tok', scopes: ['agent:read'], appName: 'Claude' });
+  const { fetchImpl, calls } = recordingFetch({ status: 200, body: { intents: [] } });
+
+  const result = await session(path, fetchImpl).intentStatus(intentId);
+
+  expect(result.error).toMatch(/invalid intentId/);
+  expect(calls).toEqual([]);
+});

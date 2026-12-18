@@ -71,7 +71,7 @@ export async function startAuthorization(
     userCode: out.userCode,
     verificationUri: out.verificationUri ?? '',
     expiresIn: out.expiresIn ?? 0,
-    interval: out.interval && out.interval > 0 ? out.interval : 5,
+    interval: pollIntervalSeconds(out.interval),
   };
 }
 
@@ -101,6 +101,17 @@ export interface AwaitOptions {
   now?: () => number;
 }
 
+/** RFC 8628 §3.5: 5 s when the server names no interval. */
+const DEFAULT_POLL_SECONDS = 5;
+const MIN_POLL_SECONDS = 1;
+
+/** A gateway (or a caller) naming 0, NaN, a string or a sub-second interval must not turn polling into a spin loop (BUG-1953). */
+function pollIntervalSeconds(raw: unknown): number {
+  const seconds = typeof raw === 'number' ? raw : Number.NaN;
+  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_POLL_SECONDS;
+  return Math.max(MIN_POLL_SECONDS, seconds);
+}
+
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -117,7 +128,7 @@ export async function awaitGrant(
   { budgetMs, sleep = defaultSleep, now = Date.now }: AwaitOptions,
 ): Promise<PollOutcome> {
   const deadline = now() + budgetMs;
-  const intervalMs = start.interval * 1000;
+  const intervalMs = pollIntervalSeconds(start.interval) * 1000;
   for (;;) {
     const outcome = await pollGrant(fetchImpl, baseUrl, start.deviceCode);
     if (outcome.status !== 'pending') return outcome;
