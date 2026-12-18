@@ -34,6 +34,8 @@ export interface StoredWalletAccount<T> {
   lastUsedAt: string;
 }
 
+const BLOCKED_UPGRADE_GRACE_MS = 3_000;
+
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
@@ -70,17 +72,22 @@ function openDb(): Promise<IDBDatabase> {
         }
       }
     };
-    let blocked = false;
-    // Another tab holds an older version open: fail now rather than wait on a tab
-    // that may never close. If it closes later the open still succeeds; close that
-    // connection, nobody is waiting for it.
+    let blockedTimer: ReturnType<typeof setTimeout> | undefined;
+    let gaveUp = false;
+    // Another tab holds an older version open. Its connection is usually mid-transaction
+    // and closes within milliseconds, so wait a grace period; one that never closes
+    // must not hang the wallet forever. A connection that opens after we gave up is
+    // closed: nobody is waiting for it.
     request.onblocked = () => {
-      blocked = true;
-      reject(new Error('IndexedDB upgrade blocked: close the wallet in other tabs and retry'));
+      blockedTimer ??= setTimeout(() => {
+        gaveUp = true;
+        reject(new Error('IndexedDB upgrade blocked: close the wallet in other tabs and retry'));
+      }, BLOCKED_UPGRADE_GRACE_MS);
     };
     request.onsuccess = () => {
+      clearTimeout(blockedTimer);
       const db = request.result;
-      if (blocked) {
+      if (gaveUp) {
         db.close();
         return;
       }
@@ -88,7 +95,10 @@ function openDb(): Promise<IDBDatabase> {
       db.onversionchange = () => db.close();
       resolve(db);
     };
-    request.onerror = () => reject(request.error ?? new Error('Failed to open IndexedDB'));
+    request.onerror = () => {
+      clearTimeout(blockedTimer);
+      reject(request.error ?? new Error('Failed to open IndexedDB'));
+    };
   });
 }
 

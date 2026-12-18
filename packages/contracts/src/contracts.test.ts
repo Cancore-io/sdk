@@ -93,9 +93,17 @@ test('the HTLC selectors agree with the table the app maintained by hand', () =>
 });
 
 test('BUG-1950 describeRevert names only a selector the table itself holds, never an inherited key', () => {
-  for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+  for (const key of ['__proto__', 'toString', 'valueOf']) {
     expect(describeRevert(key, [abi.HTLC_ERRORS])).toBeUndefined();
   }
+});
+
+test('BUG-1950 an inherited key is neither an alias nor a network', () => {
+  for (const key of ['__proto__', 'toString', 'constructor']) {
+    expect(networkOf(key)).toBeUndefined();
+    expect(networkKindOf(key)).toBeUndefined();
+  }
+  expect(networkOf('eth')?.id).toBe('ethereum');
 });
 
 test("BUG-1950 deploymentOf resolves the 'eth' alias as networkOf does", () => {

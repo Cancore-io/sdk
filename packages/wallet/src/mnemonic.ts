@@ -209,7 +209,7 @@ function parseHardenedPath(path: string): number[] {
     }
     const digits = segment.slice(0, -1);
     const index = Number(digits);
-    if (!/^(0|[1-9][0-9]*)$/.test(digits) || !Number.isInteger(index) || index < 0 || index >= HARDENED_OFFSET) {
+    if (!/^(0|[1-9][0-9]*)$/.test(digits) || index >= HARDENED_OFFSET) {
       throw new Error(`Invalid path segment "${segment}" in ${path}`);
     }
     return index;

@@ -112,7 +112,9 @@ export function hashTypedData({ domain, types, primaryType, message }: TypedData
  * `undefined` object properties omitted as `JSON.stringify` does, strings as
  * `JSON.stringify` writes them. Numbers are safe integers only — the wire
  * carries every wider value as a decimal string — so the ECMAScript number
- * serialisation JCS borrows is never exercised beyond integers.
+ * serialisation JCS borrows is never exercised beyond integers. Array holes and
+ * objects that are not plain (Date, class instances, another realm's objects)
+ * are refused with a TypeError rather than written as JSON.stringify would not.
  */
 export function jcs(value: unknown): string {
   if (value === null || typeof value === 'boolean') return JSON.stringify(value);

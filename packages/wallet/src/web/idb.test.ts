@@ -307,17 +307,40 @@ describe('idb keystore', () => {
     await expect(getPersistedWallet()).rejects.toThrow('db blocked');
   });
 
-  it('BUG-1950 rejects when another tab blocks the upgrade, and closes the connection if it opens later', async () => {
-    const db = { close: jest.fn() };
-    const request: { result: typeof db; onblocked?: () => void; onsuccess?: () => void } = { result: db };
-    (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
-      setTimeout(() => request.onblocked?.(), 0);
+  it('BUG-1950 a block that clears within the grace period does not fail the operation', async () => {
+    setupMockIndexedDB();
+    const idb = (global as unknown as { indexedDB: { open: () => { onblocked?: () => void } } }).indexedDB;
+    const open = idb.open;
+    idb.open = () => {
+      const request = open();
+      queueMicrotask(() => request.onblocked?.());
       return request;
     };
-    await expect(getPersistedWallet()).rejects.toThrow('IndexedDB upgrade blocked');
+    await expect(getPersistedWallet()).resolves.toBeNull();
+  });
 
-    request.onsuccess?.();
-    expect(db.close).toHaveBeenCalledTimes(1);
+  it('BUG-1950 rejects when another tab blocks the upgrade past the grace period, and closes a late connection', async () => {
+    const BLOCKED_UPGRADE_GRACE_MS = 3_000;
+    jest.useFakeTimers();
+    try {
+      const db = { close: jest.fn() };
+      const request: { result: typeof db; onblocked?: () => void; onsuccess?: () => void } = { result: db };
+      (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
+        queueMicrotask(() => request.onblocked?.());
+        return request;
+      };
+      const reading = expect(getPersistedWallet()).rejects.toThrow('IndexedDB upgrade blocked');
+      await Promise.resolve();
+      jest.advanceTimersByTime(BLOCKED_UPGRADE_GRACE_MS - 1);
+      expect(db.close).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      await reading;
+
+      request.onsuccess?.();
+      expect(db.close).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('BUG-1950 an open connection yields to a newer version opened in another tab', async () => {
