@@ -425,7 +425,7 @@ export class GatewaySession {
   }
 
   private onError(error: unknown): void {
-    // The adapter reports the close next; closing here covers an adapter that does not.
+    // The adapter may report the close next, or never; closeSocket settles the session either way.
     this.options.logger.warn('filler-gateway: socket error', { error: this.redact(socketErrorText(error)) });
     this.closeSocket(CLOSE_SOCKET_ERROR, 'socket error');
   }
@@ -455,24 +455,28 @@ export class GatewaySession {
     );
   }
 
-  /** Closes the socket; its `onClose` (synchronous or not) decides what follows. */
+  /**
+   * Closes the socket and settles the session at once: the adapter's `onClose` may never come (a `close` that throws,
+   * an adapter that reports none) or come 30 s late (`ws` waits out `closeTimeout` on a half-open connection), and
+   * until it does `ready` would stay true and the REST fallback off (BUG-1914).
+   */
   private closeSocket(code: number, reason: string): void {
     const socket = this.socket;
+    const ending = this.current === 'stopped' || this.current === 'failed';
     if (!socket) {
-      if (this.current === 'stopped' || this.current === 'failed') this.clearTimers();
+      if (ending) this.clearTimers();
       return;
     }
+    // Ignore whatever the old socket reports from here on.
+    this.generation++;
+    this.socket = undefined;
     try {
       socket.close(code, reason);
     } catch (error) {
-      this.options.logger.warn('filler-gateway: close failed', { error: String(error) });
+      this.options.logger.warn('filler-gateway: close failed', { error: this.redact(error) });
     }
-    if (this.current === 'stopped' || this.current === 'failed') {
-      // Ignore whatever the old socket reports from here on.
-      this.generation++;
-      this.socket = undefined;
-      this.clearTimers();
-    }
+    if (ending) this.clearTimers();
+    else this.onClose(code, reason);
   }
 
   private clearTimers(): void {

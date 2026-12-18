@@ -3,6 +3,11 @@ import type { Cancel, Clock } from '../runtime';
 import type { FillRecord, FillerStore } from '../store';
 import type { DeliveryResult } from './executor';
 
+/** `TransactionDriver.send` was refused by its `admit` check after signing: nothing was recorded or broadcast. */
+export class NotAdmittedError extends Error {
+  override readonly name = 'NotAdmittedError';
+}
+
 interface ClaimOptions {
   store: FillerStore;
   instanceId: string;
