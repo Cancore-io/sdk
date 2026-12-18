@@ -32,6 +32,14 @@ export interface Grant {
 /** Keyed by API base URL: a dev grant must never overwrite a mainnet one. */
 type GrantFile = Record<string, Grant>;
 
+/** `https://api/` and `https://api` are one stand: a second key would hide its grant (BUG-1947). */
+export function withoutTrailingSlash(baseUrl: string): string {
+  // A loop, not /\/+$/: that regex backtracks quadratically on a long run of slashes (CodeQL js/polynomial-redos).
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl[end - 1] === '/') end--;
+  return baseUrl.slice(0, end);
+}
+
 export function defaultGrantPath(): string {
   const home = homedir();
   if (!home) throw new Error('No home directory for the MCP grant file');
@@ -47,12 +55,31 @@ function readFile(path: string): GrantFile {
   }
 }
 
+/**
+ * Every key the stand's grant may sit under, the canonical one first: before
+ * BUG-1947 a library caller's `https://api/` was stored as written.
+ */
+function standKeys(file: GrantFile, baseUrl: string): string[] {
+  const key = withoutTrailingSlash(baseUrl);
+  const legacy = Object.keys(file).filter((k) => k !== key && withoutTrailingSlash(k) === key);
+  return key in file ? [key, ...legacy] : legacy;
+}
+
 /** An expired grant is no grant: the server would refuse it on every call. */
+function isLive(grant: Grant | undefined, nowSeconds: number): grant is Grant {
+  return !!grant?.token && (grant.expiresAt === undefined || grant.expiresAt > nowSeconds);
+}
+
+/** The stand's live grants, canonical key first; more than one only when a pre-BUG-1947 key survives. */
+export function loadGrants(path: string, baseUrl: string, nowSeconds = Math.floor(Date.now() / 1000)): Grant[] {
+  const file = readFile(path);
+  return standKeys(file, baseUrl)
+    .map((key) => file[key])
+    .filter((grant): grant is Grant => isLive(grant, nowSeconds));
+}
+
 export function loadGrant(path: string, baseUrl: string, nowSeconds = Math.floor(Date.now() / 1000)): Grant | undefined {
-  const grant = readFile(path)[baseUrl];
-  if (!grant?.token) return undefined;
-  if (grant.expiresAt !== undefined && grant.expiresAt <= nowSeconds) return undefined;
-  return grant;
+  return loadGrants(path, baseUrl, nowSeconds)[0];
 }
 
 function writeGrants(path: string, file: GrantFile): void {
@@ -70,17 +97,26 @@ function writeGrants(path: string, file: GrantFile): void {
   }
 }
 
-/** Record the grant for one stand, leaving the other stands' grants alone. */
+/**
+ * Record the grant for one stand, leaving the other stands' grants alone. The
+ * stand's old keys go with it: the caller revokes what they held (loadGrants).
+ */
 export function saveGrant(path: string, baseUrl: string, grant: Omit<Grant, 'obtainedAt'>): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const file = readFile(path);
-  file[baseUrl] = { ...grant, obtainedAt: Math.floor(Date.now() / 1000) };
+  for (const key of standKeys(file, baseUrl)) delete file[key];
+  file[withoutTrailingSlash(baseUrl)] = { ...grant, obtainedAt: Math.floor(Date.now() / 1000) };
   writeGrants(path, file);
 }
 
-export function forgetGrant(path: string, baseUrl: string): void {
+/**
+ * Pass the token that was refused: a forced reconnect may have stored a newer
+ * grant meanwhile, and dropping that one orphans a live token (BUG-1947).
+ */
+export function forgetGrant(path: string, baseUrl: string, refusedToken?: string): void {
   const file = readFile(path);
-  if (!(baseUrl in file)) return;
-  delete file[baseUrl];
+  const refused = standKeys(file, baseUrl).filter((key) => refusedToken === undefined || file[key]?.token === refusedToken);
+  if (refused.length === 0) return;
+  for (const key of refused) delete file[key];
   writeGrants(path, file);
 }

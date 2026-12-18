@@ -1,7 +1,7 @@
 import { linkSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
+import { defaultGrantPath, forgetGrant, loadGrant, loadGrants, saveGrant } from './grant';
 
 jest.mock('node:fs', () => {
   const actual = jest.requireActual<typeof import('node:fs')>('node:fs');
@@ -40,6 +40,58 @@ test('one stand does not overwrite another', () => {
   forgetGrant(path, DEV);
   expect(loadGrant(path, DEV)).toBeUndefined();
   expect(loadGrant(path, MAINNET)?.token).toBe('main');
+});
+
+// BUG-1947: a 401 for the old token must not erase the grant a forced reconnect stored meanwhile.
+test('BUG-1947 forgetting a refused token keeps a newer grant for the same stand', () => {
+  const path = tempPath();
+  saveGrant(path, DEV, { token: 'new', scopes: [], appName: 'Claude' });
+
+  forgetGrant(path, DEV, 'old');
+  expect(loadGrant(path, DEV)?.token).toBe('new');
+
+  forgetGrant(path, DEV, 'new');
+  expect(loadGrant(path, DEV)).toBeUndefined();
+});
+
+test('BUG-1947 a trailing slash names the same stand in the grant file', () => {
+  const path = tempPath();
+  saveGrant(path, `${DEV}/`, { token: 'tok', scopes: [], appName: 'Claude' });
+
+  expect(loadGrant(path, DEV)?.token).toBe('tok');
+  expect(loadGrant(path, `${DEV}//`)?.token).toBe('tok');
+  forgetGrant(path, `${DEV}//`, 'tok');
+  expect(loadGrant(path, DEV)).toBeUndefined();
+});
+
+// BUG-1947 F-1: a file written before the fix, where a library caller's slashed URL was the key as given.
+function legacyFile(entries: Record<string, string>): string {
+  const path = tempPath();
+  const file = Object.fromEntries(Object.entries(entries).map(([key, token]) => [key, { token, scopes: [], appName: 'Claude', obtainedAt: 1 }]));
+  writeFileSync(path, JSON.stringify(file), { mode: 0o600 });
+  return path;
+}
+
+test('BUG-1947 a grant stored under a slashed key before the fix is still found and forgotten', () => {
+  const path = legacyFile({ [`${DEV}/`]: 'old', [MAINNET]: 'main' });
+
+  expect(loadGrant(path, DEV)?.token).toBe('old');
+  expect(loadGrant(path, `${DEV}/`)?.token).toBe('old');
+
+  forgetGrant(path, DEV, 'other');
+  expect(loadGrant(path, DEV)?.token).toBe('old');
+  forgetGrant(path, DEV, 'old');
+  expect(Object.keys(JSON.parse(readFileSync(path, 'utf8')) as object)).toEqual([MAINNET]);
+});
+
+test('BUG-1947 saving a grant replaces the stand under its old keys too, and lists them first for revocation', () => {
+  const path = legacyFile({ [DEV]: 'canonical', [`${DEV}/`]: 'legacy', [MAINNET]: 'main' });
+  expect(loadGrants(path, DEV).map((grant) => grant.token)).toEqual(['canonical', 'legacy']);
+
+  saveGrant(path, `${DEV}/`, { token: 'new', scopes: [], appName: 'Claude' });
+
+  expect(Object.keys(JSON.parse(readFileSync(path, 'utf8')) as object).sort()).toEqual([DEV, MAINNET].sort());
+  expect(loadGrants(path, DEV).map((grant) => grant.token)).toEqual(['new']);
 });
 
 test('BUG-1635 replaces the file without writing new tokens into the old inode', () => {

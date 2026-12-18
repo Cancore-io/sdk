@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadGrant, saveGrant } from './grant';
@@ -77,6 +77,35 @@ test('a refused grant is dropped, so the next call asks for a new one', async ()
 
   expect(result.error).toMatch(/cancore_connect_wallet/);
   expect(loadGrant(path, API)).toBeUndefined();
+});
+
+// BUG-1947: a forced reconnect stores a new grant and revokes the old one while this call is in flight.
+test('BUG-1947 a 401 for the old grant keeps the grant stored meanwhile', async () => {
+  const path = tempPath();
+  saveGrant(path, API, { token: 'old', scopes: [], appName: 'Claude' });
+  const fetchImpl = (async () => {
+    saveGrant(path, API, { token: 'new', scopes: [], appName: 'Claude' });
+    return new Response(JSON.stringify({ message: 'revoked' }), { status: 401 });
+  }) as unknown as typeof globalThis.fetch;
+
+  const result = await session(path, fetchImpl).listIntents();
+
+  expect(result.error).toMatch(/cancore_connect_wallet/);
+  expect(loadGrant(path, API)?.token).toBe('new');
+});
+
+test('BUG-1947 a trailing slash on the gateway URL finds the grant stored without it', async () => {
+  const path = tempPath();
+  saveGrant(path, API, { token: 'tok', scopes: [], appName: 'Claude' });
+  const { fetchImpl, calls } = recordingFetch({ status: 200, body: [] });
+
+  const slashed = new CancoreSession({ apiBaseUrl: `${API}//`, appBaseUrl: APP, appName: 'Claude', grantPath: path }, { fetchImpl });
+  const result = await slashed.listIntents();
+
+  expect(result.error).toBeUndefined();
+  expect(calls[0]?.url.startsWith(`${API}/`)).toBe(true);
+  expect(calls[0]?.url).not.toContain(`${API}//`);
+  expect(calls[0]?.headers).toMatchObject({ authorization: 'Bearer tok' });
 });
 
 // A live grant that lacks a scope is not a broken grant. Dropping it would make
@@ -423,6 +452,41 @@ test('a forced reconnect revokes the grant it replaces, with that grant, once th
   expect(revoke?.headers.authorization).toBe('Bearer old');
   expect(calls[calls.length - 1]?.method).toBe('DELETE');
   expect(loadGrant(path, API)).toMatchObject({ token: 'new', sessionId: 'ses_2', expiresAt: 4_102_444_800 });
+});
+
+// BUG-1947 F-1: the key a library caller's slashed URL was stored under before the fix.
+test('BUG-1947 a forced reconnect revokes a grant stored under a slashed key before the fix', async () => {
+  const path = tempPath();
+  writeFileSync(path, JSON.stringify({ [`${API}/`]: { token: 'old', scopes: [], appName: 'Claude', obtainedAt: 1 } }), { mode: 0o600 });
+  const { fetchImpl, calls } = routingFetch({
+    'POST /auth/device/authorize': DEVICE_START,
+    'POST /auth/device/token': GRANTED,
+    'DELETE /auth/sessions/current': { status: 200, body: { revoked: true } },
+  });
+
+  const result = await forcedSession(path, fetchImpl).connectWallet({ force: true });
+
+  expect(result).toMatchObject({ status: 'granted' });
+  expect(result.warning).toBeUndefined();
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.headers.authorization)).toEqual(['Bearer old']);
+  expect(Object.keys(JSON.parse(readFileSync(path, 'utf8')) as object)).toEqual([API]);
+  expect(loadGrant(path, API)?.token).toBe('new');
+});
+
+test('BUG-1947 a forced reconnect revokes both the canonical and the pre-fix slashed grant of the stand', async () => {
+  const path = tempPath();
+  const stored = (token: string) => ({ token, scopes: [], appName: 'Claude', obtainedAt: 1 });
+  writeFileSync(path, JSON.stringify({ [API]: stored('canonical'), [`${API}/`]: stored('legacy') }), { mode: 0o600 });
+  const { fetchImpl, calls } = routingFetch({
+    'POST /auth/device/authorize': DEVICE_START,
+    'POST /auth/device/token': GRANTED,
+    'DELETE /auth/sessions/current': { status: 200, body: { revoked: true } },
+  });
+
+  await expect(forcedSession(path, fetchImpl).connectWallet({ force: true })).resolves.toMatchObject({ status: 'granted' });
+
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.headers.authorization).sort()).toEqual(['Bearer canonical', 'Bearer legacy']);
+  expect(Object.keys(JSON.parse(readFileSync(path, 'utf8')) as object)).toEqual([API]);
 });
 
 test('an old grant the server already refuses is simply replaced', async () => {

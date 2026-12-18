@@ -16,7 +16,7 @@ export type {
 } from './client';
 export { AGENT_SCOPES, awaitGrant, pollGrant, startAuthorization } from './device';
 export type { AwaitOptions, DeviceStart, PollOutcome, PollStatus } from './device';
-export { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
+export { defaultGrantPath, forgetGrant, loadGrant, loadGrants, saveGrant } from './grant';
 export type { Grant } from './grant';
 export { CancoreSession } from './session';
 export type { SessionConfig, SessionDeps, ToolResult } from './session';
