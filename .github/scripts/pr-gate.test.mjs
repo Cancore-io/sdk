@@ -184,6 +184,26 @@ describe("pr-gate", () => {
     assert.equal(extractRpMatch(body, "sdk"), null);
   });
 
+  it("@edge skips unrelated launch links before a supported link", () => {
+    const body = [
+      "Other environment: https://reportportal-unconfigured.cancore.app/ui/#sdk/launches/all/70",
+      "Other project: https://reportportal-dev.cancore.app/ui/#backend/launches/all/71",
+      "Current launch: [report](https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42)",
+    ].join("\n");
+    assert.deepEqual(extractRpMatch(body, "sdk"), {
+      url: "https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42",
+      project: "sdk",
+      id: "42",
+    });
+  });
+
+  it("@negative rejects a numeric prefix and continues to a complete launch ID", () => {
+    const first = "https://reportportal-dev.cancore.app/ui/#sdk/launches/all/42draft";
+    assert.equal(extractRpMatch(first, "sdk"), null);
+    const body = `${first}\nSee https://reportportal-dev.cancore.app/ui/#caef/launches/latest/77.`;
+    assert.equal(extractRpMatch(body, "sdk")?.id, "77");
+  });
+
   it("@happy accepts legacy #caef RP launch URLs and queries /api/v1/caef/launch/<id>", async () => {
     const body = VALID_BODY.replace("#sdk/launches/all/42", "#caef/launches/all/77");
     let seenUrl = "";

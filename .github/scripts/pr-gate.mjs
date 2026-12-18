@@ -78,13 +78,19 @@ function checkChecklist(body, template) {
 }
 
 export function extractRpMatch(body, project) {
-  const escaped = project.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escaped = RegExp.escape(project);
+  const origin = RegExp.escape(RP_API_ORIGIN);
   // Accept legacy #caef launches alongside #sdk so older PR references still verify cleanly.
   const projects = project.toLowerCase() === "caef" ? escaped : `(?:${escaped}|caef)`;
-  const re = new RegExp(`https://reportportal[\\w.-]*\\.cancore\\.app/ui/#(${projects})/launches/(?:all|latest)/(\\d+)`, "i");
+  const boundary = String.raw`(?=$|[\s)\]>"'\x60?#]|[.,;!](?=$|[\s)\]>"'\x60]))`;
+  const re = new RegExp(
+    String.raw`(?:^|[\s(<\["'\x60])(${origin}/ui/#(${projects})/launches/(?:all|latest)/(\d+))${boundary}`,
+    "i",
+  );
   const m = re.exec(stripFences(body));
-  if (!m || URL.parse(m[0])?.origin !== RP_API_ORIGIN) return null;
-  return { url: m[0], project: m[1].toLowerCase(), id: m[2] };
+  if (!m) return null;
+  const [, url, launchProject, id] = m;
+  return { url, project: launchProject.toLowerCase(), id };
 }
 
 export async function fetchPrFiles({ repo, prNumber, token, fetchFn = fetch }) {
