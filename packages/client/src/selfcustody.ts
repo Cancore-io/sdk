@@ -394,6 +394,8 @@ export interface TokenCallOptions {
 /** This SDK's default ceiling on the platform fee rate (1.5%): a policy of the SDK, not of the platform. */
 export const DEFAULT_MAX_FEE_RATE = '0.015';
 const DEFAULT_SETTLEMENT_WINDOW_MS = 3 * 60 * 60_000;
+/** A trade's terms without the clock: each prepared step is read against the time it is signed at. */
+type TradeTerms = Omit<DvpTerms, 'now'>;
 /** What `GET /htlc/fee-config` answers; its `maxFeeRate` is not read: the ceiling is this account's `maxFeeRate`. */
 export type FeeConfig = { feeRate?: string; feeRecipient?: string; venue?: string; maxFeeRate?: string };
 
@@ -529,7 +531,7 @@ export interface SelfCustodyAccount {
    * wait until it is taken, record the trade (`POST /htlc/proposals`, `dvp: true`)
    * and sign its proposal, wait for the taker to approve and fund, fund its own
    * leg, then wait for the venue's atomic settle. Resumes an order whose swap
-   * already exists, skipping every step already done.
+   * already exists, skipping every step already done. ForeignPartyError, as take and withdrawAllocation, for a party not the key's.
    */
   make(orderId: string, options?: SettleOptions): Promise<Settled>;
   /**
@@ -606,7 +608,7 @@ export interface SelfCustodyAccount {
    * send's transactions are verified from their bytes before signing (`verified: true`); an API
    * that returns no bytes is refused unless `allowUnverified` is set, and then the send is signed
    * without local verification (`verified: false`), as `send` is. CC only: the API refuses a
-   * registry-token send to oneself.
+   * registry-token send to oneself. The party is held to the key first, blind too: ForeignPartyError.
    */
   splitForFee(tokenId: string, feeAmount: string, options?: { allowUnverified?: boolean }): Promise<{ verified: boolean }>;
   /**
@@ -813,6 +815,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
   /** The on-ledger instrument a token id of the API names, and the admins pinned for it. */
   const instrumentOf = (tokenId?: string) => (tokenId && !isCc(tokenId) ? tokenId : 'Amulet');
   const tokenAdmins = (instrument: string) => admins[instrumentKey(instrument)] ?? [];
+  const heldToKey = (party: string): string => { if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records'); return party; };
 
   /**
    * The check a token ceremony passes before the key signs it (CAN-2249): every leg came with its
@@ -828,9 +831,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw new UnverifiedTransactionError(operation, 'the API returned it without its transaction bytes, so it cannot be read (allowUnverified signs it anyway)');
     }
     // The party the legs are held to is the API's answer; the key signs only for its own, so it is held to the key first.
-    const party = await ownParty();
-    if (!isPartyOfKey(session.publicKey, party)) throw new ForeignPartyError(party, 'records');
-    await verify(legs.map((l) => ({ kind: l.kind, preparedTransactionHash: l.hash, preparedTransaction: l.preparedTransaction })), ccPins(), party);
+    await verify(legs.map((l) => ({ kind: l.kind, preparedTransactionHash: l.hash, preparedTransaction: l.preparedTransaction })), ccPins(), heldToKey(await ownParty()));
   };
 
   /**
@@ -841,7 +842,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * trade leg and the platform fee carved out of it) and signs both here, in one
    * pass on the same key the envelope ceremonies use.
    */
-  async function signDvp(operationType: DvpOperation, swapId: string, terms: DvpTerms, legId?: string): Promise<void> {
+  async function signDvp(operationType: DvpOperation, swapId: string, terms: TradeTerms, legId?: string): Promise<void> {
     const meta = { swapId };
     for (let attempt = 0; ; attempt++) {
       let prepared: PreparedCommand;
@@ -856,7 +857,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
           : []);
       // Nothing is signed that was not read first: the hash recomputed from the bytes, the bytes held to the trade.
       try {
-        await verifyDvpPrepared(operationType, transactions, terms);
+        await verifyDvpPrepared(operationType, transactions, { ...terms, now: now() });
       } catch (err) {
         throw new CeremonyError(operationType, 'prepare', err, meta);
       }
@@ -968,8 +969,9 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     const cannot = (why: string) => new SettleError(`cannot split ${feeAmount} ${tokenId} for the platform fee: ${why}`, null);
     const ceiling = units(options.maxSplitCost ?? DEFAULT_MAX_SPLIT_COST);
     if (ceiling < 0n) throw new RangeError(`maxSplitCost must be a decimal of at most ten places, got ${options.maxSplitCost}`);
+    const party = heldToKey(await ownParty());
     const [held, quote, debt] = await Promise.all([
-      heldBalance(tokenId),
+      heldBalance(tokenId, party),
       http.get<{ networkFee?: number }>('/tokens/transfer/estimate-fee', { instrumentId: tokenId, amount: feeAmount }),
       // The API collects the account's fee debt on the same fee leg (CAN-538): it is part of the cost.
       http.get<{ outstandingCc?: string }>('/tokens/fee-debt'),
@@ -992,12 +994,11 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw cannot(`insufficient balance — ${decimalOf(held.amount)} does not cover the fee, the send's network fee ${networkFee}` +
         `${debtUnits > 0n ? ` and fee debt ${debt.outstandingCc}` : ''}${need !== undefined ? ' and the trade leg' : ''}`);
     }
-    const party = await ownParty();
     let verified = false;
     // Omitted means CC, whichever alias the order names it by.
     await run('tokens.send', { receiverPartyId: party, amount: feeAmount }, false, async (legs) => {
       const read = legs.filter((l) => l.preparedTransaction).length;
-      if (read === 0 && allowUnverified) return;
+      if (read === 0 && allowUnverified === true) return;
       if (read !== legs.length) {
         throw new Error(read === 0
           ? 'the API returned the send without its transaction bytes, so it cannot be verified (allowUnverified signs it anyway)'
@@ -1190,7 +1191,8 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * configuration (rate, receiver and venue). Every prepared transaction is held
    * to it before the key signs.
    */
-  async function dvpTerms(order: Order, swapId: string | null, party: string, role: 'maker' | 'taker', forWithdraw = false): Promise<DvpTerms> {
+  async function dvpTerms(order: Order, swapId: string | null, party: string, role: 'maker' | 'taker', forWithdraw = false): Promise<TradeTerms> {
+    heldToKey(party);
     // A withdraw names the instruments by the order and takes each one's admin from the allocation itself, held to
     // the SDK's pinned list: the stand's current instrument list is not part of it, so a pair switched off after
     // the trade cannot keep an allocation locked.
@@ -1229,7 +1231,6 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       feeParty: forWithdraw ? null : (config?.feeRecipient ?? null),
       feeRate,
       packages: trustedPackages,
-      now: now(),
       maxWindowMs: options.maxSettlementWindowMs ?? DEFAULT_SETTLEMENT_WINDOW_MS,
     };
   }
@@ -1284,7 +1285,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
   const owes = (info: SwapInfo, party: string) => info.legs.some((l) => l.sender === party && !l.lockRef);
 
   /** Fund every leg this party owes once the trade exists, then wait for the venue's atomic settle. */
-  async function fundAndSettle(swapId: string, terms: DvpTerms, info: SwapInfo, deadline: number, opts: SettleRun): Promise<Settled> {
+  async function fundAndSettle(swapId: string, terms: TradeTerms, info: SwapInfo, deadline: number, opts: SettleRun): Promise<Settled> {
     if (owes(info, terms.party)) await step(opts, 'dvpAllocateLeg', swapId, info.swap, () => signDvp('dvpAllocateLeg', swapId, terms));
     const settled = await waitDvp(swapId, terms.party, (i) => i.swap.status === 'dvp_settled', deadline, `swap ${swapId} to settle`, opts.signal);
     // Allocation settlement moves the holdings themselves: there is no transfer left to accept.
@@ -1376,20 +1377,20 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     let order = await swap.get(orderId);
     assertCantonOrder(order);
     const self = await me();
-    if (order.status === 'open') {
+    const party = heldToKey(self.partyId ?? (await ownParty()));
+    const wasOpen = order.status === 'open';
+    if (wasOpen) {
       assertDvpOrder(order, 'was placed without dvp: true, so the venue would settle it as HTLC', 'Nothing was accepted.');
       // The ask is not the route: an off pair becomes HTLC. shortcut: the stand lists instruments, not pairs, so two listed instruments on an off pair still pass; check per pair once the API answers per pair.
       await dvpInstruments(order);
       const open = order;
       order = await step(opts, 'taking the order', null, open, () => acceptOrder(open, self.partyId ?? undefined, opts));
     }
-    if (order.opponentUserId && order.opponentUserId !== self.id) {
-      throw new SettleError(`order ${orderId} was taken by another account`, null, order);
+    if (order.opponentUserId ? order.opponentUserId !== self.id : !wasOpen) {
+      throw new SettleError(order.opponentUserId ? `order ${orderId} was taken by another account` : `order ${orderId} is ${order.status}, with no taker on record`, null, order);
     }
     // Accepted by this account (now, or on an earlier run): from here it is a trade, never called off.
     opts.onAccepted?.();
-    if (!self.partyId) throw new Error('the account has no party yet — run onboard()');
-    const party = self.partyId;
     order = await waitFor(() => swap.get(orderId), (o) => Boolean(o.swapId) || TERMINAL_ORDER_STATUSES.has(o.status), deadline, 'the maker to open the trade', null, opts.signal);
     const swapId = order.swapId;
     if (!swapId) throw new SettleError(`order ${orderId} is ${order.status}`, null, order);
@@ -1474,7 +1475,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw new SettleError(`swap ${swapId} is ${info.swap.status}: an allocation can only be withdrawn once the trade is dvp_expired`, swapId, info.swap);
     }
     const self = await me();
-    const party = self.partyId ?? (await ownParty());
+    const party = heldToKey(self.partyId ?? (await ownParty()));
     const result: Withdrawal = { swapId, withdrawn: [], gone: [], failed: [] };
     const locked = lockedLegs(info, party);
     if (locked.length === 0) return result;
@@ -1530,7 +1531,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     // The party the account has is the address its owner funds and the one this key must control.
     // Held to the key on every call — a party made just now, earlier, or by another client — and
     // before the preapproval: nothing is set up for a party that is not this key's.
-    if (!isPartyOfKey(session.publicKey, user.partyId)) throw new ForeignPartyError(user.partyId, 'records');
+    heldToKey(user.partyId);
     await enablePreapproval(call);
     return user;
   }
@@ -1560,8 +1561,8 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     return partyId;
   }
 
-  async function heldBalance(instrumentId: string) {
-    const raw = await http.get<{ balance?: unknown; holdingsCount?: number }>(`/tokens/balance/${encodeURIComponent(await ownParty())}/${encodeURIComponent(instrumentId)}`);
+  async function heldBalance(instrumentId: string, party?: string) {
+    const raw = await http.get<{ balance?: unknown; holdingsCount?: number }>(`/tokens/balance/${encodeURIComponent(party ?? (await ownParty()))}/${encodeURIComponent(instrumentId)}`);
     const amount = units(decimal(raw.balance));
     const malformed = amount < 0n ? `the API's ${instrumentId} balance ${String(raw.balance)} is not a non-negative decimal of at most ten places` : null;
     return { raw, amount, malformed };

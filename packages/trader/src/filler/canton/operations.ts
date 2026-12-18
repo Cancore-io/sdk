@@ -204,14 +204,13 @@ export class CantonOperations {
    */
   async run<K extends CantonOp>(op: K, params: CantonOpParams[K], check: CantonOpCheck<K>, hooks: RunHooks = {}): Promise<SubmittedOf<K>> {
     const { clock, logger } = this.options;
-    const halted = () => this.options.stopped?.() || hooks.halted?.() || false;
+    const halted = () => this.options.stopped?.() === true || hooks.halted?.() === true;
     const refuseHalted = () => {
       if (halted()) throw new FillerStoppedError(`${op}: stopped, nothing is submitted`);
     };
     refuseHalted();
     const request = await this.options.seal<CantonPrepare>({ type: 'canton.prepare', id: this.options.nextId(), op, params } as Unsealed<CantonPrepare>);
-    refuseHalted();
-    const prepared = (await this.options.rest.postCanton('prepare', request)).frame as unknown as PreparedOf<K>;
+    const prepared = (await this.options.rest.postCanton('prepare', request, halted)).frame as unknown as PreparedOf<K>;
     const operationId = prepared.operationId;
     const refuse = (detail: string): never => {
       throw new CantonRefusal('-', `${op}: ${detail}`);
@@ -263,25 +262,22 @@ export class CantonOperations {
 
   /**
    * `canton.submit`, idempotent per operationId: retried on a retryable refusal while attempts last.
-   * Once `halted`, no submit is posted: before the first post it throws `FillerStoppedError`, nothing reached the ledger;
+   * Once `halted`, no envelope is sealed and no submit is posted: before the first post it throws `FillerStoppedError`, nothing reached the ledger;
    * before a retry it throws the last failure, since the earlier post may have reached it.
    */
   private async submit<K extends CantonOp>(op: K, operationId: string, signatures: CantonSubmit['signatures'], halted?: () => boolean): Promise<SubmittedOf<K>> {
     const attempts = this.options.submitAttempts ?? 3;
     let failure: unknown;
-    const refuseHalted = (attempt: number) => {
-      if (halted?.()) throw attempt === 1 ? new FillerStoppedError(`${op}: stopped, nothing is submitted`) : failure;
-    };
     for (let attempt = 1; ; attempt++) {
-      refuseHalted(attempt);
+      if (halted?.()) throw attempt === 1 ? new FillerStoppedError(`${op}: stopped, nothing is submitted`) : failure;
       const message = await this.options.seal<CantonSubmit>({ type: 'canton.submit', id: this.options.nextId(), operationId, signatures });
-      refuseHalted(attempt);
       try {
-        const submitted = (await this.options.rest.postCanton('submit', message)).frame as unknown as SubmittedOf<K>;
+        const submitted = (await this.options.rest.postCanton('submit', message, halted)).frame as unknown as SubmittedOf<K>;
         if (submitted.operationId !== operationId || submitted.op !== op) throw new CantonRefusal('-', `${op}: the answer is for another operation`);
         this.options.logger.info('canton: submitted', { op, operationId, ...(submitted.updateId ? { updateId: submitted.updateId } : {}) });
         return submitted;
       } catch (error) {
+        if (error instanceof FillerStoppedError && attempt > 1) throw failure;
         if (!retryable(error) || attempt >= attempts) throw error;
         failure = error;
         this.options.logger.warn('canton: submit failed, trying again', { op, operationId, attempt, code: error instanceof GatewayError ? error.code : 'transport' });

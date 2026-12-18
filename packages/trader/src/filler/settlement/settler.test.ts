@@ -252,6 +252,57 @@ describe('settle from settle.attestations (T-33, T-34)', () => {
     expect(w.events.events.filter((e) => e.type === 'settled')).toEqual([{ type: 'settled', orderHash: w.orderHash, payout: '100', penaltyWithheld: '0', txRef: frame.txRef }]);
     expect(await w.settlement()).toMatchObject({ state: 'settled' });
   });
+
+  test('BUG-1681: order.settled lost — the sweep reads the intent settled and closes the confirmed settle; the order leaves the open orders; a late frame still lands', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await w.tick(1_000);
+    const [tx] = w.settles();
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed', txHash: tx!.hash });
+    expect(await w.store.listOpenOrders()).toEqual([w.orderHash.toLowerCase()]);
+
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: tx!.hash, reason: 'the intent is settled' });
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect(w.settles()).toHaveLength(1);
+    expect(w.events.events.filter((e) => e.type === 'settled')).toEqual([]);
+
+    const frame = { type: 'order.settled', orderHash: w.orderHash, payout: '100', fee: '5', penaltyWithheld: '0', txRef: tx!.hash };
+    await w.handlers.get('order.settled')!({ frame: frame as never, raw: new Uint8Array(), id: '0x01', channel: 'ws', firstSeen: true });
+    expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: tx!.hash, orderSettled: frame });
+    expect(w.events.events.filter((e) => e.type === 'settled')).toHaveLength(1);
+  });
+
+  test.each([
+    ['Opened (our settle reorged away)', 1],
+    ['Refunded', 3],
+  ])('BUG-1681: a confirmed settle whose intent reads %s fillConfirmations deep is left confirmed, with one settle-contradicted alert', async (_, status) => {
+    const w = await world();
+    await w.push(w.delivery());
+    await w.tick(1_000);
+    w.router.intents.get(w.orderHash.toLowerCase())!.status = status;
+    await w.settler.sweep();
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed' });
+    expect(await w.store.listOpenOrders()).toEqual([w.orderHash.toLowerCase()]);
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: `status ${status}` })]);
+  });
+
+  test('BUG-1681: a settle reorged and mined again reads Settled at the head alone: not closed, settle-contradicted; fillConfirmations deep it closes and the alert is re-armed', async () => {
+    const w = await world({ fillConfirmations: 3 });
+    await w.push(w.delivery());
+    await w.tick(10_000);
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed' });
+    w.router.intents.get(w.orderHash.toLowerCase())!.statusAtBlock = w.src.head;
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed' });
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: 'status 1' })]);
+    w.src.mine(2n);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'settled', reason: 'the intent is settled' });
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect((w.settler as unknown as { alerted: Set<string> }).alerted.has(`${w.orderHash.toLowerCase()}:settle-contradicted`)).toBe(false);
+  });
 });
 
 describe('signatures: only what settle accepts goes out', () => {
@@ -289,6 +340,24 @@ describe('signatures: only what settle accepts goes out', () => {
     const w = await world();
     await w.push(w.delivery({ signatures: [sign(ATTESTOR_KEYS[0]!, w.digestOf(w.proof))] }));
     expect(w.settles()).toHaveLength(0);
+    await w.push(w.delivery({}, 'rest'));
+    expect(w.settles()).toHaveLength(1);
+  });
+
+  test.each([
+    ['proof.orderHash missing', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, orderHash: undefined } })],
+    ['a signature without signer', (f: Record<string, unknown>) => ({ ...f, signatures: [{ signature: '0x00' }] })],
+    ['amountDelivered not decimal', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, amountDelivered: 'abc' } })],
+    ['refundAfter not decimal', (f: Record<string, unknown>) => ({ ...f, refundAfter: '0x10' })],
+    ['proof.destination shorter than bytes32', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, destination: '0x12' } })],
+    ['proof.filledAt beyond uint64', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, filledAt: '18446744073709551616' } })],
+  ])('BUG-1916: a frame with %s is refused as mismatch with a reason, and the next valid frame settles', async (_, poison) => {
+    const w = await world();
+    const bad = w.delivery();
+    const frame = poison(bad.frame as unknown as Record<string, unknown>, w.proof);
+    await w.push({ ...bad, frame: frame as never, raw: utf8ToBytes(JSON.stringify(frame)) });
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('mismatch') });
     await w.push(w.delivery({}, 'rest'));
     expect(w.settles()).toHaveLength(1);
   });
@@ -652,6 +721,15 @@ describe('review sdk#66', () => {
     expect(retry!.detail!.txHash).not.toBe(lost.hash);
     await w.tick(1_000);
     expect(await w.settlement()).toMatchObject({ state: 'confirmed', txHash: retry!.detail!.txHash });
+  });
+
+  test.each(['{"proof":{},"signatures":[]}', '{"proof":{},"signatures":[{}],"refundAfter":"soon"}'])('BUG-1916: load() refuses a stored frame (%s) whose fields are malformed before any rule or BigInt reads them, so the next frame replaces it', async (raw) => {
+    const w = await world();
+    await w.store.withOrder(w.orderHash, (tx) => tx.putAttestations({ orderHash: w.orderHash, attempt: 0, channel: 'ws', raw: new TextEncoder().encode(raw), verified: false, receivedAtMs: w.clock.now() }));
+    await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'mismatch' });
+    expect(await w.attestation()).toMatchObject({ reason: expect.stringContaining('does not parse (orderHash is malformed') });
+    await w.push(w.delivery({}, 'rest'));
+    expect(w.settles()).toHaveLength(1);
   });
 
   test.each(['{not json', '{"type":"settle.attestations"}', '{"proof":null,"signatures":[]}', '[]'])('load(): a stored frame that does not parse (%s) gets a reason, so the next frame replaces it', async (raw) => {
