@@ -73,9 +73,11 @@
     "node": ">=26"
   },
   "peerDependencies": {
-    "@cancore/wallet": "workspace:>=0.4.8 <1.0.0"
+    "@cancore/wallet": "workspace:^0.4.18"
   },
   "devDependencies": {
+    "@canton-network/core-ledger-proto": "1.20.0",
+    "@canton-network/core-tx-visualizer": "^1.12.0",
     "@noble/curves": "^2.4.0"
   },
   "scripts": {
@@ -83,9 +85,5 @@
     "prepack": "tsup --silent",
     "prepublishOnly": "pnpm run build",
     "spec:refresh": "node scripts/refresh-spec.mjs"
-  },
-  "dependencies": {
-    "@canton-network/core-ledger-proto": "1.20.0",
-    "@canton-network/core-tx-visualizer": "^1.12.0"
   }
 }
