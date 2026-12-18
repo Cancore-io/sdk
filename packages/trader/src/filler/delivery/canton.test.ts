@@ -43,7 +43,7 @@ const ASSET = { admin: `cancore::1220${'4f'.repeat(32)}`, id: 'CNRX' };
 
 type Step = 'commit' | 'refused-before-sign' | 'closed-at-prepare' | 'not-ready' | 'transport-after-sign' | 'closed-after-sign' | 'factory-untrusted' | 'registry-transfer-refused';
 
-function harness(opts: { validUntilSec?: number; validFromSec?: number; script: Step[] }) {
+function harness(opts: { validUntilSec?: number; validFromSec?: number; script: Step[]; beforeSign?: (call: number) => Promise<void> }) {
   const clock = new FakeClock(START);
   const store = new InMemoryFillerStore(clock);
   const events = createRecordingEventSink();
@@ -67,6 +67,7 @@ function harness(opts: { validUntilSec?: number; validFromSec?: number; script: 
   const script = [...opts.script];
   const calls: number[] = [];
   const asked: unknown[] = [];
+  const submits: string[] = [];
   const operations = {
     fill: async (expectation: unknown, hooks: RunHooks = {}) => {
       calls.push(clock.now());
@@ -77,7 +78,9 @@ function harness(opts: { validUntilSec?: number; validFromSec?: number; script: 
       if (step === 'not-ready') throw new GatewayError('CANTON_NOT_READY', true, 'the ticket opens later; fill from then');
       if (step === 'factory-untrusted') throw new GatewayError('REGISTRY_FACTORY_UNTRUSTED', true, 'delivery.fill: registry factory of DSO/Amulet is not in INTENT_FACTORY_PIN_ALLOWLIST; not pinned');
       if (step === 'registry-transfer-refused') throw new RegistryTransferRefusal('-', 'the transfer exercises Holding.EventLog_HoldingsChange on 00ee, a contract of the sender that is not a stated input');
+      await opts.beforeSign?.(calls.length);
       await hooks.onSigned?.('op-1');
+      submits.push(step);
       if (step === 'transport-after-sign') throw new CantonSubmitUnknown('delivery.fill', 'op-1', new Error('socket hang up'));
       if (step === 'closed-after-sign') throw new CantonSubmitUnknown('delivery.fill', 'op-1', new GatewayError('TICKET_CLOSED', true, 'already submitted'));
       return { type: 'canton.submitted', op: 'delivery.fill', operationId: 'op-1', updateId: 'upd-1', result: { receiptCid: '00cc' }, delivered: order.minReceived } as never;
@@ -102,7 +105,7 @@ function harness(opts: { validUntilSec?: number; validFromSec?: number; script: 
     clock.advance(ms);
     await Promise.all(results);
   };
-  return { clock, store, events, ticket, run, fill, seed, advance, calls, asked, make, operations, signer };
+  return { clock, store, events, ticket, run, fill, seed, advance, calls, asked, submits, make, operations, signer };
 }
 
 describe('Canton delivery: a commit (CAN-1867)', () => {
@@ -371,5 +374,92 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     await expect(h.run(stopped)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('another replica') });
     await h.advance(10_001);
     expect(h.calls).toHaveLength(0);
+  });
+});
+
+describe('Canton delivery: a replica that lost its claim while signing (BUG-1969)', () => {
+  test('TC-SDK-BUG-1969-01: replica A signs longer than its lease, replica B takes the claim over and commits → A submits nothing, the fill stays B\'s confirmed', async () => {
+    const h = harness({
+      script: ['commit', 'commit'],
+      beforeSign: async (call) => {
+        if (call !== 1) return;
+        h.clock.advance(60_001);
+        await expect(h.run(h.make('replica-2'))).resolves.toMatchObject({ status: 'sent' });
+      },
+    });
+    await h.seed(h.ticket);
+    await expect(h.run()).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    expect(h.calls).toHaveLength(2);
+    expect(h.submits).toHaveLength(1);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'confirmed', txRef: 'upd-1' });
+    expect(h.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    await h.advance(120_000);
+    expect(h.calls).toHaveLength(2);
+  });
+
+  test('TC-SDK-BUG-1969-02: B still holds the claim when A finishes signing → A submits nothing, keeps no sentAtMs of its own, looks again once B\'s lease ends', async () => {
+    const h = harness({
+      script: ['commit', 'closed-at-prepare'],
+      beforeSign: async (call) => {
+        if (call !== 1) return;
+        h.clock.advance(60_001);
+        await h.store.withOrder(ORDER_HASH, async (tx) => {
+          const fill = (await tx.getFill(0))!;
+          await tx.putFill({ ...fill, owner: 'replica-2', leaseUntilMs: h.clock.now() + 60_000 });
+        });
+      },
+    });
+    await h.seed(h.ticket);
+    await expect(h.run()).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    expect(h.submits).toHaveLength(0);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'pending', owner: 'replica-2' });
+    expect((await h.fill())?.sentAtMs).toBeUndefined();
+    await h.advance(59_999);
+    expect(h.calls).toHaveLength(1);
+    await h.advance(2);
+    expect(h.calls).toHaveLength(2);
+  });
+
+  test('TC-SDK-BUG-1969-03: A is stopped while it signs and loses its claim → it submits nothing and schedules no look again', async () => {
+    const a = { delivery: undefined as CantonDelivery | undefined };
+    const h = harness({
+      script: ['commit'],
+      beforeSign: async () => {
+        a.delivery!.stop();
+        h.clock.advance(60_001);
+        await h.store.withOrder(ORDER_HASH, async (tx) => {
+          const fill = (await tx.getFill(0))!;
+          await tx.putFill({ ...fill, owner: 'replica-2', leaseUntilMs: h.clock.now() + 60_000 });
+        });
+      },
+    });
+    a.delivery = h.make('replica-1');
+    await h.seed(h.ticket);
+    await expect(h.run(a.delivery)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    await h.advance(120_000);
+    expect(h.calls).toHaveLength(1);
+    expect(h.submits).toHaveLength(0);
+  });
+
+  test('TC-SDK-BUG-1969-04: A is stopped after it scheduled its look again → B\'s lease ends, nothing runs, A never claims, signs or submits again', async () => {
+    const h = harness({
+      script: ['commit', 'commit'],
+      beforeSign: async (call) => {
+        if (call !== 1) return;
+        h.clock.advance(60_001);
+        await h.store.withOrder(ORDER_HASH, async (tx) => {
+          const fill = (await tx.getFill(0))!;
+          await tx.putFill({ ...fill, owner: 'replica-2', leaseUntilMs: h.clock.now() + 60_000 });
+        });
+      },
+    });
+    const a = h.make('replica-1');
+    await h.seed(h.ticket);
+    await expect(h.run(a)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    a.stop();
+    await h.advance(120_000);
+    expect(h.calls).toHaveLength(1);
+    expect(h.submits).toHaveLength(0);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'pending', owner: 'replica-2' });
   });
 });
