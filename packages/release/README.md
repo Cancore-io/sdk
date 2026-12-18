@@ -18,6 +18,9 @@ npx @cancore/release@0.1.0 version --channel prod --cut --cut-branch dev   # a r
   trailer (`Ring-Bump:` is read too) beats conventional commits (`feat!:`, `fix(x)!:` or a
   `BREAKING CHANGE:` footer is major, `feat` minor, `fix`/`chore`/`docs`/... patch); nothing
   declared is patch. A major resets minor and patch: `1.4.2` + breaking = `2.0.0`.
+- `BREAKING CHANGE:` counts only in the footer, the same last paragraph a `Release-Bump:` trailer is
+  read from, with its text on the same line. A line quoted in the body, or a migration note in a
+  paragraph after the footer, does not make a major: put `Release-Bump: major` in the footer then.
 - A squash commit has one trailer block at the end of its full commit message. To override
   the release bump, place `Release-Bump:` in that block when merging. A generated co-author
   footer can follow it in the GitHub squash layout (PR-suffixed subject, bullet list, and

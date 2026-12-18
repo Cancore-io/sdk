@@ -33,7 +33,7 @@ function footerParagraphs(text: string): string[] {
   return generatedFooter ? paragraphs.slice(0, -2) : paragraphs;
 }
 
-// The last paragraph past the subject that is not author trailers alone: the one place a footer is read from.
+// The one place a footer is read from: Release-Bump and BREAKING CHANGE alike.
 function lastFooterLines(text: string): string[] | null {
   const footer = footerParagraphs(text).slice(1).reverse()
     .find((paragraph) => !paragraph.split('\n').every((line) => AUTHOR_TRAILER_RE.test(line)));
