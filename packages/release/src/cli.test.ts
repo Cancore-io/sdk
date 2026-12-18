@@ -1,8 +1,13 @@
-import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from './cli';
+
+jest.mock('node:child_process', () => {
+  const actual = jest.requireActual<typeof import('node:child_process')>('node:child_process');
+  return { ...actual, spawnSync: jest.fn(actual.spawnSync) };
+});
 
 type Repo = { work: string; origin: string; git: (...args: string[]) => string; commit: (message: string) => void; tags: () => string[]; originTags: () => string[] };
 
@@ -495,20 +500,17 @@ describe('release version --cut --cut-branch dev', () => {
 });
 
 describe('BUG-1935 release fails closed when git fails', () => {
-  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const realSpawnSync = jest.requireActual<typeof import('node:child_process')>('node:child_process').spawnSync;
+  const exit128: Partial<SpawnSyncReturns<string>> = { stdout: '', stderr: 'fatal: injected failure\n', status: 128, signal: null };
 
-  async function runWithFailingGit(r: Repo, failOn: string, argv: string[], env: Record<string, string> = {}) {
-    const bin = mkdtempSync(join(tmpdir(), 'cancore-release-bin-'));
-    roots.push(bin);
-    const fake = join(bin, 'git');
-    writeFileSync(fake, `#!/bin/sh\nfor a in "$@"; do [ "$a" = '${failOn}' ] && { echo 'fatal: injected failure' >&2; exit 128; }; done\nexec '${realGit}' "$@"\n`);
-    chmodSync(fake, 0o755);
-    const path = process.env.PATH;
-    process.env.PATH = `${bin}:${path}`;
+  async function runWithFailingGit(r: Repo, failOn: string, argv: string[], env: Record<string, string> = {}, failure = exit128) {
+    const spawn = jest.mocked(spawnSync);
+    spawn.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) =>
+      args.includes(failOn) ? failure : realSpawnSync(command, args, options)) as typeof spawnSync);
     try {
       return await run(r, argv, env);
     } finally {
-      process.env.PATH = path;
+      spawn.mockImplementation(realSpawnSync);
     }
   }
 
@@ -520,6 +522,16 @@ describe('BUG-1935 release fails closed when git fails', () => {
     expect(out.stdout).toBe('');
     expect(out.stderr).toMatch(/git log .*failed, nothing released: fatal: injected failure/);
     expect(r.tags()).toEqual(['v1.4.2']);
+    expect(r.originTags()).toEqual(['v1.4.2']);
+  });
+
+  it('git log killed for overflowing its buffer: exit 1 naming ENOBUFS, no tag', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat(api)!: drop the v1 order endpoint');
+    const enobufs = { stdout: 'fix: the newest commit only\0', stderr: '', status: null, signal: 'SIGTERM' as const, error: new Error('spawnSync git ENOBUFS') };
+    const out = await runWithFailingGit(r, 'log', ['version', '--channel', 'prod', '--cut'], {}, enobufs);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toMatch(/git log .*failed, nothing released: spawnSync git ENOBUFS/);
     expect(r.originTags()).toEqual(['v1.4.2']);
   });
 
