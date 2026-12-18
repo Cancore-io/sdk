@@ -511,6 +511,34 @@ describe('owner lock when the audit write fails', () => {
   });
 });
 
+describe('BUG-1929 an unlock that fails after the key is decrypted', () => {
+  const enospc = () => Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+  it.each(['createEngine', 'state write'] as const)('drops the key, keeps the daemon locked, and a retry starts the engine (%s fails)', async (which) => {
+    const { deps, getState } = fakeDeps([]);
+    const signerDestroy = jest.fn();
+    (deps.keystore.unlock as jest.Mock).mockImplementation(async () => ({ destroy: signerDestroy }));
+    const realCreate = deps.createEngine;
+    const create = jest.fn(realCreate);
+    deps.createEngine = create;
+    const realSave = deps.state.save;
+    if (which === 'createEngine') create.mockImplementationOnce(() => { throw enospc(); });
+    else deps.state.save = () => Promise.reject(enospc());
+    const d = createDispatcher(deps);
+
+    await expect(d.handle(req('unlock', { passphrase: 'right' }), { owner: true })).rejects.toThrow(/ENOSPC/);
+    expect(signerDestroy).toHaveBeenCalled();
+    expect(deps.keystore.lock).toHaveBeenCalled();
+    expect(getState().locked).toBe(true);
+    for (const r of create.mock.results.filter((x) => x.type === 'return')) expect(r.value.start).not.toHaveBeenCalled();
+    deps.state.save = realSave;
+    await expect(d.handle(order('1'), { owner: false })).rejects.toMatchObject({ code: ERROR.LOCKED });
+
+    await expect(d.handle(req('unlock', { passphrase: 'right' }), { owner: true })).resolves.toMatchObject({ result: { locked: false } });
+    expect(create.mock.results.at(-1)!.value.start).toHaveBeenCalled();
+    expect(getState().locked).toBe(false);
+  });
+});
+
 describe('the network comes from the API host (CAN-2979)', () => {
   it('refuses plain http to the dev host before any engine or API call', async () => {
     const fetchImpl = jest.fn();
