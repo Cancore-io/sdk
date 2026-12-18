@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadGrant, saveGrant } from './grant';
@@ -452,6 +452,25 @@ test('a forced reconnect revokes the grant it replaces, with that grant, once th
   expect(revoke?.headers.authorization).toBe('Bearer old');
   expect(calls[calls.length - 1]?.method).toBe('DELETE');
   expect(loadGrant(path, API)).toMatchObject({ token: 'new', sessionId: 'ses_2', expiresAt: 4_102_444_800 });
+});
+
+// BUG-1947 F-1: the key a library caller's slashed URL was stored under before the fix.
+test('BUG-1947 a forced reconnect revokes a grant stored under a slashed key before the fix', async () => {
+  const path = tempPath();
+  writeFileSync(path, JSON.stringify({ [`${API}/`]: { token: 'old', scopes: [], appName: 'Claude', obtainedAt: 1 } }), { mode: 0o600 });
+  const { fetchImpl, calls } = routingFetch({
+    'POST /auth/device/authorize': DEVICE_START,
+    'POST /auth/device/token': GRANTED,
+    'DELETE /auth/sessions/current': { status: 200, body: { revoked: true } },
+  });
+
+  const result = await forcedSession(path, fetchImpl).connectWallet({ force: true });
+
+  expect(result).toMatchObject({ status: 'granted' });
+  expect(result.warning).toBeUndefined();
+  expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.headers.authorization)).toEqual(['Bearer old']);
+  expect(Object.keys(JSON.parse(readFileSync(path, 'utf8')) as object)).toEqual([API]);
+  expect(loadGrant(path, API)?.token).toBe('new');
 });
 
 test('an old grant the server already refuses is simply replaced', async () => {

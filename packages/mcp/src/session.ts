@@ -8,7 +8,7 @@ import {
 } from './client';
 import { isWebPage } from './browser';
 import { AGENT_SCOPES, awaitGrant, startAuthorization, type DeviceStart, type PollOutcome } from './device';
-import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
+import { defaultGrantPath, forgetGrant, loadGrant, loadGrants, saveGrant } from './grant';
 
 export interface SessionConfig {
   /** Gateway root, e.g. https://api-dev.cancore.app */
@@ -165,7 +165,7 @@ export class CancoreSession {
   async #storeGrant(outcome: PollOutcome, token: string, appName: string): Promise<ToolResult> {
     // The grant this one replaces (a forced reconnect). Ended only after the
     // new one is stored: until then the old one is the only access there is.
-    const replaced = loadGrant(this.#grantPath, this.#config.apiBaseUrl);
+    const replaced = loadGrants(this.#grantPath, this.#config.apiBaseUrl).filter((grant) => grant.token !== token);
     const expiresMs = outcome.expiresAt ? Date.parse(outcome.expiresAt) : Number.NaN;
     saveGrant(this.#grantPath, this.#config.apiBaseUrl, {
       token: token,
@@ -174,7 +174,8 @@ export class CancoreSession {
       ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
       ...(Number.isFinite(expiresMs) ? { expiresAt: Math.floor(expiresMs / 1000) } : {}),
     });
-    const warning = replaced && replaced.token !== token ? await this.#revoke(replaced.token) : undefined;
+    const warnings = await Promise.all(replaced.map((grant) => this.#revoke(grant.token)));
+    const warning = warnings.find((message) => message !== undefined);
     return {
       status: 'granted',
       scopes: [...AGENT_SCOPES],
