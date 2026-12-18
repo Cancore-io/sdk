@@ -742,9 +742,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
         // Runs inside the key queue (see run): a concurrent unlock sees the engine, a lock waits and then wins.
         // Already unlocked: a second engine would run beside the first with a destroyed signer.
         if (engine) return { locked: false };
-        const nextSigner = await deps.keystore.unlock((p as Params<'unlock'>).passphrase).catch(() => {
-          throw new RpcFault(ERROR.LOCKED, 'unlock failed');
-        });
+        const nextSigner = await deps.keystore.unlock((p as Params<'unlock'>).passphrase).catch(() => { throw new RpcFault(ERROR.LOCKED, 'unlock failed'); });
         let nextEngine: Engine;
         let partyKnown = false;
         try {
@@ -756,8 +754,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
           deps.keystore.lock();
           throw err;
         }
-        signer = nextSigner;
-        engine = nextEngine;
+        [signer, engine] = [nextSigner, nextEngine];
         unlocks++;
         engine.start();
         // In the background: a slow API must not time the unlock out after the key is already loaded.
