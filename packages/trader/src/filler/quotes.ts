@@ -182,6 +182,16 @@ function uintOf(value: unknown, bound: bigint): bigint | undefined {
   return n !== undefined && n >= 0n && n < bound ? n : undefined;
 }
 
+/** The amounts and chains of a reconfirmed order; undefined when a field is malformed or no chain is its destination. */
+function reconfirmTerms(order: OrderJson): { minReceived: bigint; total: bigint; feeBps: bigint; chains: OrderChains } | undefined {
+  const minReceived = uintOf(order.minReceived, UINT256);
+  const total = uintOf(order.inputAmount, UINT256);
+  const feeBps = uintOf(order.feeBps, 65536n);
+  const chains = chainsOf(order);
+  if (!minReceived || total === undefined || feeBps === undefined || !chains || !isOrderOrigin(chains.origin)) return undefined;
+  return chains.canton || chains.destination ? { minReceived, total, feeBps, chains } : undefined;
+}
+
 export interface ReconcileReport {
   /** Items returned by `GET /v1/filler/quotes`. */
   seen: number;
@@ -329,19 +339,13 @@ export class QuoteDesk {
       this.options.logger.warn('quotes: quote.reconfirm for an order of another filler ignored', { orderHash });
       return { skipped: 'not-ours' };
     }
-    const minReceived = uintOf(order?.minReceived, UINT256);
+    const terms = order ? reconfirmTerms(order) : undefined;
     const amountOut = decimal(reconfirm.amountOut);
-    const total = uintOf(order?.inputAmount, UINT256);
-    const feeBps = uintOf(order?.feeBps, 65536n);
-    const origin = decimal(order?.originChainId);
-    if (!order || !minReceived || amountOut === undefined || total === undefined || origin === undefined || !isOrderOrigin(origin) || feeBps === undefined) {
-      return decline('malformed');
-    }
+    if (!terms || amountOut === undefined) return decline('malformed');
+    const { minReceived, total, feeBps, chains } = terms;
     if (amountOut !== minReceived) return decline('price-changed');
     // T-12: a Canton source pays by the ledger formula, never the EVM one.
-    const payoutOf = origin >= CANTON_ORIGIN_FLOOR ? cantonFillerPayout : evmFillerPayout;
-    const chains = chainsOf(order);
-    if (!chains || (!chains.canton && !chains.destination)) return decline('malformed');
+    const payoutOf = chains.origin >= CANTON_ORIGIN_FLOOR ? cantonFillerPayout : evmFillerPayout;
     if (!this.fillerForOrder(chains)) return decline('no-fill-key');
     if ((await this.options.store.getOverrides()).paused) return decline('paused');
 
