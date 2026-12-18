@@ -417,11 +417,11 @@ holdings, the registry-entry fetch and one `DeliveryReceipt` with the same terms
 `confirmed` with its update id as `txRef`, and settles on the EVM source with `fillRef =
 keccak256(utf8(updateId))`. A fill whose answer was lost (the order gone on the next try) is kept `sent`, and
 its settlement adopts the attested `fillRef` of a proof that is otherwise exactly its own. After `ticket.expired`
-`NO_SHOW`, `NO_SHOW_UNCONFIRMED` or `EXEMPT` — Cancore expires a ticket only after it read no `DeliveryReceipt` of
-the order past `validUntil` — such a fill, or a signed try still pending, is closed `failed` (`expired:
-ticket.expired …`, stage `fill.expired`, BUG-1710) by the delivery's resume and sweep once `validUntil` +
-`CANTON_LATE_COMMIT_MS` (5 min, past the synchronizer's ledger/record time tolerance) has passed, when no commit
-can still land; an attested proof that comes all the same settles it.
+`NO_SHOW`, `NO_SHOW_UNCONFIRMED` or `EXEMPT` — Cancore expires a Canton ticket only once its `DeliveryOrder_Cancel`
+consumed the live order, or, no live order left, it read no `DeliveryReceipt` again, so no Fill can land after —
+such a fill, or a signed try still pending, is closed `failed` (`expired: ticket.expired …`, stage `fill.expired`,
+BUG-1710) by the delivery's resume and sweep once `validUntil` + `CANTON_LATE_COMMIT_MS` (5 min, past the
+synchronizer's ledger/record time tolerance) has passed; an attested proof that comes all the same settles it.
 
 ## Quotes
 

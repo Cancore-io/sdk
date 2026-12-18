@@ -392,12 +392,14 @@ const UNFILLED_ON_EXPIRY = 'expired: ticket.expired';
 export const isCantonUnknown = (ticket: TicketRecord, fill: FillRecord | undefined): boolean =>
   ticket.issued?.form === 'canton' && !fill?.txRef && (fill?.state === 'sent' || (fill?.state === 'failed' && fill.reason?.startsWith(UNFILLED_ON_EXPIRY) === true));
 
-// Cancore sends these only after it read no DeliveryReceipt of the order past validUntil + grace (backend ticket-expiry.ts).
+// Cancore sends these only once its DeliveryOrder_Cancel consumed the live order, or with no live order left it read no
+// DeliveryReceipt again (backend ticket-attempt.service.ts `expireIfDue`, BUG-1710): no Fill can land after.
 const UNDELIVERED: ReadonlySet<string> = new Set(['NO_SHOW', 'NO_SHOW_UNCONFIRMED', 'EXEMPT']);
 
 /**
  * How long after `validUntil` a DeliveryOrder_Fill prepared before it may still commit: the synchronizer's
- * ledger/record time tolerance (60 s by default) with room to spare. Cancore's expiry grace (30 s) is shorter.
+ * ledger/record time tolerance (60 s by default) with room to spare. A second guard, for a Cancore that expired a ticket
+ * before it cancelled the order: its expiry grace (30 s) is shorter than that tolerance.
  */
 export const CANTON_LATE_COMMIT_MS = 5 * 60_000;
 
