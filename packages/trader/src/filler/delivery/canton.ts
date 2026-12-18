@@ -115,15 +115,18 @@ export class CantonDelivery {
     const validFrom = issued.validFrom ?? offer.validFrom;
     const held = await this.outsideWindow(ticket, validFrom, validUntilMs, signedBefore, existing !== undefined, again);
     if (held) return held;
-    const claimed = await store.withOrder(orderHash, async (tx) => {
+    const lost = await store.withOrder(orderHash, async (tx): Promise<DeliveryResult | undefined> => {
       const fill = await tx.getFill(attempt);
       const at = await store.now();
-      if (fill && (fill.state !== 'pending' || (fill.owner !== instanceId && (fill.leaseUntilMs ?? 0) > at))) return false;
+      if (fill && fill.state !== 'pending') return { status: 'tracking', ...(fill.txRef ? { detail: fill.txRef } : {}) };
+      // Lost the race to another replica's claim: looked at again once its lease runs out (BUG-1911).
+      const elsewhere = fill && this.heldElsewhere(fill, at, again);
+      if (elsewhere) return elsewhere;
       // `amount` is the most this delivery can move until the checked amount is known: an unknown outcome is bounded by it at settle.
       await tx.putFill({ orderHash, attempt, chain: `canton:${chainsOf(offer.order)!.canton!}`, txRef: '', amount: String(offer.amountOut), state: 'pending', owner: instanceId, leaseUntilMs: at + this.options.leaseMs, updatedAtMs: at, ...(fill?.sentAtMs ? { sentAtMs: fill.sentAtMs } : {}) });
-      return true;
+      return undefined;
     });
-    if (!claimed) return { status: 'tracking', detail: 'another replica is delivering it' };
+    if (lost) return lost;
 
     const sentAtMs = clock.now();
     let signedNow = false;

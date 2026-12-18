@@ -142,6 +142,20 @@ standSuite('CAN-1852: quotes against the real filler-gateway', GATEWAY_KEYS, () 
     expect(BigInt(String(reply.data.nonce))).toBeGreaterThan(firstQuote.nonce);
   }, 180_000);
 
+  test('BUG-1938: a reconfirm of an order whose destination is no chain — declined before the hook, no signature, no nonce', async () => {
+    if (!firstQuote) throw new Error('TC-SDK-1852-INT-01 left no quote');
+    const o = standOrder(1938_01);
+    const order = { ...o.order, minReceived: AMOUNT_OUT.toString(), destination: `0x${'00'.repeat(32)}` };
+    const asked = reconfirms.length;
+    const from = await cursor(STREAMS.quotes);
+    await command(STREAMS.quoteRequests, 'quote.reconfirm', { fillerId: env('STAND_FILLER_ID'), orderHash: o.orderHash, requestId: firstQuote.requestId, order, replyBy: Date.now() + 15_000 });
+    const reply = await until('quote.reconfirm.reply', async () => (await eventsAfter(STREAMS.quotes, from, (e) => e.kind === 'quote.reconfirm.reply' && e.data.orderHash === o.orderHash))[0], 30_000, stand.diagnostics);
+    expect(reply.data.accept).toBe(false);
+    expect(reply.data.sig).toBeUndefined();
+    expect(reply.data.nonce).toBeUndefined();
+    expect(reconfirms).toHaveLength(asked);
+  }, 120_000);
+
   test('TC-SDK-1852-INT-06: validUntil × 1000 exactly windowCloseAt + quoteTtlMs counts; a request without imbalanceHint reaches the hook without one', async () => {
     const r = await request();
     answers.set(r.requestId, (q) => ({ amountOut: AMOUNT_OUT, validUntil: BigInt((q.windowCloseAt + q.quoteTtlMs) / 1000) }));

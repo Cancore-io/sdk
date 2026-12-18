@@ -24,7 +24,7 @@
  * | V-C3 | the label binds the terms: that order's hash in the Canton source domain is `ticket.orderHash` and the intent's `orderHash` | `ESCROW_MISMATCH` |
  * | V-C4 | the give is committed to this filler: the allocation `allocationCid` is live, of a pinned registry template, `committed`, authorized by the owner, executors exactly operator and owner, `settlementDeadline == refundAfter`, legs exactly `payout` to the node's party and `fee` to the operator; of a CNRX registry, `lockedHoldingGuardian` is the pinned guardian | `ESCROW_NOT_OPEN` (not live), `ESCROW_MISMATCH` |
  * | V-C5 | the filler can be paid: `ticket.repayTo == keccak256(utf8(party))` (T-45), its `FillerRegistryEntry` is ACTIVE, and the instrument's pinned registry pays any party through a receipt-only allocation (`openReceipt`, T-9) | `TICKET_MISMATCH`, `OTHER` (detail `payout-not-ready`) |
- * | V-C6 | `refundAfter − fillDeadline ≥` the filler's own proof window for the destination, as V-E3 | `PROOF_WINDOW_TOO_SHORT` |
+ * | V-C6 | `refundAfter − fillDeadline ≥` the filler's own proof window for the destination, as V-E3 | `PROOF_WINDOW_TOO_SHORT`, `ESCROW_MISMATCH` (refundAfter or fillDeadline not unix seconds) |
  * | V-C7 | the settlement factory the owner approved into the intent is still the registry's (`settlementFactory.live`); absent on an older filler-gateway is a refusal too | `OTHER` (detail `payout-not-ready`), logged as a warning |
  *
  * `PAYOUT_NOT_READY` is a `TICKET_REFUSED` reason of filler-gateway, not a
@@ -86,6 +86,10 @@ export interface CantonSourceCheckInput {
 const qualified = (templateId: string): string => templateId.split(':').slice(1).join(':');
 const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n');
 const lower = (v: unknown): string => String(v).toLowerCase();
+const unixSeconds = (value: unknown, name: string): bigint => {
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) return BigInt(value);
+  throw new TicketRefusal('V-C6', 'ESCROW_MISMATCH', `${name} ${String(value)} is not unix seconds`);
+};
 
 /**
  * The EVM-form order of a Canton-source intent, built from its own fields
@@ -181,7 +185,7 @@ export async function checkCantonSource(input: CantonSourceCheckInput, pass: (ch
   pass('V-C5');
 
   // -- V-C6: the settlement window ----------------------------------------------------------------------
-  const window = BigInt(intent.refundAfter) - BigInt(intent.fillDeadline);
+  const window = unixSeconds(intent.refundAfter, 'refundAfter') - unixSeconds(intent.fillDeadline, 'fillDeadline');
   if (window < BigInt(input.requiredProofWindowSec)) {
     throw new TicketRefusal('V-C6', 'PROOF_WINDOW_TOO_SHORT', `refundAfter − fillDeadline = ${window} s < ${input.requiredProofWindowSec} s`);
   }

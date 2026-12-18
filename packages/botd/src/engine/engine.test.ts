@@ -43,6 +43,13 @@ describe('engine.findIntent', () => {
     expect(await e.findIntent(intent, [])).toBe('skewed');
     expect(await e.findIntent(intent, ['skewed'])).toBeUndefined();
   });
+
+  it('BUG-1946 an order whose amount dec() cannot read is skipped, not a failed lookup', async () => {
+    const items = [order({ id: 'exp', sourceAmount: '5e-8' }), order({ id: 'long', targetAmount: '10.00000000001' }), order({ id: 'same' })];
+    const e = await engineOver({ swap: { listMine: async () => ({ items }) } });
+    expect(await e.findIntent(intent, [])).toBe('same');
+    expect(await e.findIntent(intent, ['same'])).toBeUndefined();
+  });
 });
 
 describe("engine and serve's loop", () => {

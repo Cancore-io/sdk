@@ -114,14 +114,12 @@ function userCancelled(s: BotState, orderIds: string[]): BotState {
 function dropIntent(s: BotState, intent: OrderIntent): BotState {
   // Resolved already (by a tick or by the make itself): resolving it twice would double the book.
   if (!(s.intents ?? []).some((i) => i.key === intent.key)) return s;
-  return {
-    ...s,
-    intents: (s.intents ?? []).filter((i) => i.key !== intent.key),
-    strategies: intent.strategy
-      ? s.strategies?.map((r) => (r.strategyId === intent.strategy!.id ? { ...r, placed: r.placed.filter((t) => t !== intent.at) } : r))
-      : s.strategies,
-  };
+  return { ...s, intents: (s.intents ?? []).filter((i) => i.key !== intent.key), strategies: unplaced(s, intent) };
 }
+
+/** A strategy's placement of this intent undone, once: an order of the same millisecond keeps its own (BUG-1946). */
+const unplaced = (s: BotState, { strategy, at }: OrderIntent) =>
+  strategy ? s.strategies?.map((r) => (r.strategyId === strategy.id ? { ...r, placed: withoutOne(r.placed, at) } : r)) : s.strategies;
 
 /** An intent whose order exists: on the book under its id. */
 function adoptIntent(s: BotState, intent: OrderIntent, orderId: string): BotState {
@@ -246,7 +244,9 @@ export function createDispatcher(deps: Deps): Dispatcher {
     // A lock since the make started counts as a pause: nothing serves this order until the next unlock.
     const late = halted || engine !== e;
     if (!late || (await cancelResting(e, orderId, true)) !== 'cancelled') return false;
-    await mutate((s) => ({ ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId) }));
+    // BUG-1946: a cancelled order is a placement that did not happen, so a DCA places that seq again after unlock.
+    // Only by the call that unbooks it: a make and a tick both adopting this order must not undo the placement twice.
+    await mutate((s) => (booked(s, orderId) ? { ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId), strategies: unplaced(s, intent) } : s));
     return true;
   }
   /** The one place a fill is booked: serve's settle event and reconcile both come here, once per order id. */

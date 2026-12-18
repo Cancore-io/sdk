@@ -970,7 +970,7 @@ describe('write-ahead settlement recovery (CAN-1856 R2)', () => {
     await w.store.nonces.claimExpired({ chain: SRC, address: fillSigner.address, owner: 'foreign', ttlMs: 120_000 });
     await w.store.withOrder(w.orderHash, (tx) => tx.putSettlement({ orderHash: w.orderHash, attempt: 0, state: 'pending', owner: 'r1', leaseUntilMs: 0, updatedAtMs: w.clock.now() }));
     await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'unavailable' });
-    expect(await w.store.nonces.listOpen(SRC, fillSigner.address)).toEqual([{ ...record, owner: 'foreign', expiresAtMs: w.clock.now() + 120_000 }]);
+    expect(await w.store.nonces.listOpen(SRC, fillSigner.address)).toEqual([{ ...record, owner: 'foreign', expiresAtMs: w.clock.now() + 120_000, generation: record!.generation + 1 }]);
     expect((await w.settlement())!.txHash).toBeUndefined();
   });
 

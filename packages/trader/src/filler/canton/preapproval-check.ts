@@ -34,7 +34,7 @@
  * preapproval admits every instrument of its DSO, which is only `Amulet`).
  */
 import type { CantonOpParams, Hex } from '@cancore/contracts';
-import { field, isOwnParty, optionalParty, party, refuse, sameSet, textOf } from './checks';
+import { field, isOwnParty, optionalParty, party, refuse, sameSet, seconds, textOf } from './checks';
 import { CANTON_TRANSFER_FACTORIES, type CantonTransferFactory } from './factories';
 import type { CantonOpCheck, PreparedOf } from './operations';
 import type { CantonTransaction, DamlValue } from './transaction';
@@ -43,7 +43,6 @@ import type { CantonTransaction, DamlValue } from './transaction';
 const SKEW_MS = 60_000;
 
 const micros = (v: DamlValue): bigint => (v.t === 'timestamp' ? BigInt(v.v) : refuse('expected a Time'));
-const seconds = (value: unknown, name: string): bigint => (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? BigInt(value) : refuse(`${name} is not unix seconds`));
 
 /** `preapproval.create`: exactly the party's own preapproval with a pinned registry of `params.admin`. */
 export function checkPreapprovalCreate(expect: {

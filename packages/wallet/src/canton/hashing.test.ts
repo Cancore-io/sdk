@@ -362,6 +362,27 @@ describe('the plain view of a decoded transaction', () => {
     expect(() => transactionView(tx)).toThrow(/appears twice/);
   });
 
+  test.each(['__proto__', 'toString', 'constructor', '', '-1', '01', '1.0', ' 1', '2147483648', '99999999999'])('BUG-1936: a node id %j that is not a Canton NodeId is refused, never stored', (nodeId) => {
+    const tx = richTransaction();
+    tx.transaction!.nodes.push({ ...tx.transaction!.nodes[1]!, nodeId });
+    expect(() => transactionView(tx)).toThrow(/is not a node id/);
+  });
+
+  test('BUG-1936: two __proto__ nodes are refused, neither the duplicate check nor Object.keys can be bypassed', () => {
+    const tx = richTransaction();
+    tx.transaction!.nodes.push({ ...tx.transaction!.nodes[1]!, nodeId: '__proto__' }, { ...tx.transaction!.nodes[2]!, nodeId: '__proto__' });
+    expect(() => transactionView(tx)).toThrow(/is not a node id/);
+  });
+
+  test('BUG-1936: the largest Int32 node id is read, the nodes have no prototype', () => {
+    const tx = richTransaction();
+    tx.transaction!.nodes.push({ ...tx.transaction!.nodes[2]!, nodeId: '2147483647' });
+    const view = transactionView(tx);
+    expect(Object.getPrototypeOf(view.nodes)).toBeNull();
+    expect(Object.keys(view.nodes)).toContain('2147483647');
+    expect('toString' in view.nodes).toBe(false);
+  });
+
   // Each contract differs in its content, so only the contract id makes two of them one: the attack is X and X' under one id.
   const disclosedUnder = (contractId: string, k: number) => {
     const copy = structuredClone(richTransaction().metadata!.inputContracts[0]!);

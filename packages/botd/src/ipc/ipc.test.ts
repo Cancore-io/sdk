@@ -224,6 +224,94 @@ describe('ipc server', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('BUG-1944: after an oversize message a half-open peer cannot get anything more run, and the server drops it', async () => {
+    const path = join(dir, 's.sock');
+    const handler = jest.fn();
+    server = await listen(path, handler, { maxMessageBytes: 1024 });
+    const socket = createConnection({ path, allowHalfOpen: true });
+    socket.on('error', () => undefined);
+    const gone = new Promise((r) => socket.on('close', r));
+    const answered = new Promise<string>((r) => socket.once('data', (d) => r(d.toString())));
+    socket.write(`${'x'.repeat(2048)}\n${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'status', params: {} })}\n`);
+    expect(JSON.parse(await answered)).toMatchObject({ error: { code: ERROR.INVALID_REQUEST, message: 'message too large' } });
+    // One more byte is a second read: the request left in the buffer must not be parsed and run on it.
+    await new Promise((r) => setTimeout(r, 20));
+    if (!socket.destroyed) socket.write('x');
+    const dropped = await Promise.race([gone.then(() => true), new Promise((r) => setTimeout(() => r(false), 1500))]);
+    expect(handler).not.toHaveBeenCalled();
+    expect(dropped).toBe(true);
+  });
+
+  it('BUG-1944: requests still waiting when the peer disconnects never run', async () => {
+    const path = join(dir, 's.sock');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const started: unknown[] = [];
+    let firstStarted!: () => void;
+    const running = new Promise<void>((r) => (firstStarted = r));
+    const handler = async (r: RpcRequest) => {
+      started.push(r.id);
+      firstStarted();
+      await gate;
+      return { jsonrpc: JSONRPC_VERSION, id: r.id, result: {} } as RpcResponse;
+    };
+    server = await listen(path, handler, { maxInFlight: 1 });
+    const socket = createConnection(path);
+    await new Promise((r) => socket.once('connect', r));
+    socket.write(Array.from({ length: 20 }, (_, i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'status', params: {} })}\n`).join(''));
+    await running;
+    socket.destroy();
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(started).toEqual([0]);
+  });
+
+  it('BUG-1944: a peer that never reads its answers runs nothing more and is still dropped after an oversize message', async () => {
+    const path = join(dir, 's.sock');
+    const handler = jest.fn();
+    server = await listen(path, handler, { maxMessageBytes: 1024 });
+    const socket = createConnection(path);
+    socket.on('error', () => undefined);
+    socket.pause();
+    // Unread PARSE_ERROR answers fill the socket buffers, so the oversize answer cannot flush and only the deadline frees the slot.
+    socket.write(`${'x\n'.repeat(40_000)}${'x'.repeat(2048)}\n`);
+    await new Promise((r) => setTimeout(r, 100));
+    socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'status', params: {} })}\n`);
+    // A paused peer sees no close; a write into the dropped connection is what fails.
+    const dropped = await new Promise((resolve) => {
+      const probe = setInterval(() => socket.write('\n'), 200);
+      const giveUp = setTimeout(() => (clearInterval(probe), resolve(false)), 6000);
+      socket.once('error', () => (clearInterval(probe), clearTimeout(giveUp), resolve(true)));
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(dropped).toBe(true);
+    socket.destroy();
+  }, 10_000);
+
+  it('BUG-1944: a client that closes with calls still queued leaves none of them to run', async () => {
+    const path = join(dir, 's.sock');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const started: unknown[] = [];
+    let firstStarted!: () => void;
+    const running = new Promise<void>((r) => (firstStarted = r));
+    server = await listen(path, async (r) => {
+      started.push(r.method);
+      firstStarted();
+      await gate;
+      return { jsonrpc: JSONRPC_VERSION, id: r.id, result: {} } as RpcResponse;
+    }, { maxInFlight: 1 });
+    const client = await connect(path);
+    const calls = [client.call('status', {}), client.call('balances', {}), client.call('pause', {})].map((c) => c.catch(() => 'refused'));
+    await running;
+    client.close();
+    release();
+    expect(await Promise.all(calls)).toEqual(['refused', 'refused', 'refused']);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(started).toEqual(['status']);
+  });
+
   it('maps RpcFault to its code and hides other errors', async () => {
     const path = join(dir, 's.sock');
     server = await listen(path, async (r) => {

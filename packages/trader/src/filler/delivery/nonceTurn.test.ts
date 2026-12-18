@@ -67,7 +67,7 @@ describe('BUG-1586: sends of one replica never share a nonce taken empty (F-05)'
     const r = await replicaWithAbandonedNonce();
     const [gap] = await r.open();
     const fill = r.driver.withNonce((lease) => r.send(lease, { kind: 'fill', orderHash: ORDER_A, attempt: 0 }));
-    const cancel = r.driver.withEmptyNonce({ chain: DST, address: ME, nonce: gap!.nonce, owner: 'r1', expiresAtMs: 0 }, (lease) => r.send(lease, { kind: 'cancel' }));
+    const cancel = r.driver.withEmptyNonce({ chain: DST, address: ME, nonce: gap!.nonce, owner: 'r1', expiresAtMs: 0, generation: 0 }, (lease) => r.send(lease, { kind: 'cancel' }));
     await fill;
     expect(await cancel).toBeUndefined();
     expect(await r.open()).toEqual([{ nonce: 0n, orders: [ORDER_A] }]);

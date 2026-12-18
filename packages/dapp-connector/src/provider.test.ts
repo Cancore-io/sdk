@@ -884,3 +884,229 @@ describe('BUG-1925: CancoreProvider recovers from a dead grant and keeps the one
     });
   }
 });
+
+/** A wallet window that answers only when the test says so, and reports what is still attached to it. */
+function heldConsentWindow() {
+  const popup = { closed: false, postMessage: () => {}, close: () => void (popup.closed = true) };
+  const listeners = new Set<(event: MessageEventLike) => void>();
+  return {
+    popup,
+    listeners,
+    open: jest.fn(() => popup),
+    addEventListener: (_type: 'message', listener: (event: MessageEventLike) => void) => void listeners.add(listener),
+    removeEventListener: (_type: 'message', listener: (event: MessageEventLike) => void) =>
+      void listeners.delete(listener),
+    grant: (token: string) => {
+      for (const listener of [...listeners]) {
+        listener({
+          origin: 'https://app-dev.cancore.app',
+          source: popup,
+          data: { type: 'cancore:connect-result', ...SESSION, token },
+        });
+      }
+    },
+  };
+}
+
+describe('BUG-1942: CancoreProvider keeps one retry timer and one consent ceremony, and lets go of both', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('BUG-1942: a second connect joins the running ceremony instead of reloading the popup', async () => {
+    const win = heldConsentWindow();
+    const { fetchImpl, calls } = transport(() => ({ body: { result: { ticket: 't' } } }));
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      fetchImpl,
+      openStream: () => fakeStream(),
+      win,
+    });
+
+    const first = provider.request({ method: 'connect' });
+    const second = provider.request({ method: 'connect' });
+    win.grant('cs_fresh');
+    await Promise.all([first, second]);
+
+    expect(win.open).toHaveBeenCalledTimes(1);
+    expect(calls.every((call) => call.init.headers.Authorization === 'Bearer cs_fresh')).toBe(true);
+    expect(win.listeners.size).toBe(0);
+  });
+
+  it.each([1, 2, 3, 4, 5])(
+    'BUG-1942: a connect %i microtask(s) after the grant arrived joins the finished ceremony',
+    async (ticks) => {
+      const win = heldConsentWindow();
+      const { fetchImpl, calls } = transport(() => ({ body: { result: { ticket: 't' } } }));
+      const provider = new CancoreProvider({
+        host: 'https://app-dev.cancore.app',
+        fetchImpl,
+        openStream: () => fakeStream(),
+        win,
+      });
+
+      const first = provider.request({ method: 'connect' });
+      win.grant('cs_fresh');
+      const second = (async () => {
+        for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+        return provider.request({ method: 'connect' });
+      })();
+      await Promise.all([first, second]);
+
+      expect(win.open).toHaveBeenCalledTimes(1);
+      expect(win.listeners.size).toBe(0);
+      expect(calls.every((call) => call.init.headers.Authorization === 'Bearer cs_fresh')).toBe(true);
+    },
+  );
+
+  it('BUG-1942: once the grant a ceremony brought dies, the next connect asks the user again', async () => {
+    const win = heldConsentWindow();
+    let revoked = false;
+    const revokedBody = { error: { code: RpcCode.UNAUTHORIZED, message: 'grant revoked' } };
+    const fetchImpl = jest.fn(async (_url: string, _init: RequestInitLike) =>
+      revoked
+        ? { ok: false, status: 401, json: async () => revokedBody }
+        : { ok: true, status: 200, json: async () => ({ result: { ticket: 't' } }) },
+    );
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      fetchImpl,
+      openStream: () => fakeStream(),
+      win,
+    });
+
+    const first = provider.request({ method: 'connect' });
+    win.grant('cs_first');
+    await first;
+    revoked = true;
+    await failure(provider.request({ method: 'status' }));
+    revoked = false;
+    const second = provider.request({ method: 'connect' });
+    win.grant('cs_second');
+    await second;
+
+    expect(win.open).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls.at(-1)![1].headers.Authorization).toBe('Bearer cs_second');
+  });
+
+  it('BUG-1942: close during the ceremony ends it: popup closed, listener gone, no connect sent', async () => {
+    jest.useFakeTimers();
+    const win = heldConsentWindow();
+    const { fetchImpl } = transport(() => ({ body: { result: null } }));
+    const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
+
+    const connecting = failure(provider.request({ method: 'connect' }));
+    provider.close();
+    win.grant('cs_late');
+
+    expect((await connecting).code).toBe(RpcCode.DISCONNECTED);
+    expect(win.popup.closed).toBe(true);
+    expect(win.listeners.size).toBe(0);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('BUG-1942: disconnect during the ceremony ends it, so no grant is stored after the dApp let go', async () => {
+    const win = heldConsentWindow();
+    const { fetchImpl } = transport(() => ({ body: { result: null } }));
+    const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
+
+    const connecting = failure(provider.request({ method: 'connect' }));
+    await failure(provider.request({ method: 'disconnect' }));
+    win.grant('cs_late');
+
+    expect((await connecting).code).toBe(RpcCode.DISCONNECTED);
+    expect(win.popup.closed).toBe(true);
+    expect(win.listeners.size).toBe(0);
+    expect((await failure(provider.request({ method: 'status' }))).code).toBe(RpcCode.DISCONNECTED);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each(['close', 'disconnect'] as const)(
+    'BUG-1942: %s after the grant arrived but before connect resumed still cancels that connect',
+    async (how) => {
+      const win = heldConsentWindow();
+      const { fetchImpl } = transport(() => ({ body: { result: null } }));
+      const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
+
+      const connecting = failure(provider.request({ method: 'connect' }));
+      win.grant('cs_late');
+      if (how === 'close') provider.close();
+      else void provider.request({ method: 'disconnect' }).catch(() => {});
+
+      expect((await connecting).code).toBe(RpcCode.DISCONNECTED);
+      expect((await failure(provider.request({ method: 'status' }))).code).toBe(RpcCode.DISCONNECTED);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it('BUG-1942: a connect after close runs a ceremony of its own, which a later connect joins', async () => {
+    const win = heldConsentWindow();
+    const { fetchImpl } = transport(() => ({ body: { result: null } }));
+    const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
+
+    const cancelled = failure(provider.request({ method: 'connect' }));
+    provider.close();
+    win.popup.closed = false;
+    const next = provider.request({ method: 'connect' });
+    await cancelled;
+    await flush();
+    const joined = provider.request({ method: 'connect' });
+    win.grant('cs_fresh');
+    await Promise.all([next, joined]);
+
+    expect(win.open).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls.at(-1)![1].headers.Authorization).toBe('Bearer cs_fresh');
+  });
+
+  it.each(['close', 'disconnect'] as const)('BUG-1942: %s clears the pending stream retry timer', async (how) => {
+    jest.useFakeTimers();
+    const stream = fakeStream();
+    const { fetchImpl } = transport(() => ({ body: { result: { ticket: 't' } } }));
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      session: SESSION,
+      fetchImpl,
+      openStream: () => stream,
+    });
+
+    await provider.request({ method: 'connect' });
+    stream.fire('error', '');
+    expect(jest.getTimerCount()).toBe(1);
+    if (how === 'close') provider.close();
+    else await provider.request({ method: 'disconnect' });
+
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('BUG-1942: a newer stream failure supersedes the pending retry instead of starting a second chain', async () => {
+    const opened = [fakeStream(), fakeStream(), fakeStream()];
+    const handout = [...opened];
+    const { fetchImpl, calls } = transport(() => ({ body: { result: { ticket: 't' } } }));
+    const { scheduled, schedule } = retries();
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      session: SESSION,
+      fetchImpl,
+      openStream: () => handout.shift()!,
+      schedule,
+    });
+    const tickets = () => calls.filter((call) => call.init.body.includes('cancore_streamTicket')).length;
+
+    await provider.request({ method: 'connect' });
+    opened[0]!.fire('error', '');
+    // A manual connect brings stream 2 up before the first retry fires; then stream 2 drops too.
+    await provider.request({ method: 'connect' });
+    opened[1]!.fire('error', '');
+    expect(scheduled).toHaveLength(2);
+    expect(tickets()).toBe(2);
+
+    scheduled[0]!.run();
+    await flush();
+    expect(tickets()).toBe(2);
+
+    scheduled[1]!.run();
+    await flush();
+    expect(tickets()).toBe(3);
+    expect(handout).toHaveLength(0);
+    expect(scheduled).toHaveLength(2);
+  });
+});

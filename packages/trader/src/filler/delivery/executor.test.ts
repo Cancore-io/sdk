@@ -1052,6 +1052,250 @@ describe('review sdk#65', () => {
   });
 });
 
+describe('BUG-1911: a pending claim of a replica that died before its nonce is taken over', () => {
+  /** Every timer scheduled from now on: whether it was cancelled. */
+  const timers = (w: Awaited<ReturnType<typeof world>>) => {
+    const schedule = w.clock.schedule.bind(w.clock);
+    const cancelled: boolean[] = [];
+    w.clock.schedule = (delayMs, callback) => {
+      const i = cancelled.push(false) - 1;
+      const cancel = schedule(delayMs, callback);
+      return () => ((cancelled[i] = true), cancel());
+    };
+    return cancelled;
+  };
+  const deadClaim = (w: Awaited<ReturnType<typeof world>>, leaseUntilMs: number) =>
+    w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '100', state: 'pending', owner: 'r2', leaseUntilMs, updatedAtMs: w.clock.now() }));
+
+  test('TC-SDK-BUG-1911-01: its lease still runs → tracked, looked at again when it ends, and the fill goes out', async () => {
+    const w = await world();
+    await deadClaim(w, w.clock.now() + 5_000);
+    const scheduled = timers(w);
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
+    await w.tick(4_000);
+    expect(scheduled).toHaveLength(1); // one timer for the lease end, no polling before it
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(2_000);
+    expect(w.fills()).toHaveLength(1);
+    expect(await fillOf(w)).toMatchObject({ state: expect.stringMatching(/^(sent|included|confirmed)$/) });
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-02: another replica claims between the read and the claim → looked at again when its lease ends', async () => {
+    const w = await world();
+    const listOpen = w.store.nonces.listOpen.bind(w.store.nonces);
+    let raced = false;
+    w.store.nonces.listOpen = async (...args: Parameters<typeof listOpen>) => {
+      if (!raced) {
+        raced = true;
+        await deadClaim(w, w.clock.now() + 5_000);
+      }
+      return listOpen(...args);
+    };
+    const executor = w.executor('r1');
+    const lost = await executor.deliver(w.orderHash, 0);
+    expect(lost).toMatchObject({ status: 'tracking' });
+    expect(lost.detail).toBeUndefined(); // the claim CAS, not the read before it
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-03: stop() cancels the takeover timer; nothing is taken over once the lease ends', async () => {
+    const w = await world();
+    await deadClaim(w, w.clock.now() + 5_000);
+    const cancelled = timers(w);
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    expect(cancelled).toEqual([false]);
+    executor.stop();
+    expect(cancelled).toEqual([true]);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(0);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+  });
+
+  /** Another replica's claim written over this one's while this one is still working on the attempt. */
+  const stolen = (w: Awaited<ReturnType<typeof world>>) => deadClaim(w, w.clock.now() + 5_000);
+
+  test('TC-SDK-BUG-1911-05: the claim is lost while the approve waits, the new owner dies → taken over when its lease ends', async () => {
+    const w = await world({ allowance: 0n });
+    w.dst.minTip = 10n ** 12n; // the approve is stuck
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 });
+    const delivering = executor.deliver(w.orderHash, 0);
+    await w.tick(1_000);
+    await stolen(w);
+    w.dst.minTip = 0n;
+    await w.tick(2_000);
+    expect(await delivering).toMatchObject({ status: 'tracking', detail: 'another replica took the attempt over' });
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(5_000);
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-06: the claim is lost right before the nonce, the new owner dies → taken over when its lease ends', async () => {
+    const w = await world();
+    const request = w.dst.request.bind(w.dst);
+    let estimated = false;
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+      const answer = await request<T>(req);
+      if (req.method === 'eth_estimateGas' && !estimated) {
+        estimated = true;
+        await stolen(w);
+      }
+      return answer;
+    };
+    const executor = w.executor('r1');
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica took the attempt over' });
+    expect(w.fills()).toHaveLength(0);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(1);
+    executor.stop();
+  });
+
+  /** A promise the test resolves: the replica that waits on it stays stuck there. */
+  const gate = () => {
+    let open!: () => void;
+    const shut = new Promise<void>((resolve) => (open = resolve));
+    return { shut, open };
+  };
+
+  test.each([
+    ['reading the nonce', 'rpc'],
+    ['signing', 'signer'],
+  ] as const)('TC-SDK-BUG-1911-07: a live replica stuck %s past its claim sends nothing once another replica took the attempt over', async (_label, where) => {
+    const w = await world();
+    const stuck = gate();
+    let held = false;
+    const request = w.dst.request.bind(w.dst);
+    if (where === 'rpc') {
+      w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+        if (req.method === 'eth_getTransactionCount' && !held) {
+          held = true;
+          await stuck.shut;
+        }
+        return request<T>(req);
+      };
+    }
+    const slowSigner = Object.create(fillSigner) as typeof fillSigner;
+    slowSigner.signTransaction = async (input) => {
+      if (!held) {
+        held = true;
+        await stuck.shut;
+      }
+      return fillSigner.signTransaction(input);
+    };
+    const r1 = w.executor('r1', undefined, where === 'signer' ? { fillSigners: { 'eip155:56': fillSigner, [DST]: slowSigner } } : {});
+    const r2 = w.executor('r2');
+    const first = r1.deliver(w.orderHash, 0);
+    await w.tick(1_000);
+    expect(held).toBe(true);
+    expect(await r2.deliver(w.orderHash, 0)).toMatchObject({ status: 'tracking', detail: 'another replica is sending it' });
+    await w.tick(12_000);
+    expect(w.fills()).toHaveLength(1);
+    const taken = await fillOf(w);
+    expect(taken).toMatchObject({ state: 'confirmed' });
+    stuck.open();
+    expect(await first).toMatchObject({ status: 'waiting', detail: expect.stringContaining('refused before its record') });
+    await w.tick(12_000);
+    expect(w.fills()).toHaveLength(1);
+    expect(await fillOf(w)).toEqual(taken);
+    r1.stop();
+    r2.stop();
+  });
+
+  test('TC-SDK-BUG-1911-11: a nonce record that stalls past its lease while the same replica re-leases that nonce is refused', async () => {
+    const w = await world();
+    const stuck = gate();
+    let held = false;
+    const recordTransaction = w.store.nonces.recordTransaction.bind(w.store.nonces);
+    w.store.nonces.recordTransaction = async (...args: Parameters<typeof recordTransaction>) => {
+      if (!held) {
+        held = true;
+        await stuck.shut;
+      }
+      return recordTransaction(...args);
+    };
+    const r1 = w.executor('r1');
+    const r2 = w.executor('r2');
+    const first = r1.deliver(w.orderHash, 0);
+    await w.tick(1_000);
+    expect(held).toBe(true);
+    await w.tick(6_000);
+    // The sweep of r1: its own empty nonce, expired, is leased to it again.
+    expect(await w.store.nonces.claimExpired({ chain: DST, address: fillSigner.address, owner: 'r1', ttlMs: 5_000 })).toHaveLength(1);
+    await r2.deliver(w.orderHash, 0);
+    expect(w.fills()).toHaveLength(1);
+    stuck.open();
+    expect(await first).not.toMatchObject({ status: 'sent' });
+    expect(w.fills()).toHaveLength(1);
+    await r1.start(); // its sweep fills the gap on nonce 0, so the fill of r2 on nonce 1 can be mined
+    await w.tick(12_000);
+    expect(w.fills()).toHaveLength(1);
+    expect(await fillOf(w)).toMatchObject({ state: 'confirmed', nonce: '1' });
+    r1.stop();
+    r2.stop();
+  });
+
+  test('TC-SDK-BUG-1911-08: the record another replica wrote while the nonce record was being written is not overwritten', async () => {
+    const w = await world();
+    const takenOver = { orderHash: w.orderHash, attempt: 0, chain: DST, txRef: `0x${'bb'.repeat(32)}`, nonce: '9', amount: '100', state: 'confirmed' as const, updatedAtMs: w.clock.now() };
+    const recordTransaction = w.store.nonces.recordTransaction.bind(w.store.nonces);
+    w.store.nonces.recordTransaction = async (...args: Parameters<typeof recordTransaction>) => {
+      await w.store.withOrder(w.orderHash, (tx) => tx.putFill(takenOver));
+      return recordTransaction(...args);
+    };
+    const executor = w.executor('r1');
+    await executor.deliver(w.orderHash, 0);
+    expect(await fillOf(w)).toEqual(takenOver);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-09: a revert on a nonce the record does not name leaves the record of the replica that took over', async () => {
+    const w = await world();
+    w.dst.minTip = 10n ** 12n; // the fill of r1 waits in the mempool
+    const executor = w.executor('r1', { ...TIMING, replaceAfterMs: 600_000 });
+    expect(await executor.deliver(w.orderHash, 0)).toMatchObject({ status: 'sent' });
+    const takenOver = { ...(await fillOf(w))!, txRef: `0x${'bb'.repeat(32)}`, nonce: '9', state: 'sent' as const };
+    await w.store.withOrder(w.orderHash, (tx) => tx.putFill(takenOver));
+    w.dst.router(DST_ROUTER).filled.set(w.orderHash.toLowerCase(), w.dst.head); // the fill of r2 went in first: the one of r1 reverts
+    w.dst.minTip = 0n;
+    await w.tick(10_000);
+    // BUG-1710: the final stage is the closing replica's; r1 closed nothing.
+    expect(w.stages('fill.reverted')).toHaveLength(0);
+    expect(await fillOf(w)).toEqual(takenOver);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1911-10: stop() while the takeover reads the store → no timer is left behind', async () => {
+    const w = await world();
+    await deadClaim(w, w.clock.now() + 5_000);
+    const read = gate();
+    const withOrder = w.store.withOrder.bind(w.store);
+    let calls = 0;
+    w.store.withOrder = (async (...args: Parameters<typeof withOrder>) => {
+      if (++calls === 3) await read.shut; // the takeover's read, after the ticket and the fill record
+      return withOrder(...args);
+    }) as typeof withOrder;
+    const executor = w.executor('r1');
+    let settled = false;
+    const delivering = executor.deliver(w.orderHash, 0).finally(() => (settled = true));
+    await flush();
+    expect(calls).toBe(3);
+    expect(settled).toBe(false);
+    const scheduled = timers(w);
+    executor.stop();
+    read.open();
+    expect(await delivering).toMatchObject({ status: 'tracking' });
+    expect(scheduled).toEqual([]);
+    await w.tick(6_000);
+    expect(w.fills()).toHaveLength(0);
+  });
+});
+
 describe('CAN-2894: executedFill canonicality', () => {
   const otherHash = `0x${'ab'.repeat(32)}` as Hex;
   const staleBlockHash = `0x${'cd'.repeat(32)}` as Hex;
