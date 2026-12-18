@@ -86,7 +86,11 @@ It connects only after logging in.
   token is renewed 30 s before `expiresAt`, so a reconnect never offers an expired one. A failed login is
   retried with the reconnect backoff, always from a fresh challenge (a 401 of `POST /v1/filler/auth` means
   the challenge is gone). The login routes refuse unsigned until they have checked a signature; such a
-  refusal is only a hint for the retry. The token never goes to the logger.
+  refusal is only a hint for the retry. The token never goes to the logger. A login unfinished within
+  `transport.loginTimeoutMs` fails, and so does every REST call and `restToken()` waiting on it (a plain
+  `Error`, `… no answer within N ms`, not a `GatewayError`); the next call logs in afresh. A ticket POST
+  waits at most `TICKET_POST_TIMEOUT_MS` (2 s) for the token and as long again for its answer; a POST whose
+  token wait timed out is never sent.
 - **Connect.** Every (re)connect takes a valid token first, then calls the `WebSocketFactory` with the
   subprotocols `['cancore-filler.v1', 'bearer.<token>']`. filler-gateway authenticates the upgrade and sends
   `auth.ok` first; until it arrives the SDK sends nothing. A refused upgrade (400/401/403/429/503: an error and
@@ -253,7 +257,9 @@ receipted ──► pending ──► sent ──► included ──► confirme
   A fill still pending after `delivery.replaceAfterMs` (30 s) is replaced on its nonce with both fees raised
   by `delivery.feeBumpPercent` (15 %, at least 10), while `validUntil` has not passed and never above
   `chains.<caip2>.maxFeePerGasWei`. Once the chain's own time is past `validUntil` the fill can never succeed,
-  and its nonce is freed by a zero-value transfer to self.
+  and its nonce is freed by a zero-value transfer to self. When that transfer cannot be mined either (capped, or
+  stale), a block `fillConfirmations` deep stamped after `validUntil` with `filled(orderHash)` false closes the
+  fill `failed` (`expired: …`, stage `fill.expired`, BUG-1710); the nonce stays tracked until it is freed.
 - **Replacement caps** (F-3, R-14). A `fill` or `approve` is never replaced above 3× the first
   `maxFeePerGas` on its nonce (`REPLACEMENT_FEE_CAP_MULTIPLE`); a `cancel` counts from its own first
   cancel, so a fill stuck at its cap can always be cancelled up to `maxFeePerGasWei`. A `settle` has no relative cap — capping it
@@ -284,7 +290,7 @@ receipted ──► pending ──► sent ──► included ──► confirme
   approve in flight on any nonce of the key holds back the next); a token that refuses to change a non-zero
   allowance is approved to zero first.
 - **Events.** `filled { orderHash, attempt, txHash, amount }` once confirmed; stages `fill.sent` (nonce,
-  gas limit, fees), `fill.replaced`, `fill.included`, `fill.reorged`, `fill.reverted`, `fill.cancelled`,
+  gas limit, fees), `fill.replaced`, `fill.included`, `fill.reorged`, `fill.reverted`, `fill.cancelled`, `fill.expired`,
   `fill.confirmed` (`gasUsed`, `effectiveGasPrice`, `latencyMs`, `replacements`), `fill.refused`,
   `approve.sent`, `approve.confirmed`, `tx.capped`, `gas.unpriced`; `gas` for every own transaction.
 - **Gas** (`gas`, `GasSpentEvent`) — the cost of every own EVM transaction once its block is

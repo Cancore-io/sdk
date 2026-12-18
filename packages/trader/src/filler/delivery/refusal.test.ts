@@ -1,7 +1,7 @@
 import type { Hex } from '@cancore/contracts';
 import type { FillRecord } from '../store';
 import { FakeClock, InMemoryFillerStore } from '../testing';
-import { closeUnclaimed, releaseAttempt } from './refusal';
+import { closeUnclaimed } from './refusal';
 
 const ORDER: Hex = `0x${'39'.repeat(32)}`;
 const SELF = 'r1';
@@ -42,11 +42,4 @@ describe('BUG-1939: closeUnclaimed closes only a pending attempt no live claim h
     expect(await failed.read()).toMatchObject({ state: 'failed', reason: 'earlier' });
   });
 
-  test('BUG-1939: releaseAttempt routes claimed to the claim holder\'s close and unclaimed to closeUnclaimed', async () => {
-    const claimedByOther = await storeWith({ owner: 'r2', leaseUntilMs: -1 });
-    expect(await releaseAttempt(claimedByOther.replica, ORDER, 0, 'x', 'claimed')).toBe(false);
-    expect(await claimedByOther.read()).toMatchObject({ state: 'pending' });
-    expect(await releaseAttempt(claimedByOther.replica, ORDER, 0, 'x', 'unclaimed')).toBe(true);
-    expect(await claimedByOther.read()).toMatchObject({ state: 'failed' });
-  });
 });

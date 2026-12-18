@@ -7,7 +7,7 @@ import { decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../cha
 import { ChainReadError } from '../chain/client';
 import { RouterReader } from '../chain/router';
 import { Executor } from '../delivery/executor';
-import { LeaseLostError } from '../delivery/transactions';
+import { LeaseLostError, type TransactionReceipt } from '../delivery/transactions';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { EvmRpcRequest } from '../rpc';
@@ -448,6 +448,19 @@ describe('BUG-1939: a late failure of an older settle never reopens a closed set
     expect(await w.settlement()).toEqual(confirmed);
     await w.settler.sweep();
     expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: confirmed!.txHash });
+  });
+
+  test('BUG-1939: an older settle reverted while the intent still reads open leaves a confirmed settlement and raises no settle-reverted', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await w.tick(1_000);
+    const confirmed = await w.settlement();
+    expect(confirmed).toMatchObject({ state: 'confirmed' });
+    w.router.intents.get(w.orderHash.toLowerCase())!.status = 1;
+    const older = { hash: `0x${'5f'.repeat(32)}`, kind: 'settle', orderHash: w.orderHash, attempt: 0 } as InFlightTransaction;
+    await w.executor['settleListener']!(SRC, older, { status: 0, blockNumber: w.src.head } as TransactionReceipt);
+    expect(await w.settlement()).toEqual(confirmed);
+    expect(w.stages('settle.alert').map((e) => e.detail?.kind)).not.toContain('settle-reverted');
   });
 });
 
