@@ -105,20 +105,16 @@ export async function listen(socketPath: string, handler: Handler, options: List
 
   const server = createServer((socket) => {
     sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => socket.destroy());
     let buffer = Buffer.alloc(0);
     // One peer cannot run unbounded work at once by pipelining: at most maxInFlight run, the rest wait,
     // and the socket stops reading while any wait, so the queue never outgrows one read.
     let inFlight = 0;
     const waiting: RpcRequest[] = [];
-    socket.on('close', () => {
-      sockets.delete(socket);
-      waiting.length = 0;
-    });
-    socket.on('error', () => socket.destroy());
     // After an oversize message nothing more from this peer may run, even if it keeps writing into a half-open socket.
     const rejectOversize = () => {
       buffer = Buffer.alloc(0);
-      waiting.length = 0;
       socket.removeAllListeners('data');
       socket.pause();
       socket.end(TOO_LARGE, () => socket.destroy());

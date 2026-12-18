@@ -247,8 +247,11 @@ describe('ipc server', () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const started: unknown[] = [];
+    let firstStarted!: () => void;
+    const running = new Promise<void>((r) => (firstStarted = r));
     const handler = async (r: RpcRequest) => {
       started.push(r.id);
+      firstStarted();
       await gate;
       return { jsonrpc: JSONRPC_VERSION, id: r.id, result: {} } as RpcResponse;
     };
@@ -256,7 +259,7 @@ describe('ipc server', () => {
     const socket = createConnection(path);
     await new Promise((r) => socket.once('connect', r));
     socket.write(Array.from({ length: 20 }, (_, i) => `${JSON.stringify({ jsonrpc: '2.0', id: i, method: 'status', params: {} })}\n`).join(''));
-    await new Promise((r) => setTimeout(r, 20));
+    await running;
     socket.destroy();
     await new Promise((r) => setTimeout(r, 20));
     release();
