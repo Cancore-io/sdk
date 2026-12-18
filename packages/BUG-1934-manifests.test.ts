@@ -26,12 +26,18 @@ const manifests: Array<{ dir: string; manifest: Manifest }> = fs
   .map((dir) => ({ dir, manifest: JSON.parse(fs.readFileSync(path.join(PACKAGES, dir, 'package.json'), 'utf8')) as Manifest }));
 const versionOf = new Map(manifests.map(({ manifest }) => [manifest.name, manifest.version]));
 
-function floorOf(range: string, sibling: string): string {
+/** A range's lower bound and its exclusive upper bound; no upper bound means the range is that one version. */
+function boundsOf(range: string, sibling: string): { floor: string; ceiling?: string } {
   const spec = range.replace(/^workspace:/, '');
-  if (['^', '~', '*'].includes(spec)) return versionOf.get(sibling)!;
-  const floor = /^(?:\^|~|>=|=)?\s*(\d+\.\d+\.\d+(?:-[\w.]+)?)(?:\s+<\S+)?$/.exec(spec)?.[1];
-  if (!floor) throw new Error(`${sibling}@${range}: write the range as ^x, ~x, x or >=x <y so its lower bound can be read`);
-  return floor;
+  const bare = ['^', '~', '*'].includes(spec) ? `${spec === '*' ? '>=' : spec}${versionOf.get(sibling)}` : spec;
+  const match = /^(\^|~|>=|=)?\s*(\d+\.\d+\.\d+(?:-[\w.]+)?)(?:\s+<(\S+))?$/.exec(bare);
+  if (!match) throw new Error(`${sibling}@${range}: write the range as ^x, ~x, x or >=x <y so its bounds can be read`);
+  const [, operator, floor, below] = match;
+  const [major, minor, patch] = floor.split(/[.-]/).map(Number);
+  if (operator === '^') return { floor, ceiling: major > 0 ? `${major + 1}.0.0` : minor > 0 ? `0.${minor + 1}.0` : `0.0.${patch + 1}` };
+  if (operator === '~') return { floor, ceiling: `${major}.${minor + 1}.0` };
+  if (operator === '>=') return { floor, ceiling: below ?? `${Number.MAX_SAFE_INTEGER}.0.0` };
+  return { floor };
 }
 
 function compareVersions(a: string, b: string): number {
@@ -88,9 +94,11 @@ describe('BUG-1934 published manifests', () => {
   test.each(siblingRanges)('%s takes %s from its minimum up to the one in this tree (%s)', (dependent, sibling, range) => {
     const minimum = MINIMUM[dependent]?.[sibling];
     if (!minimum) throw new Error(`${dependent} -> ${sibling}: name the oldest release it works with in MINIMUM`);
-    const floor = floorOf(range, sibling);
+    const { floor, ceiling } = boundsOf(range, sibling);
+    const inTree = versionOf.get(sibling)!;
     expect(compareVersions(floor, minimum)).toBeGreaterThanOrEqual(0);
-    expect(compareVersions(floor, versionOf.get(sibling)!)).toBeLessThanOrEqual(0);
+    expect(compareVersions(floor, inTree)).toBeLessThanOrEqual(0);
+    expect(ceiling === undefined ? compareVersions(floor, inTree) === 0 : compareVersions(inTree, ceiling) < 0).toBe(true);
   });
 
   const published = manifests.filter(({ manifest }) => !manifest.private);
