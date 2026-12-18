@@ -592,15 +592,18 @@ describe('BUG-1928 the gate decides on the state, limits and clock read after it
     let reached!: () => void;
     const atFetch = new Promise<void>((r) => (reached = r));
     let fetches = 0;
+    let take!: jest.Mock;
     const base = deps.createEngine;
     deps.createEngine = ((...a: Parameters<typeof base>) => {
-      const engine = base(...a);
+      // Prices the fake order (1 CC for 1 USDCx) is within limits at, so only the limits can refuse it.
+      const engine = { ...base(...a), referencePrices: async () => ({ 'CC/USDCx': '1' }), usdPrices: async () => ({ CC: '1', USDCx: '1' }) };
+      take = engine.take as jest.Mock;
       const held = engine[method] as (...args: unknown[]) => Promise<unknown>;
       return { ...engine, [method]: async (...args: unknown[]) => (fetches++, reached(), await gate, held(...args)) };
     }) as never;
     const d = createDispatcher(deps);
     await d.handle(req('unlock', { passphrase: 'right' }), { owner: true });
-    return { d, deps, getState, audited, atFetch, release, fetches: () => fetches };
+    return { d, deps, getState, audited, atFetch, release, fetches: () => fetches, take: () => take };
   }
 
   it('limits and fills that change while prices are fetched reach the risk gate, and the command is counted at the later time', async () => {
@@ -621,19 +624,25 @@ describe('BUG-1928 the gate decides on the state, limits and clock read after it
   });
 
   it('a paused daemon refuses before it asks the API for prices', async () => {
-    const { d, deps, getState, fetches } = await heldAt('referencePrices');
+    const { d, deps, getState, fetches, release } = await heldAt('referencePrices');
+    release();
     await deps.state.save({ ...getState(), paused: true });
     await expect(d.handle(order('1'), { owner: false })).rejects.toMatchObject({ code: ERROR.PAUSED });
     expect(fetches()).toBe(0);
   });
 
   it('a take whose pair the owner removes while the order is read is refused', async () => {
-    const { d, deps, audited, atFetch, release } = await heldAt('order');
+    const { d, deps, audited, atFetch, release, take } = await heldAt('order');
+    deps.limits.load = async () => ({
+      allowedPairs: ['CC/USDCx'], maxOrderAmount: { CC: '100' }, maxOrderNotional: { USDCx: '15' }, maxDailyVolume: { CC: '1000' }, maxPosition: { CC: '500' },
+      maxOpenOrders: 3, maxPriceDeviationBps: 100, maxCommandsPerMinute: 5, perOrderUsd: '1000', perDayUsd: '100000', usdCapsOptOut: false,
+    });
     const sent = d.handle(req('order.take', { orderId: 'x', amount: '1' }), { owner: false });
     await atFetch;
     deps.limits.load = async () => ({ allowedPairs: [] }) as unknown as Limits;
     release();
     await expect(sent).rejects.toMatchObject({ code: ERROR.DENIED, data: { reason: 'no_rule' } });
     expect(audited.filter((e) => e.method === 'order.take').map((e) => e.decision)).toEqual(['deny']);
+    expect(take()).not.toHaveBeenCalled();
   });
 });
