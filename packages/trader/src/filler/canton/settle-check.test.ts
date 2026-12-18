@@ -86,11 +86,20 @@ interface Over {
   /** The SwapIntent as the transaction discloses it: left out, or created under another package. */
   noIntent?: boolean;
   intentPackage?: string;
+  /** The `settlementFactoryCid` the disclosed SwapIntent stores; `null` leaves the field out. */
+  storedFactory?: DamlValue | null;
+  /** The contract the batch exercises. */
+  batchFactory?: string;
+  /** The disclosed SwapIntent's whole argument, in place of the record. */
+  intentArgument?: DamlValue;
+  /** Contracts disclosed before the intent and the pin. */
+  decoys?: CantonTransaction['inputContracts'];
   actAs?: string[];
 }
 
 const PIN_CID = '00pin';
-const intentContract = (pkg = INTENT_PKG) => ({ contractId: intent.intentCid, packageName: 'cancore-intent', templateId: `${pkg}:Intent.SwapIntent:SwapIntent`, argument: v.record({}), signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME] });
+const intentContract = (pkg = INTENT_PKG, stored: DamlValue | null = v.cid('00sf')) => ({
+  contractId: intent.intentCid, packageName: 'cancore-intent', templateId: `${pkg}:Intent.SwapIntent:SwapIntent`, argument: v.record(stored === null ? {} : { settlementFactoryCid: stored }), signatories: [OWNER, OPERATOR], stakeholders: [OWNER, OPERATOR, ME] });
 function namedPin(o: Over): Record<string, DamlValue> {
   if (o.unnamedPin === 'missing') return {};
   return { factoryPin: o.unnamedPin === 'none' ? v.none() : v.some(v.cid(PIN_CID)) };
@@ -113,7 +122,7 @@ const allocate = (templateId: string, signatories: string[], interfaceId = `${'9
 function honest(o: Over = {}): CantonTransaction {
   const credit = o.credit ?? [holding('10', ME, PAYOUT), holding('11', OPERATOR, FEE)];
   const batch: TransactionNode = {
-    nodeId: '3', kind: 'exercise', contractId: '00sf', packageName: 'cnrx-registry', templateId: o.batchTemplate ?? `${REG_PKG}:Cnrx.Allocation:CnrxAllocationRules`,
+    nodeId: '3', kind: 'exercise', contractId: o.batchFactory ?? '00sf', packageName: 'cnrx-registry', templateId: o.batchTemplate ?? `${REG_PKG}:Cnrx.Allocation:CnrxAllocationRules`,
     interfaceId: `${'99'.repeat(32)}:Splice.Api.Token.AllocationV2:SettlementFactory`, choice: 'SettlementFactory_SettleBatch',
     chosenValue: v.record({ transferLegs: v.list(o.legs ?? [leg('payout', ME, PAYOUT), leg('fee', OPERATOR, FEE)]) }),
     actingParties: [OPERATOR, OWNER], signatories: [ADMIN, G], stakeholders: [ADMIN, G], consuming: false, children: ['4', ...credit.map((n) => n.nodeId)],
@@ -147,7 +156,7 @@ function honest(o: Over = {}): CantonTransaction {
     ...o.root,
   };
   const nodes = [root, ...reads, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
-  return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.noIntent ? [] : [intentContract(o.intentPackage)]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
+  return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.decoys ?? []), ...(o.noIntent ? [] : [{ ...intentContract(o.intentPackage, o.storedFactory), ...(o.intentArgument ? { argument: o.intentArgument } : {}) }]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
 }
 
 const summary = { orderHash: ORDER_HASH, intentCid: '00si', asset: { admin: ADMIN, id: 'CNRX' }, amount: PAYOUT, executeBefore: '1790004200', payee: ME, giveAmount: '100.0', fee: { receiver: OPERATOR, amount: FEE } };
@@ -192,14 +201,9 @@ describe('intent.settle: SwapIntent_SettleWithProof of the node’s own delivery
     ['executeBefore past refundAfter', () => check(prepared({ executeBefore: '1790004201' }), [honest()]), /executeBefore/],
     ['acting as the operator too', () => check(prepared(), [honest({ actAs: [ME, OPERATOR] })]), /acts as another party/],
     ['another choice on the intent', () => check(prepared(), [honest({ root: { choice: 'SwapIntent_Cancel' } })]), /not SwapIntent_SettleWithProof/],
-    ['TC-SDK-3172-04: the batch runs another settlement factory than the settle’s pin holds', () => check(prepared(), [honest({ pin: { settlementFactory: v.some(v.cid('00other')) } })]), /another settlement factory/],
     ['TC-SDK-3172-15: both packages vetted — a 0.4.2-form settle on an intent another package created', () => check(prepared(), [honest({ unnamedPin: 'missing', pin: null, intentPackage: 'ee'.repeat(32) })]), /another package than the one that created the intent/],
     ['TC-SDK-3172-16: the intent is not disclosed with the transaction', () => check(prepared(), [honest({ noIntent: true })]), /another package than the one that created the intent/],
     ['TC-SDK-3172-05: a 0.4.2 settle (no pin) whose batch is not of a pinned registry', () => check(prepared(), [honest({ unnamedPin: 'missing', pin: null, batchTemplate: `${'ee'.repeat(32)}:Cnrx.Allocation:CnrxAllocationRules` })]), /not of a pinned registry/],
-    ['TC-SDK-3172-06: the settle names None for the factory pin', () => check(prepared(), [honest({ unnamedPin: 'none' })]), /names no registry factory pin/],
-    ['TC-SDK-3172-11: the settle’s pin holds no settlement factory', () => check(prepared(), [honest({ pin: { settlementFactory: v.none() } })]), /another settlement factory/],
-    ['TC-SDK-3172-12: the settle names a pin of another party than the intent’s operator', () => check(prepared(), [honest({ pin: { operator: v.party(OWNER) } })]), /not the operator’s/],
-    ['TC-SDK-3172-13: the settle’s pin is not disclosed with the transaction', () => check(prepared(), [honest({ pin: null })]), /factory pin is not disclosed/],
     ['the intent of another package', () => check(prepared(), [honest({ root: { templateId: `${'ee'.repeat(32)}:Intent.SwapIntent:SwapIntent` } })]), /not SwapIntent_SettleWithProof/],
     ['another intent contract', () => check(prepared(), [honest({ root: { contractId: '00other' } })]), /another contract/],
     ['a proof of someone else’s fill', () => check(prepared(), [honest({ proof: { fillRef: `0x${'f2'.repeat(32)}` } })]), /proof.fillRef/],
@@ -228,6 +232,31 @@ describe('intent.settle: SwapIntent_SettleWithProof of the node’s own delivery
     ],
     ['two transactions', () => check(prepared(), [honest(), honest()]), /one transaction/],
   ])('%s is refused', (_name, run, detail) => refused(run, detail));
+});
+
+describe('BUG-1960: the batch runs the settlement factory the intent stores; on 0.5.x, the one the settle’s pin holds', () => {
+  const rotated = { settlementFactory: v.some(v.cid('00rotated')) };
+
+  test('TC-BUG-1960-01: the operator rotated the pin, the owner has not renewed: the settle on the stored factory passes', () => {
+    expect(() => check(prepared(), [honest({ pin: rotated })])).not.toThrow();
+  });
+
+  test('TC-BUG-1960-02: a 0.5.x settle runs the pin’s factory and leaves a stale stored one unread: passes', () => {
+    expect(() => check(prepared(), [honest({ batchFactory: '00rotated', pin: rotated })])).not.toThrow();
+  });
+
+  test.each<[string, Over, RegExp]>([
+    ['TC-BUG-1960-03: the batch runs neither the stored factory nor the pin’s', { batchFactory: '00third', pin: rotated }, /another settlement factory than the intent stores or the settle’s factory pin holds/],
+    ['TC-BUG-1960-04: a 0.4.2 settle (no pin) on another factory than the stored one', { batchFactory: '00rotated', unnamedPin: 'missing', pin: null }, /another settlement factory than the intent stores$/],
+    ['TC-BUG-1960-05: the disclosed intent stores no settlement factory', { storedFactory: null }, /no field settlementFactoryCid/],
+    ['TC-BUG-1960-06: the stored factory is not a contract id, the pin holds another', { storedFactory: v.text('00sf'), pin: rotated }, /another settlement factory than the intent stores or the settle’s factory pin holds/],
+    [
+      'TC-BUG-1960-07: another disclosed contract, listed first, stores the batch’s factory while the intent stores another',
+      { batchFactory: '00decoy-sf', decoys: [{ ...intentContract(INTENT_PKG, v.cid('00decoy-sf')), contractId: '00decoy' }] },
+      /another settlement factory than the intent stores or the settle’s factory pin holds/,
+    ],
+    ['TC-BUG-1960-08: the disclosed intent is a text map with the same labels', { intentArgument: { t: 'textMap', v: { settlementFactoryCid: v.cid('00sf') } } as DamlValue }, /no field settlementFactoryCid/],
+  ])('%s is refused', (_name, over, detail) => refused(() => check(prepared(), [honest(over)]), detail));
 });
 
 describe('intent.settle of a CNRX registry with a guardian G: G accounts for every holding the party is credited (CAN-3132)', () => {
