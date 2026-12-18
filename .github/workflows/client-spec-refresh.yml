@@ -10,12 +10,13 @@ name: Client spec refresh
 # and never runs on pull_request_target.
 #
 # Two jobs (BUG-1619): `refresh` runs code built from the gateway's document
-# (the generated sdk-error-codes.ts, then `npm test`) with a read-only token, no
-# credentials in .git/config and no pnpm cache of its own. `pr` holds the write
-# token and runs no code of the repository: it takes the refreshed files as an
-# artifact, commits them and opens the PR. A runner step has sudo, so code that
-# ran in `refresh` could still reach the Actions cache publish.yml restores:
-# what keeps the document from becoming code is refresh-spec.mjs's name check.
+# (the generated sdk-error-codes.ts, then `npm run build` and `npm test`) with a
+# read-only token, no credentials in .git/config and no pnpm cache of its own.
+# `pr` holds the write token and runs no code of the repository: it takes the
+# refreshed files as an artifact, commits them and opens the PR. A runner step
+# has sudo, so code that ran in `refresh` could still reach the Actions cache
+# publish.yml restores: what keeps the document from becoming code is
+# refresh-spec.mjs's name check.
 on:
   schedule:
     - cron: '17 6 * * *'
@@ -63,12 +64,15 @@ jobs:
       # A PR opened with GITHUB_TOKEN does not trigger ci.yml, so this run is the
       # check on the refresh: the result goes into the PR body, and a failure
       # fails the pr job once the PR is up.
-      - name: Test the client against the refreshed document
+      # Build first: under CI the bundle-isolation tests read dist (BUG-1933). It
+      # sits in this step so a build broken by the regenerated codes is reported
+      # in the PR like a failing test, not as a run with no PR.
+      - name: Build and test the client against the refreshed document
         id: test
         if: steps.diff.outputs.changed == 'true'
         run: |
           set +e
-          npm test 2>&1 | tee "$RUNNER_TEMP/test.log"
+          { npm run build && npm test; } 2>&1 | tee "$RUNNER_TEMP/test.log"
           echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Hand the refreshed files to the pr job
@@ -134,10 +138,10 @@ jobs:
 
           if [ "$STATUS" = "0" ]; then
             title='chore(client): refresh the gateway OpenAPI snapshot'
-            verdict="\`npm test\` against this snapshot: **passed**."
+            verdict="\`npm run build && npm test\` against this snapshot: **passed**."
           else
             title='chore(client): API drift, the refreshed OpenAPI snapshot fails the client tests'
-            verdict="\`npm test\` against this snapshot: **failed** (exit $STATUS). The API moved out from under \`@cancore/client\`: fix the client on this branch, or the API, before merging. A failure in \"the pool-trade routes are documented as routes only\" means the document started publishing their fields; its message says what to change."
+            verdict="\`npm run build && npm test\` against this snapshot: **failed** (exit $STATUS). The API moved out from under \`@cancore/client\`: fix the client on this branch, or the API, before merging. A failure in \"the pool-trade routes are documented as routes only\" means the document started publishing their fields; its message says what to change."
           fi
           {
             echo "Scheduled refresh of \`$SPEC\` from https://api-dev.cancore.app/api-json ([run]($run_url))."
@@ -146,7 +150,7 @@ jobs:
             echo
             echo "This PR was opened with \`GITHUB_TOKEN\`, so the CI workflow does not run on it by itself. The result above comes from the refresh run. Any commit pushed to this branch by a person runs CI as usual."
             echo
-            echo '<details><summary>npm test output (tail)</summary>'
+            echo '<details><summary>build and test output (tail)</summary>'
             echo
             echo '```text'
             tail -n 150 "$RUNNER_TEMP/refresh/test.log" | tail -c 40000
@@ -171,5 +175,5 @@ jobs:
       - name: Fail when the client does not survive the refresh
         if: needs.refresh.outputs.status != '0'
         run: |
-          echo "::error::npm test fails against the refreshed OpenAPI document. See the refresh PR for the failing assertions."
+          echo "::error::npm run build && npm test fails against the refreshed OpenAPI document. See the refresh PR for the failing output."
           exit 1

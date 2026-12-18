@@ -1,5 +1,5 @@
 import { createSelfCustody, DEFAULT_VENUES, SettleError, networkOf, type DvpNetwork, type ServeHandle, type SessionOptions } from '@cancore/client/selfcustody';
-import { dec, fmt, mul, SCALE } from '../decimal';
+import { dec, fmt, makerQuoteAmount, SCALE } from '../decimal';
 import { guardSigning } from '../verify';
 import type { BotSigner, Engine, EngineHooks } from '../types';
 
@@ -73,11 +73,11 @@ export function pinnedVenue(options: Pick<EngineOptions, 'venuePartyId' | 'netwo
 
 /** What the maker gives and gets for an order of ours. */
 function legs({ base, quote, side, amount, price }: { base: string; quote: string; side: 'buy' | 'sell'; amount: string; price: string }) {
-  const [a, p] = [dec(amount), dec(price)];
+  const quoteAmount = fmt(makerQuoteAmount(side, dec(amount), dec(price)));
   // The maker gives base for quote when selling, quote for base when buying; the bot never pays more than amount × price.
   return side === 'sell'
-    ? { give: base, giveAmount: amount, get: quote, getAmount: fmt(mul(a, p, 'down')) }
-    : { give: quote, giveAmount: fmt(mul(a, p, 'up')), get: base, getAmount: amount };
+    ? { give: base, giveAmount: amount, get: quote, getAmount: quoteAmount }
+    : { give: quote, giveAmount: quoteAmount, get: base, getAmount: amount };
 }
 
 export function createEngine(options: EngineOptions): Engine {

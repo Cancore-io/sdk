@@ -1,6 +1,7 @@
 import { fillerIdHash, type Hex } from '@cancore/contracts';
 import { encodeEventLog } from '../chain/abi';
-import { FILLED, filledSeen, locateFill, type FillTrack, type OwnFill } from './filled';
+import { filledSeen, locateFill, provenOwnFill, type FillTrack, type OwnFill } from './filled';
+import { FILLED } from './fillOutcome';
 import type { TransactionReceipt } from './transactions';
 
 const ORDER: Hex = `0x${'0a'.repeat(32)}`;

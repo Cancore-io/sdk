@@ -1,11 +1,9 @@
-import { CANCORE_ROUTER_ABI, fillerIdHash, type Hex } from '@cancore/contracts';
-import { decodeEventLog, decodeParams, entryOf, selectorOf, topicOf, type AbiEntry } from '../chain/abi';
+import { fillerIdHash, type Hex } from '@cancore/contracts';
+import { decodeEventLog, decodeParams, selectorOf } from '../chain/abi';
 import type { ChainClient } from '../chain/client';
+import { FILL, FILLED, FILLED_TOPIC } from './fillOutcome';
 import { inclusionDepth, type TransactionDriver, type TransactionReceipt } from './transactions';
 
-export const FILLED = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'event', 'Filled');
-const FILL_CALL = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill');
-export const FILLED_TOPIC = topicOf(FILLED);
 /**
  * Blocks after the last block of the ticket window that the `Filled` log may take to show (a log index lags the state)
  * before the fill the router holds is taken for none of this attempt.
@@ -30,9 +28,9 @@ export interface TicketWindow {
 
 /** The window of the ticket a `fill` call carries, the one the router checks it against; undefined for other calldata. */
 export function ticketWindowOf(data: Hex): TicketWindow | undefined {
-  if (!data.startsWith(selectorOf(FILL_CALL))) return undefined;
+  if (!data.startsWith(selectorOf(FILL))) return undefined;
   try {
-    const ticket = decodeParams(FILL_CALL.inputs ?? [], `0x${data.slice(10)}`)[2] as Record<string, unknown>;
+    const ticket = decodeParams(FILL.inputs ?? [], `0x${data.slice(10)}`)[2] as Record<string, unknown>;
     return { validFrom: BigInt(String(ticket.validFrom)), validUntil: BigInt(String(ticket.validUntil)) };
   } catch {
     return undefined;
