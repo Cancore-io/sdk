@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { openAuditLog as openUntracked } from './audit';
@@ -59,6 +59,19 @@ describe('createStateStore', () => {
     expect(readFileSync(path, 'utf8')).not.toContain('usdPrices');
     writeFileSync(path, JSON.stringify({ ...initialState(), usdPrices: { CC: '999' } }));
     expect((await store.load()).usdPrices).toEqual({});
+  });
+});
+
+describe('BUG-1945 createStateStore writes through a fresh tmp file', () => {
+  it('leaves the target of a symlink planted at the tmp path untouched and writes the state 0600', async () => {
+    const path = fresh();
+    const target = fresh();
+    writeFileSync(target, 'untouched');
+    symlinkSync(target, `${path}.tmp`);
+    await createStateStore(path).save(initialState());
+    expect(readFileSync(target, 'utf8')).toBe('untouched');
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(await createStateStore(path).load()).toEqual(initialState());
   });
 });
 

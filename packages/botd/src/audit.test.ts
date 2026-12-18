@@ -210,8 +210,8 @@ describe('audit log', () => {
       const log = await openAuditLog(file);
       const proto = await fileHandleProto();
       const write = proto.write as (this: fs.promises.FileHandle, b: Buffer) => Promise<{ bytesWritten: number }>;
-      jest.spyOn(proto, 'write').mockImplementationOnce(async function (this: fs.promises.FileHandle, buf: Buffer) {
-        await write.call(this, buf.subarray(0, 10));
+      jest.spyOn(proto, 'write').mockImplementationOnce(async function (this: fs.promises.FileHandle, data: Buffer | string) {
+        await write.call(this, Buffer.from(data).subarray(0, 10));
         throw enospc();
       } as never);
       await expect(log.append(entry(1))).rejects.toThrow(/ENOSPC/);
@@ -224,8 +224,8 @@ describe('audit log', () => {
       const log = await openAuditLog(file);
       const proto = await fileHandleProto();
       const write = proto.write as (this: fs.promises.FileHandle, b: Buffer) => Promise<{ bytesWritten: number }>;
-      jest.spyOn(proto, 'write').mockImplementationOnce(async function (this: fs.promises.FileHandle, buf: Buffer) {
-        return write.call(this, buf.subarray(0, 7));
+      jest.spyOn(proto, 'write').mockImplementationOnce(async function (this: fs.promises.FileHandle, data: Buffer | string) {
+        return write.call(this, Buffer.from(data).subarray(0, 7));
       } as never);
       await log.append(entry(0));
       await log.append(entry(1));
@@ -239,12 +239,22 @@ describe('audit log', () => {
       const proto = await fileHandleProto();
       jest.spyOn(proto, 'sync').mockRejectedValueOnce(enospc());
       jest.spyOn(proto, 'truncate').mockRejectedValueOnce(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }));
-      await expect(log.append(entry(1))).rejects.toThrow(/could not be rolled back/);
+      await expect(log.append(entry(1))).rejects.toThrow(/append failed \(Error: ENOSPC.*could not be rolled back/);
       await expect(log.append(entry(2))).rejects.toThrow(/restart the daemon/);
       expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 2 });
       const reopened = await openAuditLog(file);
       expect((await reopened.append(entry(2))).seq).toBe(2);
       expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 3 });
+    });
+
+    test('a write that makes no progress fails and is rolled back instead of spinning', async () => {
+      await seed(1);
+      const before = fs.statSync(file).size;
+      const log = await openAuditLog(file);
+      jest.spyOn(await fileHandleProto(), 'write').mockResolvedValueOnce({ bytesWritten: 0, buffer: Buffer.alloc(0) } as never);
+      await expect(log.append(entry(1))).rejects.toThrow(/no progress/);
+      expect(fs.statSync(file).size).toBe(before);
+      expect((await log.append(entry(1))).seq).toBe(1);
     });
   });
 });

@@ -79,14 +79,18 @@ class RollbackFailed extends Error {}
 async function appendDurably(fh: FileHandle, line: Buffer): Promise<void> {
   const offset = (await fh.stat()).size;
   try {
-    for (let written = 0; written < line.length; ) written += (await fh.write(line, written)).bytesWritten;
+    for (let written = 0; written < line.length; ) {
+      const { bytesWritten } = await fh.write(line, written);
+      if (bytesWritten === 0) throw new Error('audit log: write made no progress');
+      written += bytesWritten;
+    }
     await fh.sync();
   } catch (error) {
     try {
       await fh.truncate(offset);
       await fh.sync();
     } catch (rollback) {
-      throw new RollbackFailed('audit log: append failed and could not be rolled back', { cause: rollback });
+      throw new RollbackFailed(`audit log: append failed (${String(error)}) and could not be rolled back`, { cause: rollback });
     }
     throw error;
   }

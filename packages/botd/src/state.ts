@@ -1,5 +1,5 @@
-import { open, readFile, rename } from 'fs/promises';
-import { dirname } from 'path';
+import { readFile } from 'fs/promises';
+import { writeFileAtomic } from './atomic-write';
 import { dec, fmt, mul } from './decimal';
 import type { AuditEntry, AuditLog, BotState } from './types';
 
@@ -38,23 +38,9 @@ export function createStateStore(path: string): StateStore {
   const write = async (state: BotState) => {
     // A stale caller must not move the audit pointer back: the newest entry seen wins.
     const next = audit && (state.lastAuditSeq ?? -1) < audit.seq ? { ...state, lastAuditSeq: audit.seq, lastAuditHash: audit.hash } : state;
-    const tmp = `${path}.tmp`;
     // fsync file then directory: a power loss must leave either the old or the new state, never a torn one.
-    const fh = await open(tmp, 'w', 0o600);
-    try {
-      const { usdPrices: _drop, ...persisted } = next;
-      await fh.writeFile(JSON.stringify(persisted));
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await rename(tmp, path);
-    const dir = await open(dirname(path), 'r');
-    try {
-      await dir.sync();
-    } finally {
-      await dir.close();
-    }
+    const { usdPrices: _drop, ...persisted } = next;
+    await writeFileAtomic(path, JSON.stringify(persisted));
   };
   return {
     load: () => serial(read),

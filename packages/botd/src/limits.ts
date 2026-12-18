@@ -1,6 +1,6 @@
 import { constants } from 'fs';
-import { open, rename, rm } from 'fs/promises';
-import { dirname } from 'path';
+import { open } from 'fs/promises';
+import { writeFileAtomic } from './atomic-write';
 import { z } from 'zod';
 import { dec } from './decimal';
 import type { Limits } from './types';
@@ -62,27 +62,6 @@ export async function loadLimits(path: string): Promise<Limits> {
   }
 }
 
-/** Atomic replace (tmp + rename, file and directory fsynced): a power loss leaves the old or the new limits, never an empty file. */
-async function writeLimits(path: string, limits: Limits): Promise<void> {
-  const tmp = `${path}.tmp`;
-  // A fresh inode: a leftover tmp may be a symlink or a hard link into some other file.
-  await rm(tmp, { force: true });
-  const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try {
-    await fh.writeFile(JSON.stringify(limits, null, 2));
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-  await rename(tmp, path);
-  const dir = await open(dirname(path), 'r');
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
-}
-
 export function fileLimits(path: string) {
   let queue: Promise<unknown> = Promise.resolve();
   return {
@@ -97,7 +76,7 @@ export function fileLimits(path: string) {
     },
     save(limits: Limits) {
       // Saves share one tmp file: run one at a time so two writers never interleave in it.
-      const saved = queue.then(() => writeLimits(path, limits));
+      const saved = queue.then(() => writeFileAtomic(path, JSON.stringify(limits, null, 2)));
       queue = saved.catch(() => undefined);
       return saved;
     },
