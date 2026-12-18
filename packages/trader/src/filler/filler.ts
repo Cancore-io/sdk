@@ -150,7 +150,7 @@ export interface TransportOptions {
   reconnect?: Partial<ReconnectPolicy>;
   /** Heartbeat intervals (`auth.ok.heartbeatIntervalMs`) without a frame before reconnecting. Default 3. */
   heartbeatMisses?: number;
-  /** Time from the start of a connect (REST login included) to `auth.ok` before giving up on it. Default 15 s. */
+  /** Time from the start of a connect (REST login included) to `auth.ok` before giving up on it; also bounds every REST login. Default 15 s. */
   loginTimeoutMs?: number;
   /** `GET /v1/filler/tickets` poll interval while disconnected. Default 2 s. */
   restPollIntervalMs?: number;
@@ -512,6 +512,7 @@ export function createFiller(config: FillerConfig): Filler {
   });
   const rest = new GatewayRest({
     maxMessageAgeMs: transport.maxMessageAgeMs ?? DEFAULT_MAX_MESSAGE_AGE_MS,
+    loginTimeoutMs: transport.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS,
     gatewayUrl: config.gatewayUrl,
     fillerId: config.fillerId,
     gatewaySigner: config.gatewaySigner,
