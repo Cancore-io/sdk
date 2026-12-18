@@ -69,7 +69,6 @@ const REGISTRY_FACTORY_UNTRUSTED = 'REGISTRY_FACTORY_UNTRUSTED';
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const codeOf = (error: unknown): string => (error instanceof GatewayError ? error.code : error instanceof CantonRefusal ? 'REFUSED' : 'transport');
 
-/** Thrown from `onSigned` before any submit: the claim is no longer this replica's. */
 class ClaimLost extends Error {
   override readonly name = 'ClaimLost';
   constructor(readonly fill: FillRecord | undefined) {

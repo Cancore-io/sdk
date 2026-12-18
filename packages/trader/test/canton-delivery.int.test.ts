@@ -55,6 +55,7 @@ import { FillerChains, hashFillProof, hashOrder, type ChainConfig } from '../src
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../src/filler/chain/abi';
 import { cantonFillRef } from '../src/filler/delivery/canton';
 import { Executor } from '../src/filler/delivery/executor';
+import type { RunHooks } from '../src/filler/canton/operations';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../src/filler/protocol/client';
 import type { EvmRpc } from '../src/filler/rpc';
 import type { Clock } from '../src/filler/runtime';
@@ -341,5 +342,54 @@ live('component: EVM → Canton against the stand router, filler-gateway played 
     const { reader } = await attestAndSettle(order, orderHash, attestedRef, t.repayTo, await chainTime(), executor, store, clock);
     expect((await reader.intents(orderHash)).status).toBe(2);
     executor.stop();
+  }, 60_000);
+
+  test('TC-SDK-BUG-1969-COMP-01: replica A signs past its lease, replica B takes the claim over and commits → A submits nothing, the fill is B\'s confirmed and settles: repayTo is paid', async () => {
+    const { order, orderHash, now } = await openToCanton(1969);
+    const clock = standClock(now);
+    const store = new InMemoryFillerStore(clock);
+    const t = ticketOf(order, orderHash, now, clock);
+    await store.withOrder(orderHash, (tx) =>
+      tx.putTicket({ orderHash, attempt: 0, state: 'receipted', sentAtMs: clock.now(), updatedAtMs: clock.now(), offer: t.offer, intent: t.intent, issued: t.issued, receipt: { type: 'ticket.receipt', form: 'canton' } as never } as TicketRecord),
+    );
+    const leaseMs = 500;
+    const submitted: string[] = [];
+    const updateId = `1220${bytesToHex(keccak_256(utf8ToBytes(`update-b-${orderHash}`)))}`;
+    const replica = (instanceId: string, beforeSign: () => Promise<void>) => {
+      const executor = new Executor({
+        store, chains: chains(), fillSigners: { [chain]: createTestFillSigner(key('FILLER1')) }, fillerId: FILLER, cantonParty: PARTY,
+        receipted: async (h, a) => store.withOrder(h, (tx) => tx.getTicket(a)), instanceId, clock, logger, events: createRecordingEventSink(), delivery: { pollIntervalMs: 200, nonceLeaseTtlMs: leaseMs },
+        canton: {
+          sendGuardSec: cantonPolicy.sendGuardSec,
+          operations: {
+            fill: async (_expect: unknown, hooks: RunHooks = {}) => {
+              await beforeSign();
+              await hooks.onSigned?.(`op-${instanceId}`);
+              submitted.push(instanceId);
+              return { type: 'canton.submitted', op: 'delivery.fill', operationId: `op-${instanceId}`, updateId, result: { receiptCid: `00${'cc'.repeat(33)}` }, delivered: order.minReceived } as never;
+            },
+          },
+        },
+      });
+      running.push(executor);
+      return executor;
+    };
+    const b = replica('int-1969-b', async () => undefined);
+    const a = replica('int-1969-a', async () => {
+      await new Promise((resolve) => setTimeout(resolve, leaseMs + 100));
+      await expect(b.deliver(orderHash, 0)).resolves.toMatchObject({ status: 'sent', txHash: cantonFillRef(updateId) });
+    });
+    // Not started before the race: a start resumes receipted tickets on its own and would deliver out of this order.
+    await expect(a.deliver(orderHash, 0)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    expect(submitted).toEqual(['int-1969-b']);
+    expect(await store.withOrder(orderHash, (tx) => tx.getFill(0))).toMatchObject({ state: 'confirmed', txRef: updateId });
+    expect((await store.withOrder(orderHash, (tx) => tx.getTicket(0)))?.state).toBe('filled');
+
+    await b.start();
+    const payeeBefore = await balanceOf(createTestFillSigner(key('FILLER1')).address.toLowerCase() as Hex);
+    const { reader } = await attestAndSettle(order, orderHash, cantonFillRef(updateId), t.repayTo, await chainTime(), b, store, clock);
+    expect((await reader.intents(orderHash)).status).toBe(2);
+    const payout = (BigInt(order.inputAmount) * 10_000n) / (10_000n + BigInt(order.feeBps));
+    expect((await balanceOf(createTestFillSigner(key('FILLER1')).address.toLowerCase() as Hex)) - payeeBefore).toBe(payout);
   }, 60_000);
 });
