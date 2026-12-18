@@ -1,8 +1,13 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from './cli';
+
+jest.mock('node:child_process', () => {
+  const actual = jest.requireActual<typeof import('node:child_process')>('node:child_process');
+  return { ...actual, spawnSync: jest.fn(actual.spawnSync) };
+});
 
 type Repo = { work: string; origin: string; git: (...args: string[]) => string; commit: (message: string) => void; tags: () => string[]; originTags: () => string[] };
 
@@ -491,5 +496,94 @@ describe('release version --cut --cut-branch dev', () => {
     expect(out.code).toBe(2);
     expect(out.stderr).toMatch(reason);
     expect(r.tags()).toEqual(['v1.4.2']);
+  });
+});
+
+describe('BUG-1935 release fails closed when git fails', () => {
+  const realSpawnSync = jest.requireActual<typeof import('node:child_process')>('node:child_process').spawnSync;
+  const exit128: Partial<SpawnSyncReturns<string>> = { stdout: '', stderr: 'fatal: injected failure\n', status: 128, signal: null };
+
+  async function runWithFailingGit(r: Repo, failOn: string, argv: string[], env: Record<string, string> = {}, failure = exit128) {
+    const spawn = jest.mocked(spawnSync);
+    spawn.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) =>
+      args.includes(failOn) ? failure : realSpawnSync(command, args, options)) as typeof spawnSync);
+    try {
+      return await run(r, argv, env);
+    } finally {
+      spawn.mockImplementation(realSpawnSync);
+    }
+  }
+
+  it('git log fails on prod --cut: exit 1, no tag created or pushed', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat(api)!: drop the v1 order endpoint');
+    const out = await runWithFailingGit(r, 'log', ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(1);
+    expect(out.stdout).toBe('');
+    expect(out.stderr).toMatch(/git log .*failed, nothing released: fatal: injected failure/);
+    expect(r.tags()).toEqual(['v1.4.2']);
+    expect(r.originTags()).toEqual(['v1.4.2']);
+  });
+
+  it('git log overflowing its buffer with exit status 0: exit 1 naming ENOBUFS, no tag, nothing in $GITHUB_OUTPUT', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat(api)!: drop the v1 order endpoint');
+    const file = join(r.work, '..', 'github-output');
+    writeFileSync(file, '');
+    const enobufs = { stdout: 'fix: the newest commit only\0', stderr: '', status: 0, signal: null, error: new Error('spawnSync git ENOBUFS') };
+    const out = await runWithFailingGit(r, 'log', ['version', '--channel', 'prod', '--cut'], { GITHUB_OUTPUT: file }, enobufs);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toMatch(/git log .*failed, nothing released: spawnSync git ENOBUFS/);
+    expect(r.tags()).toEqual(['v1.4.2']);
+    expect(r.originTags()).toEqual(['v1.4.2']);
+    expect(readFileSync(file, 'utf8')).toBe('');
+  });
+
+  it.each(['dev', 'stage'])('git rev-list fails on %s: exit 1, no prerelease version printed or written', async (channel) => {
+    const r = seeded('v1.4.2');
+    r.commit('fix: a');
+    const file = join(r.work, '..', 'github-output');
+    writeFileSync(file, '');
+    const out = await runWithFailingGit(r, 'rev-list', ['version', '--channel', channel], { GITHUB_OUTPUT: file });
+    expect(out.code).toBe(1);
+    expect(out.stdout).toBe('');
+    expect(out.stderr).toMatch(/git rev-list .*failed/);
+    expect(readFileSync(file, 'utf8')).toBe('');
+  });
+
+  it('git tag --points-at fails on a released HEAD: exit 1, no second tag on the commit', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat: x');
+    expect((await run(r, ['version', '--channel', 'prod', '--cut'])).code).toBe(0);
+    const out = await runWithFailingGit(r, '--points-at', ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toMatch(/git tag --points-at .*failed/);
+    expect(r.tags()).toEqual(['v1.4.2', 'v1.5.0']);
+    expect(r.originTags()).toEqual(['v1.4.2', 'v1.5.0']);
+  });
+
+  it('git tag --merged fails: exit 1 naming git, not a missing seed tag', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat: x');
+    const out = await runWithFailingGit(r, '--merged', ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toMatch(/git tag --merged .*failed/);
+    expect(out.stderr).not.toMatch(/seed tag/);
+    expect(r.tags()).toEqual(['v1.4.2']);
+    expect(r.originTags()).toEqual(['v1.4.2']);
+  });
+
+  // git log prints the newest commit first, so a cut log loses the oldest one: here the only breaking change.
+  it('a commit log over 1 MiB still finds the oldest breaking change: v2.0.0, not v1.4.3', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat(api)!: drop the v1 order endpoint');
+    const body = join(r.work, '..', 'long-message');
+    writeFileSync(body, `fix: a long one\n\n${'x'.repeat(1024 * 1024)}\n`);
+    r.git('commit', '-q', '--allow-empty', '-F', body);
+    r.git('commit', '-q', '--allow-empty', '-F', body);
+    const out = await run(r, ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(0);
+    expect(out.stdout.trim()).toBe('2.0.0');
+    expect(r.originTags()).toContain('v2.0.0');
   });
 });
