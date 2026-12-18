@@ -228,7 +228,9 @@ export class CancoreSession {
   #consentPage(verificationUri: string): string | undefined {
     const { appBaseUrl } = this.#config;
     const page = URL.parse(verificationUri, appBaseUrl);
-    if (!page || page.origin !== URL.parse(appBaseUrl)?.origin || page.username || page.password) return undefined;
+    if (!page || !isWebPage(page) || page.origin !== URL.parse(appBaseUrl)?.origin || page.username || page.password) {
+      return undefined;
+    }
     return page.href;
   }
 

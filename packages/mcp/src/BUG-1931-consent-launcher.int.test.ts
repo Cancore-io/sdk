@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -31,7 +31,6 @@ async function gatewaySending(verificationUri: string): Promise<Gateway> {
   return { url: `http://127.0.0.1:${port}`, requests, close: () => new Promise((done) => server.close(() => done())) };
 }
 
-// Stand-ins for `open` / `xdg-open` that record what the server asked the OS to open.
 function recordingLaunchers(): { binDir: string; launched: () => string[] } {
   const binDir = mkdtempSync(join(tmpdir(), 'bug-1931-launcher-'));
   const log = join(binDir, 'launched.log');
@@ -69,6 +68,9 @@ async function connectWallet(gateway: Gateway, appUrl: string, binDir: string): 
 
 const settle = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
+// A cold start of the bundled binary on a busy runner takes seconds.
+jest.setTimeout(20_000);
+
 describe('BUG-1931 the cancore-mcp binary never hands a non-web link to the OS launcher', () => {
   if (!existsSync(BIN)) throw new Error(`${BIN} is missing: run npm run build first`);
 
@@ -88,6 +90,7 @@ describe('BUG-1931 the cancore-mcp binary never hands a non-web link to the OS l
       expect(launched()).toEqual([]);
     } finally {
       await gateway.close();
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 
@@ -103,6 +106,7 @@ describe('BUG-1931 the cancore-mcp binary never hands a non-web link to the OS l
       expect(launched()).toEqual([]);
     } finally {
       await gateway.close();
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 
@@ -117,6 +121,7 @@ describe('BUG-1931 the cancore-mcp binary never hands a non-web link to the OS l
       expect(launched()).toEqual(['http://localhost:3000/wallet/authorize?code=ABCD-EFGH']);
     } finally {
       await gateway.close();
+      rmSync(binDir, { recursive: true, force: true });
     }
   });
 });

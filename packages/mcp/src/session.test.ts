@@ -575,6 +575,7 @@ describe('the consent link (BUG-1618)', () => {
     ['a protocol-relative host', '//evil.example/wallet/authorize'],
     ['a user name on the wallet host', 'https://owner@app-dev.cancore.app/wallet/authorize'],
     ['a password on the wallet host', 'https://:secret@app-dev.cancore.app/wallet/authorize'],
+    ['BUG-1931 a blob: link that borrows the wallet origin', 'blob:https://app-dev.cancore.app/wallet/authorize'],
   ])('%s is refused: not opened, not shown, not polled', async (_case, verificationUri) => {
     const { result, opened, calls } = connect(verificationUri);
 
