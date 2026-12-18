@@ -31,7 +31,7 @@ export function openBrowser(url: string, platform: NodeJS.Platform = process.pla
   const [command, ...args] = launcher(platform);
   return new Promise((resolve) => {
     try {
-      const child = spawn(command, [...args, url], { stdio: 'ignore', detached: true, shell: false });
+      const child = spawn(command, [...args, page.href], { stdio: 'ignore', detached: true, shell: false });
       child.on('error', () => resolve(false));
       child.unref();
       resolve(true);

@@ -64,3 +64,10 @@ test.each([
 test('BUG-1931 a plain http page still opens', async () => {
   await expect(openBrowser('http://localhost:3000/wallet/authorize', 'linux')).resolves.toBe(true);
 });
+
+// The parser drops control characters the launcher would still see.
+test('BUG-1931 the launcher gets the link as parsed, not as sent', async () => {
+  await expect(openBrowser('ht\ttp://localhost:3000/wallet', 'linux')).resolves.toBe(true);
+
+  expect(spawnMock).toHaveBeenCalledWith('xdg-open', ['http://localhost:3000/wallet'], expect.objectContaining({ shell: false }));
+});
