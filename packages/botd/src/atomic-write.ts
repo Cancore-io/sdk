@@ -10,8 +10,9 @@ import { dirname } from 'path';
 export async function writeFileAtomic(path: string, data: string): Promise<void> {
   const tmp = `${path}.tmp`;
   // A fresh inode: a leftover tmp may be a symlink or a hard link into some other file.
+  // O_EXCL refuses one planted again after the rm, a symlink included.
   await rm(tmp, { force: true });
-  const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
   try {
     await fh.writeFile(data);
     await fh.sync();
