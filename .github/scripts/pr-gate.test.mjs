@@ -31,6 +31,7 @@ function mockFetch(status, body) {
 
 describe("pr-gate", () => {
   it("@happy passes for non-docs PR with full checklist, ticket, RP URL, PASSED status, and matching sha", async () => {
+    let request;
     const res = await evaluatePr({
       title: "feat(ci): add pr-gate (CAN-4013)",
       body: VALID_BODY,
@@ -40,9 +41,16 @@ describe("pr-gate", () => {
       files: [".github/scripts/pr-gate.mjs"],
       template: TEMPLATE,
       rpToken: "secret-token",
-      fetchFn: mockFetch(200, { status: "PASSED", attributes: [{ key: "sha", value: SHA }] }),
+      fetchFn: async (url, options) => {
+        request = { url, redirect: options.redirect };
+        return mockFetch(200, { status: "PASSED", attributes: [{ key: "sha", value: SHA }] })();
+      },
     });
     assert.deepEqual(res, { violations: [], warnings: [] });
+    assert.deepEqual(request, {
+      url: "https://reportportal-dev.cancore.app/api/v1/sdk/launch/42",
+      redirect: "error",
+    });
   });
 
   it("@happy passes for docs-only PR with waived ReportPortal item and no RP URL", async () => {
@@ -171,6 +179,11 @@ describe("pr-gate", () => {
     assert.ok(violations.some((v) => v.rule === "rp-url"));
   });
 
+  it("@negative rejects a launch URL outside the configured ReportPortal origin", () => {
+    const body = VALID_BODY.replace("reportportal-dev.cancore.app", "reportportal-unconfigured.cancore.app");
+    assert.equal(extractRpMatch(body, "sdk"), null);
+  });
+
   it("@happy accepts legacy #caef RP launch URLs and queries /api/v1/caef/launch/<id>", async () => {
     const body = VALID_BODY.replace("#sdk/launches/all/42", "#caef/launches/all/77");
     let seenUrl = "";
@@ -189,7 +202,7 @@ describe("pr-gate", () => {
       },
     });
     assert.deepEqual(res.violations, []);
-    assert.match(seenUrl, /\/api\/v1\/caef\/launch\/77$/);
+    assert.equal(seenUrl, "https://reportportal-dev.cancore.app/api/v1/caef/launch/77");
   });
 
   it("@negative rejects FAILED status, sha mismatch, and HTTP error from ReportPortal API", async () => {
@@ -240,7 +253,7 @@ describe("pr-gate", () => {
       "BUG-1905",
       "- [x] Comments: why-only in English",
       "- [ ] Unit tests & coverage: \\~ waived: covered by integration",
-      "- [x] ReportPortal launch uploaded: https://reportportal.cancore.app/ui/#sdk/launches/latest/99",
+      "- [x] ReportPortal launch uploaded: https://reportportal-dev.cancore.app/ui/#sdk/launches/latest/99",
     ].join("\n");
     assert.equal(extractRpMatch(body, "sdk")?.id, "99");
     const { violations } = await evaluatePr({
@@ -312,6 +325,22 @@ describe("pr-gate", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("@edge includes both rename paths before deciding whether to fetch another page", async () => {
+    const firstPage = [
+      ...Array.from({ length: 99 }, (_, i) => ({ filename: `docs/${i}.md` })),
+      { filename: "docs/guide.md", previous_filename: "src/guide.ts" },
+    ];
+    let calls = 0;
+    const files = await fetchPrFiles({
+      repo: "Cancore-io/sdk",
+      prNumber: 364,
+      token: "gh-tok",
+      fetchFn: async () => mockFetch(200, calls++ === 0 ? firstPage : [])(),
+    });
+    assert.deepEqual(files.slice(-2), ["docs/guide.md", "src/guide.ts"]);
+    assert.equal(calls, 1);
   });
 
   it("@edge enforces workflow security invariants on pr-gate.yml and pr-gate-test.yml", () => {

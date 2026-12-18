@@ -8,6 +8,7 @@ const CHECKBOX_RE = /^[ \t>]*[-*+][ \t]+\[([ x])\][ \t]+(.+)$/i;
 const KEY_RE = /^\s*([^:\s][^:]*)/;
 const WAIVER_RE = /^(.*?)\s\\?~\s*waived:(?:[^\S\n\r]*[\n\r])*([^\n\r]+)$/i;
 const RP_KEY = "reportportal launch uploaded";
+const RP_API_ORIGIN = "https://reportportal-dev.cancore.app";
 const BOT_AUTHORS = new Set(["renovate[bot]", "dependabot[bot]"]);
 
 export function parseArgs(argv) {
@@ -82,7 +83,8 @@ export function extractRpMatch(body, project) {
   const projects = project.toLowerCase() === "caef" ? escaped : `(?:${escaped}|caef)`;
   const re = new RegExp(`https://reportportal[\\w.-]*\\.cancore\\.app/ui/#(${projects})/launches/(?:all|latest)/(\\d+)`, "i");
   const m = re.exec(stripFences(body));
-  return m ? { url: m[0], origin: new URL(m[0]).origin, project: m[1].toLowerCase(), id: m[2] } : null;
+  if (!m || URL.parse(m[0])?.origin !== RP_API_ORIGIN) return null;
+  return { url: m[0], project: m[1].toLowerCase(), id: m[2] };
 }
 
 export async function fetchPrFiles({ repo, prNumber, token, fetchFn = fetch }) {
@@ -98,16 +100,18 @@ export async function fetchPrFiles({ repo, prNumber, token, fetchFn = fetch }) {
     if (!Array.isArray(items)) throw new Error("GitHub PR files API returned non-array payload");
     for (const item of items) {
       if (typeof item?.filename === "string") files.push(item.filename);
+      if (typeof item?.previous_filename === "string") files.push(item.previous_filename);
     }
     if (items.length < 100 || files.some((f) => !f.toLowerCase().endsWith(".md"))) break;
   }
   return files;
 }
 
-export async function verifyRpLaunch({ origin, project, id, headSha, token, fetchFn = fetch }) {
+export async function verifyRpLaunch({ project, id, headSha, token, fetchFn = fetch }) {
   let res, data;
   try {
-    res = await fetchFn(`${origin}/api/v1/${project}/launch/${id}`, {
+    res = await fetchFn(`${RP_API_ORIGIN}/api/v1/${project}/launch/${id}`, {
+      redirect: "error",
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
       signal: AbortSignal.timeout(10000),
     });
