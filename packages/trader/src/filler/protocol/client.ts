@@ -83,6 +83,13 @@ const FINAL_TICKET_REFUSALS: ReadonlySet<string> = new Set([
  */
 export const isFinalTicketRefusal = (error: unknown): boolean => error instanceof GatewayError && FINAL_TICKET_REFUSALS.has(error.code);
 
+/**
+ * Bounds one ticket pull: a `GET /v1/filler/tickets` filler-gateway never
+ * answers would otherwise hold every later pull — the poll while down, the
+ * pull after a reconnect — and `stop()`. Longer than a bounded REST login.
+ */
+export const TICKET_PULL_TIMEOUT_MS = 30_000;
+
 export class FillerProtocolClient implements SessionListener {
   private readonly handlers = new Map<string, FrameHandler>();
   private readonly errorListeners: Array<(error: GatewayError) => void> = [];
@@ -94,6 +101,8 @@ export class FillerProtocolClient implements SessionListener {
   private stopped = false;
   private pollTimer: (() => void) | undefined;
   private syncing: Promise<void> | undefined;
+  /** Bumped when a pull is given up: its late answer is then neither handled nor followed by the next request. */
+  private pullGeneration = 0;
   /** The pause end already logged per class: a held-back frame is logged once per pause. */
   private readonly pauseLogged = new Map<RateClass, number>();
 
@@ -214,20 +223,37 @@ export class FillerProtocolClient implements SessionListener {
     return this.requireRest().getAttestations(orderHash);
   }
 
-  /** Pulls `GET /v1/filler/tickets` (both statuses) and handles every item. One pull at a time. */
+  /** Pulls `GET /v1/filler/tickets` (both statuses) and handles every item. One pull at a time, given up after `TICKET_PULL_TIMEOUT_MS`. */
   syncTickets(): Promise<void> {
-    this.syncing ??= (async () => {
-      try {
-        for (const status of ['OFFERED', 'ISSUED'] as const) {
-          for (const item of await this.requireRest().listTickets(status)) await this.ingest(item, 'rest');
-        }
-      } catch (error) {
-        this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });
-      } finally {
-        this.syncing = undefined;
-      }
-    })();
+    if (this.syncing) return this.syncing;
+    const pull = this.pullTickets(this.pullGeneration);
+    this.syncing = new Promise<void>((resolve) => {
+      const cancel = this.options.clock.schedule(TICKET_PULL_TIMEOUT_MS, () => {
+        this.pullGeneration++;
+        this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: `not done within ${TICKET_PULL_TIMEOUT_MS} ms` });
+        resolve();
+      });
+      void pull.finally(() => {
+        cancel();
+        resolve();
+      });
+    }).finally(() => (this.syncing = undefined));
     return this.syncing;
+  }
+
+  private async pullTickets(generation: number): Promise<void> {
+    const current = () => !this.stopped && this.pullGeneration === generation;
+    try {
+      for (const status of ['OFFERED', 'ISSUED'] as const) {
+        const items = await this.requireRest().listTickets(status, current);
+        for (const item of items) {
+          if (!current()) return;
+          await this.ingest(item, 'rest', current);
+        }
+      }
+    } catch (error) {
+      if (current()) this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });
+    }
   }
 
   // -- SessionListener -------------------------------------------------------
@@ -259,11 +285,12 @@ export class FillerProtocolClient implements SessionListener {
 
   // -------------------------------------------------------------------------
 
-  /** Journal, attach acks, dispatch. Never throws: a failure is logged and the frame is lost to this replica. */
-  async ingest(verified: VerifiedFrame, channel: FrameChannel): Promise<void> {
+  /** Journal, attach acks, dispatch unless `stillWanted()` no longer holds after the journal (a REST pull given up or stopped meanwhile). Never throws: a failure is logged and the frame is lost to this replica. */
+  async ingest(verified: VerifiedFrame, channel: FrameChannel, stillWanted: () => boolean = () => true): Promise<void> {
     const { frame } = verified;
     try {
       const firstSeen = await this.journal(verified);
+      if (!stillWanted()) return;
       if (frame.type === 'error') {
         const error = gatewayErrorOf(frame);
         this.options.logger.warn('filler-gateway: error', { code: error.code, re: error.re, message: error.message, retryAfterMs: error.retryAfterMs });
