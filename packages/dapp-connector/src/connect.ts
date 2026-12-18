@@ -45,6 +45,8 @@ export interface CeremonyOptions {
   /** App-session scopes. `wallet:connect` is added by the wallet when another `wallet:` scope is asked for. */
   scopes: string[];
   win: WindowLike;
+  /** Aborting ends the ceremony: the popup is closed and the promise rejects with 4900. */
+  signal?: AbortSignal;
 }
 
 interface ConnectResult {
@@ -87,7 +89,7 @@ function awaitConsent(
         settle(() => reject(rpcError(RpcCode.USER_REJECTED, 'The consent window was closed')));
         return;
       }
-      popup.postMessage(handshake, origin);
+      postHandshake();
     }, HANDSHAKE_INTERVAL_MS);
 
     const expiry = setTimeout(() => {
@@ -99,7 +101,25 @@ function awaitConsent(
       clearInterval(ask);
       clearTimeout(expiry);
       options.win.removeEventListener('message', onMessage);
+      options.signal?.removeEventListener('abort', onAbort);
       finish();
+    }
+
+    function abandon(code: number, message: string, data?: unknown) {
+      popup.close();
+      settle(() => reject(rpcError(code, message, data)));
+    }
+
+    function onAbort() {
+      abandon(RpcCode.DISCONNECTED, 'The provider was closed during the consent ceremony');
+    }
+
+    function postHandshake() {
+      try {
+        popup.postMessage(handshake, origin);
+      } catch (cause) {
+        abandon(RpcCode.INTERNAL, 'The consent window could not be reached', String(cause));
+      }
     }
 
     function onMessage(event: MessageEventLike) {
@@ -118,7 +138,9 @@ function awaitConsent(
     }
 
     options.win.addEventListener('message', onMessage);
-    popup.postMessage(handshake, origin);
+    if (options.signal?.aborted) return onAbort();
+    options.signal?.addEventListener('abort', onAbort);
+    postHandshake();
   });
 }
 
