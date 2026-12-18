@@ -220,11 +220,11 @@ async function readPrepared(tx: PreparedToSign, what: string, party: string, ref
       return type?.oneofKind === 'create' ? [type.create.argument] : type?.oneofKind === 'exercise' ? [type.exercise.chosenValue] : [];
     }),
   ];
-  if (values.some(repeatsLabel)) refuse(`${what} carries a record that names a field twice`);
+  if (values.some(repeatsLabel)) refuse(`${what} carries a record that names a field twice or a text map that names a key twice`);
   return decoded;
 }
 
-/** A record, anywhere inside a Daml value, with one label on two fields. */
+/** A record or a text map, anywhere inside a Daml value, with one label or key on two fields. */
 function repeatsLabel(value: Value | undefined): boolean {
   const sum = value?.sum;
   if (!sum) return false;
@@ -235,7 +235,7 @@ function repeatsLabel(value: Value | undefined): boolean {
   if (sum.oneofKind === 'list') return sum.list.elements.some(repeatsLabel);
   if (sum.oneofKind === 'optional') return repeatsLabel(sum.optional.value);
   if (sum.oneofKind === 'variant') return repeatsLabel(sum.variant.value);
-  if (sum.oneofKind === 'textMap') return sum.textMap.entries.some((e) => repeatsLabel(e.value));
+  if (sum.oneofKind === 'textMap') return new Set(sum.textMap.entries.map((e) => e.key)).size !== sum.textMap.entries.length || sum.textMap.entries.some((e) => repeatsLabel(e.value));
   if (sum.oneofKind === 'genMap') return sum.genMap.entries.some((e) => repeatsLabel(e.key) || repeatsLabel(e.value));
   return false;
 }
