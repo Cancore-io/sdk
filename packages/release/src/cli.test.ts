@@ -523,7 +523,7 @@ describe('BUG-1935 release fails closed when git fails', () => {
     expect(r.originTags()).toEqual(['v1.4.2']);
   });
 
-  it.each(['dev', 'stage'])('git rev-list fails on %s: exit 1, no "-%s." version printed or written', async (channel) => {
+  it.each(['dev', 'stage'])('git rev-list fails on %s: exit 1, no prerelease version printed or written', async (channel) => {
     const r = seeded('v1.4.2');
     r.commit('fix: a');
     const file = join(r.work, '..', 'github-output');
@@ -554,6 +554,7 @@ describe('BUG-1935 release fails closed when git fails', () => {
     expect(out.stderr).toMatch(/git tag --merged .*failed/);
     expect(out.stderr).not.toMatch(/seed tag/);
     expect(r.tags()).toEqual(['v1.4.2']);
+    expect(r.originTags()).toEqual(['v1.4.2']);
   });
 
   // git log prints the newest commit first, so a cut log loses the oldest one: here the only breaking change.
