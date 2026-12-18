@@ -436,6 +436,21 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     }
   });
 
+  test('TC-SDK-BUG-1710-10: a set that failed verification does not hold the fill: closed failed once no commit can land', async () => {
+    const h = harness({ script: [] });
+    await h.seed(expiredTicket(h, 'NO_SHOW'));
+    await h.store.withOrder(ORDER_HASH, async (tx) => {
+      await tx.putFill(sentUnknown());
+      await tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: false, reason: 'mismatch: fillRef', receivedAtMs: START });
+    });
+    h.clock.advance(300_000 + CANTON_LATE_COMMIT_MS);
+    const { executor } = wired(h);
+    await executor.start();
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject(unfilled());
+    executor.stop();
+  });
+
   test('TC-SDK-BUG-1710-09: a fill closed failed still loads for settlement — an attested proof that comes settles it (past no-fill)', async () => {
     const h = harness({ script: [] });
     await h.seed(expiredTicket(h, 'NO_SHOW'));

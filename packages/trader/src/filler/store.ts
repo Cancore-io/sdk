@@ -407,7 +407,9 @@ export async function closeUnfilled(tx: OrderTransaction, ticket: TicketRecord, 
   if (!expired || !UNDELIVERED.has(expired.result) || issued?.form !== 'canton' || now < Number(issued.validUntil) * 1000 + CANTON_LATE_COMMIT_MS) return undefined;
   const fill = await tx.getFill(ticket.attempt);
   const signed = fill?.chain.startsWith('canton:') && ((fill.state === 'sent' && !fill.txRef) || (fill.state === 'pending' && fill.sentAtMs !== undefined));
-  if (!fill || !signed || (await tx.getAttestations(ticket.attempt)) || (await tx.getSettlement())) return undefined;
+  const attested = await tx.getAttestations(ticket.attempt);
+  // A set that failed verification proves nothing and is replaceable (settler `load`); any other is the settler's to settle.
+  if (!fill || !signed || (attested && (attested.verified || !attested.reason)) || (await tx.getSettlement())) return undefined;
   const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
   const reason = `${UNFILLED_ON_EXPIRY} ${expired.result}, no delivery read past validUntil`;
   await tx.putFill({ ...rest, state: 'failed', reason, updatedAtMs: now });
