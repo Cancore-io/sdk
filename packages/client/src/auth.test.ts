@@ -150,7 +150,17 @@ describe('BUG-1943 slow down and abort', () => {
     expect(api.slept).toEqual([60_000]);
   });
 
-  test('a sleep that rejects leaves no abort listener on the caller’s signal', async () => {
+  test('a Retry-After past the grant’s expiry waits no longer than the grant lives', async () => {
+    const tooMany = { status: 429, body: { statusCode: 429, message: 'Rate limit exceeded' }, headers: { 'retry-after': '1000000000' } };
+    const api = fakeApi([tooMany, { body: { status: 'granted', token: 'cs_token' } }]);
+    const grant = await requestGrant(api.options());
+
+    await expect(grant.wait({ sleep: api.sleep })).resolves.toBe('cs_token');
+    expect(api.slept[0]).toBeGreaterThan(0);
+    expect(api.slept[0]).toBeLessThanOrEqual(START.expiresIn * 1000);
+  });
+
+  test('a sleep that rejects no abort listener on the caller’s signal', async () => {
     const api = fakeApi([pending]);
     const grant = await requestGrant(api.options());
     const controller = new AbortController();
