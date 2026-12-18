@@ -93,7 +93,7 @@ export const topologyLeg = (txs: Uint8Array[], hash = multiHash(txs)): CantonLeg
 
 export async function transactionLeg(
   over: Partial<CantonLegTransaction> = {},
-  body: { transaction?: PreparedTransaction['transaction'] } = {},
+  body: { transaction?: PreparedTransaction['transaction']; inputContracts?: NonNullable<PreparedTransaction['metadata']>['inputContracts'] } = {},
 ): Promise<CantonLegTransaction> {
   const defaultTx: NonNullable<PreparedTransaction['transaction']> = {
     version: '2.1',
@@ -124,7 +124,7 @@ export async function transactionLeg(
       mediatorGroup: 0,
       transactionUuid: '00000000-0000-4000-8000-000000000000',
       preparationTime: 1000000000000000n,
-      inputContracts: [],
+      inputContracts: body.inputContracts ?? [],
       globalKeyMapping: [],
     },
   });

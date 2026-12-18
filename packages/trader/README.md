@@ -70,7 +70,7 @@ for anything missing or malformed — never a `ReferenceError` later. It opens n
 | `selfSettle(orderHash)` | `{ txHash }` | settle one order now from its verified attestation set (pulled when none is held); `SettleError` with its `reason` when nothing was sent | CAN-1856 |
 | `checkSettle(orderHash)` | `{ gas, repayTo, payout }` | `selfSettle` without sending: the same checks of the held set (or the one filler-gateway holds, read without keeping it), the `eth_call` of `settle` and a gas estimate; signs, sends and stores nothing; `SettleError` as `selfSettle`. EVM source only | CAN-2713 |
 | `verifyEscrow(ticket)` | `{ ok, reason?, detail?, checks }` | the checks before a receipt for an issued ticket whose offer is stored; also runs before every receipt | CAN-1854 |
-| `restToken()` | `Promise<string>` | a filler-gateway REST bearer valid for at least 30 s more, from the login the session shares; logs in again when the held one is near expiry, so a caller of the filler's own REST routes never holds an expired token while the WebSocket stays up | BUG-1602 |
+| `restToken(rejected?)` | `Promise<string>` | a filler-gateway REST bearer valid for at least 30 s more, from the login the session shares; logs in again when the held one is near expiry, so a caller of the filler's own REST routes never holds an expired token while the WebSocket stays up. Pass the bearer filler-gateway answered 401 to as `rejected`: it is forgotten and a fresh login is returned | BUG-1602, BUG-1650 |
 | `stats()` | `{ won, delivered, noShow, reliability, capacityUsd, inFlightUsd }` | filler statistics | CAN-1940 |
 
 ## The connection to filler-gateway
@@ -325,7 +325,12 @@ The filler settles its own fills; Cancore does not (fillers.md §4.7, T-33, T-34
   fill (R-4); `refund-near` — unsettled `settlement.alertBeforeRefundMs` (1 h) before `refundAfter`; `refunded`,
   `settle-reverted`, `divergent`, `insufficient-signatures`, `set-not-active`, `mismatch`; `escrow-gone` — the source
   router no longer has the escrow of a delivered order (its open reorged out): the filler's advance is at risk. The
-  order is read again every sweep and settles as before if a reorg brings the escrow back.
+  order is read again every sweep and settles as before if a reorg brings the escrow back. `settle-contradicted` —
+  a confirmed `settle` whose intent reads other than settled `fillConfirmations` deep, or a Canton intent reported
+  refunded over it: the settlement is left confirmed.
+- **A lost `order.settled`.** A confirmed `settle` closes on `order.settled`, or once the sweep reads its intent
+  settled (`fillConfirmations` deep; a Canton intent filler-gateway reports `INTENT_SETTLED`). Closed by the read,
+  it emits no `settled`: payout and penalty come only with the frame, which still lands if it comes later.
 - **Reorgs.** A refund or a settlement read at the head alone leaves the settlement pending; it closes once it
   reads `fillConfirmations` deep on the source chain.
 - **Events.** `attested` once a set passes; stages `attestations.received`, `settle.sent`, `settle.confirmed`,

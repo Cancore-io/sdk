@@ -3,7 +3,8 @@ import { hashPreparedTransactionV2 } from '@cancore/wallet/canton/proto';
 import { PreparedTransaction, type Create, type DamlTransaction_Node, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { ALLOCATION_FACTORY_INTERFACE, DEFAULT_TRUSTED_PACKAGES } from './dvp-verify';
-const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(() => Buffer.from(hashPreparedTransactionV2(msg)).toString('base64'));
+// A transaction both hashings refuse (a node no root reaches, BUG-1903) gets a hash of zeros: the verifier refuses it on reading.
+const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(async () => Buffer.from(hashPreparedTransactionV2(msg)).toString('base64')).catch(() => Buffer.alloc(32).toString('base64'));
 
 /**
  * The ids the dev stand actually runs, read from its own records (dev DB `swap_legs.details`
@@ -46,7 +47,7 @@ export const v = {
   party: (party: string): Value => ({ sum: { oneofKind: 'party', party } }),
   text: (text: string): Value => ({ sum: { oneofKind: 'text', text } }),
   numeric: (numeric: string): Value => ({ sum: { oneofKind: 'numeric', numeric } }),
-  time: (iso: string): Value => ({ sum: { oneofKind: 'timestamp', timestamp: String(BigInt(Date.parse(iso)) * 1000n) } }),
+  time: (at: string | bigint): Value => ({ sum: { oneofKind: 'timestamp', timestamp: String(typeof at === 'bigint' ? at : BigInt(Date.parse(at)) * 1000n) } }),
   none: (): Value => ({ sum: { oneofKind: 'optional', optional: {} } }),
   list: (elements: Value[]): Value => ({ sum: { oneofKind: 'list', list: { elements } } }),
   textMap: (entries: Record<string, Value>): Value => ({
@@ -121,7 +122,7 @@ export function proposalAccept(nodeId: string, approver: string, children: strin
 }
 
 export function allocate(nodeId: string, input: { executor: string; swapId: string; legId: string; leg: FixtureLeg; expectedAdmin?: string; factory?: Create; children?: string[]; settleBefore?: string; interfacePackageId?: string; windows?: Window; inputHoldingCids?: string[]; exercisedPackageId?: string; exercisedPackageName?: string }): DamlTransaction_Node {
-  const times: Record<string, string | null> = { requestedAt: at(0), allocateBefore: at(30), settleBefore: input.settleBefore ?? at(60), ...input.windows };
+  const times: Record<string, string | bigint | null> = { requestedAt: at(0), allocateBefore: at(30), settleBefore: input.settleBefore ?? at(60), ...input.windows };
   const settlementTimes = Object.fromEntries(Object.entries(times).flatMap(([k, t]) => (t === null ? [] : [[k, v.time(t)] as const])));
   const factory = input.factory ?? factoryContract(input.leg.instrumentId.admin);
   return node(nodeId, {
@@ -163,7 +164,7 @@ export function allocate(nodeId: string, input: { executor: string; swapId: stri
 export const FACTORY_CID = '22'.repeat(34);
 
 /** Settlement instants to replace; null leaves the field out. */
-export type Window = Partial<Record<'requestedAt' | 'allocateBefore' | 'settleBefore', string | null>>;
+export type Window = Partial<Record<'requestedAt' | 'allocateBefore' | 'settleBefore', string | bigint | null>>;
 
 export const createOf = (contractId: string, packageName: string, packageId: string, moduleName: string, entityName: string, argument: Value, signatories: string[]): Create => ({
   lfVersion: '2.1', contractId, packageName, templateId: template(moduleName, entityName, packageId), argument, signatories, stakeholders: signatories,
@@ -181,17 +182,18 @@ export const factoryContract = (admin: string, over: { instrument?: string; pack
     : createOf(FACTORY_CID, over.packageName ?? 'utility-registry-app-v0', over.packageId ?? PKG.registryApp, 'Utility.Registry.App.V0.Service.AllocationFactory', 'AllocationFactory',
       v.record({ operator: v.party(DEV.utilityOperator), provider: v.party(admin), registrar: v.party(admin) }), [DEV.utilityOperator, over.signatory ?? admin]);
 
+/** An Amulet's ExpiringAmount: created in `round` (a Daml Int), losing `rate` a round. */
+const expiringAmount = (amount: string, round = 1, rate = '0.0000000001') => v.record({ initialAmount: v.numeric(numeric10(amount)), createdAt: v.record({ number: { sum: { oneofKind: 'int64', int64: String(round) } } }), ratePerRound: v.record({ rate: v.numeric(rate) }) });
 /** A holding: an Amulet for CC (its amount an ExpiringAmount), a registry holding otherwise. */
 export function holding(
-  contractId: string, owner: string, instrument: { id: string; admin: string }, amount: string,
-  over: { packageName?: string; packageId?: string; lockedTo?: string } = {},
+  contractId: string, owner: string, instrument: { id: string; admin: string }, amount: string, over: { packageName?: string; packageId?: string; lockedTo?: string; round?: number; rate?: string } = {},
 ): Create {
   const lock = over.lockedTo ? v.record({ holders: v.list([v.party(over.lockedTo)]), expiresAt: v.time(at(60)), context: v.text('allocation for settlement') }) : undefined;
   if (isCc(instrument.id)) {
     const amulet = v.record({
       dso: v.party(instrument.admin),
       owner: v.party(owner),
-      amount: v.record({ initialAmount: v.numeric(numeric10(amount)), createdAt: v.record({ number: v.numeric('1') }), ratePerRound: v.record({ rate: v.numeric('0.0000000001') }) }),
+      amount: expiringAmount(amount, over.round, over.rate),
     });
     return lock
       ? createOf(contractId, over.packageName ?? 'splice-amulet', over.packageId ?? PKG.amulet, 'Splice.Amulet', 'LockedAmulet', v.record({ amulet, lock }), [instrument.admin, owner])
