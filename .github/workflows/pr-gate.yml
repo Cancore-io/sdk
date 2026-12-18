@@ -16,6 +16,7 @@ jobs:
   pr-gate:
     # sdk is public so it cannot invoke the private Cancore-io/CAEF composite action
     # and intentionally keeps a standalone copy mirroring CAEF/scripts/ci/pr-gate-target.mjs.
+    # ubuntu-latest matches ci.yml because sdk is a public repository.
     # ubuntu-latest, not cancore-runners — rationale in ci.yml (CAN-1120).
     runs-on: ubuntu-latest
     timeout-minutes: 5
