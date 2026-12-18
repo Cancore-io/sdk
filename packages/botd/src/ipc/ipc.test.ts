@@ -273,11 +273,17 @@ describe('ipc server', () => {
     const socket = createConnection(path);
     socket.on('error', () => undefined);
     socket.pause();
-    const gone = new Promise((r) => socket.on('close', r));
     // Unread PARSE_ERROR answers fill the socket buffers, so the oversize answer cannot flush and only the deadline frees the slot.
     socket.write(`${'x\n'.repeat(40_000)}${'x'.repeat(2048)}\n`);
-    const dropped = await Promise.race([gone.then(() => true), new Promise((r) => setTimeout(() => r(false), 3000))]);
+    await new Promise((r) => setTimeout(r, 1500));
+    // A paused peer sees no close; a write into the dropped connection is what fails.
+    const dropped = await new Promise((r) => {
+      socket.once('error', () => r(true));
+      socket.write('x');
+      setTimeout(() => r(false), 500);
+    });
     expect(dropped).toBe(true);
+    socket.destroy();
   });
 
   it('BUG-1944: a client that closes with calls still queued leaves none of them to run', async () => {
