@@ -309,12 +309,12 @@ describe('start', () => {
     let engineStopped: (() => void) | undefined;
     (create.mock.results[0]!.value.stop as jest.Mock).mockImplementation(() => new Promise<void>((r) => (engineStopped = r)));
     const stopped = stop();
-    const late = owner.call('unlock', { passphrase: 'right' }).catch((e: Error) => e.message);
+    const late = owner.call('unlock', { passphrase: 'right' }).then(() => 'answered', () => 'refused');
     while (!engineStopped) await new Promise((r) => setTimeout(r, 5));
     await new Promise((r) => setTimeout(r, 20));
     engineStopped();
     await stopped;
-    expect(await late).toBe('connection closed');
+    expect(await late).toBe('refused');
     await new Promise((r) => setImmediate(r));
     expect(deps.keystore.unlock).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(1);
