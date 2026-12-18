@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { loadGrant } from './grant';
@@ -81,13 +81,13 @@ describe('BUG-1947 cancore-mcp reports what really happened to the browser and t
 
   test('BUG-1947 on a box with no browser launcher the binary answers opened: false', async () => {
     const gateway = await strictGateway('pending');
-    // Neither `open` nor `xdg-open` is on this PATH: the headless SSH box from the ticket.
+    // An empty PATH holds neither `open` nor `xdg-open`: the headless SSH box from the ticket.
     const home = mkdtempSync(join(tmpdir(), 'bug-1947-headless-'));
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [BIN],
       env: {
-        PATH: `${home}:${dirname(process.execPath)}`,
+        PATH: home,
         HOME: home,
         CANCORE_API_URL: gateway.url,
         CANCORE_APP_URL: 'http://localhost:3000',

@@ -6,6 +6,8 @@
  * not have to re-approve.
  */
 
+import { withoutTrailingSlash } from './grant';
+
 /** A started authorization request: the code the agent keeps, the one the person reads. */
 export interface DeviceStart {
   deviceCode: string;
@@ -29,8 +31,6 @@ export interface PollOutcome {
 
 /** Scopes this server asks for: queue a request, read the queue, read the owner's balances. Never sign. */
 export const AGENT_SCOPES = ['agent:propose', 'agent:read', 'balances:read'] as const;
-
-import { withoutTrailingSlash } from './grant';
 
 type Fetch = typeof globalThis.fetch;
 
