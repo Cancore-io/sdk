@@ -156,6 +156,27 @@ describe('engine.make', () => {
   });
 });
 
+describe('BUG-1926 engine.make rounds the quote leg in the bot\'s favour', () => {
+  it.each<[string, 'buy' | 'sell', string, string, Record<string, string>]>([
+    // 0.00005 × 0.0000015 = 7.5e-11: a sell never gives its base away for 0.
+    ['a dust sell asks one unit, not zero', 'sell', '0.00005', '0.0000015', { sourceAmount: '0.00005', targetAmount: '0.0000000001' }],
+    ['a dust buy pays zero (the risk gate refuses it), not one unit', 'buy', '0.0000000001', '0.0000015', { sourceAmount: '0', targetAmount: '0.0000000001' }],
+    ['an inexact buy pays the product rounded down', 'buy', '0.5', '0.1500000001', { sourceAmount: '0.075', targetAmount: '0.5' }],
+    ['an inexact sell asks the product rounded up', 'sell', '0.5', '0.1500000001', { sourceAmount: '0.5', targetAmount: '0.0750000001' }],
+  ])('%s', async (_, side, amount, price, sent) => {
+    const created: unknown[] = [];
+    const e = await engineOver({ swap: { create: async (i: unknown) => (created.push(i), { id: 'n' }) } });
+    await e.make({ base: 'CC', quote: 'CBTC', side, amount, price, clientKey: 'k1' });
+    expect(created[0]).toMatchObject(sent);
+  });
+
+  it('finds an intent\'s order by the same rounded amounts it was made with', async () => {
+    const made = order({ id: 'same', sourceTokenAddress: 'CC', targetTokenAddress: 'USDCx', sourceAmount: '0.5', targetAmount: '0.0750000001' });
+    const e = await engineOver({ swap: { listMine: async () => ({ items: [made] }) } });
+    expect(await e.findIntent({ ...intent, side: 'sell', amount: '0.5', price: '0.1500000001' }, [])).toBe('same');
+  });
+});
+
 describe('engine.usdPrices', () => {
   it('takes sourcePriceUsd per source token, derives a target-only token through the rate, skips null', async () => {
     const pairs = [

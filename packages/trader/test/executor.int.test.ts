@@ -588,6 +588,46 @@ live('Executor against the stand router (make intent-genesis)', () => {
     }
   });
 
+  test('BUG-1710-INT-01: a fill and its cancel held out of blocks by a base fee above maxFeePerGasWei — the fill is failed once validUntil passes fillConfirmations deep with the real router holding no fill; the nonce is freed once the fee drops', async () => {
+    const latestBaseFee = async () => BigInt((await rpc.request<{ baseFeePerGas: string }>({ method: 'eth_getBlockByNumber', params: ['latest', false] })).baseFeePerGas);
+    const before = await latestBaseFee();
+    const ceiling = 100_000_000_000n;
+    const open = async () => (await s.store.nonces.listOpen(chain, delivery.address.toLowerCase() as Hex)).length;
+    // The process clock follows the chain and jumps with it past validUntil.
+    const chainOffsetMs = Number(await chainTime()) * 1000 - Date.now();
+    let jumpMs = 0;
+    await rpc.request({ method: 'evm_setAutomine', params: [false] });
+    const s = await scenario({ ttlS: 60, instanceId: 'int-expired', clockAt: () => Date.now() + chainOffsetMs + jumpMs, chain: { maxFeePerGasWei: ceiling }, delivery: { replaceAfterMs: 60_000 } });
+    try {
+      await s.executor.start();
+      expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'sent' });
+      await rpc.request({ method: 'anvil_setNextBlockBaseFeePerGas', params: [`0x${(ceiling * 4n).toString(16)}`] });
+      await rpc.request({ method: 'evm_setNextBlockTimestamp', params: [`0x${(BigInt(s.ticket.validUntil) + 1n).toString(16)}`] });
+      jumpMs = 61_000;
+      await mine(2); // the stamped block is fillConfirmations (2) deep; the base fee stays above the ceiling
+      await waitFor(async () => (await s.store.nonces.listOpen(chain, delivery.address.toLowerCase() as Hex)).flatMap((r) => r.transactions).find((t) => t.kind === 'cancel'), 'the cancel');
+      expect((await s.fill())?.state).toBe('sent');
+      jumpMs = 122_000; // the cancel is stale (replaceAfterMs) and still out of every block
+      const failed = await s.state('failed');
+      expect(failed.reason).toMatch(/^expired: validUntil/);
+      expect(s.stages('fill.expired')).toHaveLength(1);
+      expect(await s.filled()).toBe(false);
+      expect(await open()).toBe(1);
+    } finally {
+      await rpc.request({ method: 'anvil_setNextBlockBaseFeePerGas', params: [`0x${before.toString(16)}`] });
+      await rpc.request({ method: 'evm_setAutomine', params: [true] });
+      await mine(1);
+    }
+    try {
+      await waitFor(async () => ((await open()) === 0 ? true : (await mine(1), undefined)), 'the nonce freed');
+      expect((await s.fill())?.state).toBe('failed');
+      expect(s.stages('fill.cancelled')).toHaveLength(0);
+      expect(await s.filled()).toBe(false);
+    } finally {
+      s.executor.stop();
+    }
+  });
+
   /**
    * The first header read of a block by number goes wrong, every other read is anvil's own: `missing` fails as
    * `rawBlock` fails when the node answers `null` for a block it does not have yet (a lagging node behind a load

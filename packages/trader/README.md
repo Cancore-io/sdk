@@ -70,7 +70,7 @@ for anything missing or malformed — never a `ReferenceError` later. It opens n
 | `selfSettle(orderHash)` | `{ txHash }` | settle one order now from its verified attestation set (pulled when none is held); `SettleError` with its `reason` when nothing was sent | CAN-1856 |
 | `checkSettle(orderHash)` | `{ gas, repayTo, payout }` | `selfSettle` without sending: the same checks of the held set (or the one filler-gateway holds, read without keeping it), the `eth_call` of `settle` and a gas estimate; signs, sends and stores nothing; `SettleError` as `selfSettle`. EVM source only | CAN-2713 |
 | `verifyEscrow(ticket)` | `{ ok, reason?, detail?, checks }` | the checks before a receipt for an issued ticket whose offer is stored; also runs before every receipt | CAN-1854 |
-| `restToken()` | `Promise<string>` | a filler-gateway REST bearer valid for at least 30 s more, from the login the session shares; logs in again when the held one is near expiry, so a caller of the filler's own REST routes never holds an expired token while the WebSocket stays up | BUG-1602 |
+| `restToken(rejected?)` | `Promise<string>` | a filler-gateway REST bearer valid for at least 30 s more, from the login the session shares; logs in again when the held one is near expiry, so a caller of the filler's own REST routes never holds an expired token while the WebSocket stays up. Pass the bearer filler-gateway answered 401 to as `rejected`: it is forgotten and a fresh login is returned | BUG-1602, BUG-1650 |
 | `stats()` | `{ won, delivered, noShow, reliability, capacityUsd, inFlightUsd }` | filler statistics | CAN-1940 |
 
 ## The connection to filler-gateway
@@ -86,7 +86,11 @@ It connects only after logging in.
   token is renewed 30 s before `expiresAt`, so a reconnect never offers an expired one. A failed login is
   retried with the reconnect backoff, always from a fresh challenge (a 401 of `POST /v1/filler/auth` means
   the challenge is gone). The login routes refuse unsigned until they have checked a signature; such a
-  refusal is only a hint for the retry. The token never goes to the logger.
+  refusal is only a hint for the retry. The token never goes to the logger. A login unfinished within
+  `transport.loginTimeoutMs` fails, and so does every REST call and `restToken()` waiting on it (a plain
+  `Error`, `… no answer within N ms`, not a `GatewayError`); the next call logs in afresh. A ticket POST
+  waits at most `TICKET_POST_TIMEOUT_MS` (2 s) for the token and as long again for its answer; a POST whose
+  token wait timed out is never sent.
 - **Connect.** Every (re)connect takes a valid token first, then calls the `WebSocketFactory` with the
   subprotocols `['cancore-filler.v1', 'bearer.<token>']`. filler-gateway authenticates the upgrade and sends
   `auth.ok` first; until it arrives the SDK sends nothing. A refused upgrade (400/401/403/429/503: an error and
@@ -253,7 +257,9 @@ receipted ──► pending ──► sent ──► included ──► confirme
   A fill still pending after `delivery.replaceAfterMs` (30 s) is replaced on its nonce with both fees raised
   by `delivery.feeBumpPercent` (15 %, at least 10), while `validUntil` has not passed and never above
   `chains.<caip2>.maxFeePerGasWei`. Once the chain's own time is past `validUntil` the fill can never succeed,
-  and its nonce is freed by a zero-value transfer to self.
+  and its nonce is freed by a zero-value transfer to self. When that transfer cannot be mined either (capped, or
+  stale), a block `fillConfirmations` deep stamped after `validUntil` with `filled(orderHash)` false closes the
+  fill `failed` (`expired: …`, stage `fill.expired`, BUG-1710); the nonce stays tracked until it is freed.
 - **Replacement caps** (F-3, R-14). A `fill` or `approve` is never replaced above 3× the first
   `maxFeePerGas` on its nonce (`REPLACEMENT_FEE_CAP_MULTIPLE`); a `cancel` counts from its own first
   cancel, so a fill stuck at its cap can always be cancelled up to `maxFeePerGasWei`. A `settle` has no relative cap — capping it
@@ -284,7 +290,7 @@ receipted ──► pending ──► sent ──► included ──► confirme
   approve in flight on any nonce of the key holds back the next); a token that refuses to change a non-zero
   allowance is approved to zero first.
 - **Events.** `filled { orderHash, attempt, txHash, amount }` once confirmed; stages `fill.sent` (nonce,
-  gas limit, fees), `fill.replaced`, `fill.included`, `fill.reorged`, `fill.reverted`, `fill.cancelled`,
+  gas limit, fees), `fill.replaced`, `fill.included`, `fill.reorged`, `fill.reverted`, `fill.cancelled`, `fill.expired`,
   `fill.confirmed` (`gasUsed`, `effectiveGasPrice`, `latencyMs`, `replacements`), `fill.refused`,
   `approve.sent`, `approve.confirmed`, `tx.capped`, `gas.unpriced`; `gas` for every own transaction.
 - **Gas** (`gas`, `GasSpentEvent`) — the cost of every own EVM transaction once its block is
@@ -321,7 +327,12 @@ The filler settles its own fills; Cancore does not (fillers.md §4.7, T-33, T-34
   fill (R-4); `refund-near` — unsettled `settlement.alertBeforeRefundMs` (1 h) before `refundAfter`; `refunded`,
   `settle-reverted`, `divergent`, `insufficient-signatures`, `set-not-active`, `mismatch`; `escrow-gone` — the source
   router no longer has the escrow of a delivered order (its open reorged out): the filler's advance is at risk. The
-  order is read again every sweep and settles as before if a reorg brings the escrow back.
+  order is read again every sweep and settles as before if a reorg brings the escrow back. `settle-contradicted` —
+  a confirmed `settle` whose intent reads other than settled `fillConfirmations` deep, or a Canton intent reported
+  refunded over it: the settlement is left confirmed.
+- **A lost `order.settled`.** A confirmed `settle` closes on `order.settled`, or once the sweep reads its intent
+  settled (`fillConfirmations` deep; a Canton intent filler-gateway reports `INTENT_SETTLED`). Closed by the read,
+  it emits no `settled`: payout and penalty come only with the frame, which still lands if it comes later.
 - **Reorgs.** A refund or a settlement read at the head alone leaves the settlement pending; it closes once it
   reads `fillConfirmations` deep on the source chain.
 - **Events.** `attested` once a set passes; stages `attestations.received`, `settle.sent`, `settle.confirmed`,

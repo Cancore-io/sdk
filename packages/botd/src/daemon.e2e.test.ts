@@ -1082,3 +1082,57 @@ describe('register onboards the account made in My bots and never signs one up (
     }
   }, 20_000);
 });
+
+describe('cancore-botd end to end: a maker order is judged on the quote amount it sends (BUG-1926)', () => {
+  let dir: string;
+  let config: BotConfig;
+  const api = fakeApi();
+  const make = (side: 'buy' | 'sell', amount: string, price: string) => ({ base: 'CC', quote: 'USDCx', side, amount, price });
+
+  beforeAll(async () => {
+    ({ dir, config } = await botDir('botd-e2e-1926-', LIMITS));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('@negative BUG-1926: a dust order that rounds to a zero or off-price quote leg never reaches the API; an inexact one rounds in the bot\'s favour', async () => {
+    const { deps, call } = await dispatcherOver(config, api);
+    try {
+      // 1e-10 CC × 0.15 = 1.5e-11 USDCx: a buy would send 0, a sell would ask 1e-10 (a price of 1, +567% off the reference).
+      await expect(call('order.make', make('buy', '0.0000000001', '0.15'), false)).rejects.toMatchObject({ code: ERROR.DENIED, data: { reason: 'no_rule' } });
+      await expect(call('order.make', make('sell', '0.0000000001', '0.15'), false)).rejects.toMatchObject({ code: ERROR.DENIED, data: { reason: 'price_deviation_exceeded' } });
+      expect(api.created).toEqual([]);
+
+      // 0.5 × 0.1500000001 = 0.07500000005: the buy pays 0.075, the sell asks 0.0750000001.
+      await call('order.make', make('buy', '0.5', '0.1500000001'), false);
+      await call('order.make', make('sell', '0.5', '0.1500000001'), false);
+      expect(api.created).toEqual([
+        expect.objectContaining({ sourceTokenAddress: 'USDCx', sourceAmount: '0.075', targetTokenAddress: 'CC', targetAmount: '0.5' }),
+        expect.objectContaining({ sourceTokenAddress: 'CC', sourceAmount: '0.5', targetTokenAddress: 'USDCx', targetAmount: '0.0750000001' }),
+      ]);
+    } finally {
+      await call('lock', {}, true);
+      await deps.audit.close();
+    }
+  });
+});
+
+describe('cancore-botd end to end: shutdown (BUG-1930)', () => {
+  let dir: string;
+  let config: BotConfig;
+  beforeAll(async () => ({ dir, config } = await botDir('botd-e2e-stop-', LIMITS)));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('BUG-1930: SIGTERM then SIGINT run one shutdown that leaves the key locked and refuses the owner socket', async () => {
+    const stop = await start(config, await depsOver(config, fakeApi()));
+    let owner;
+    try {
+      owner = await connect(config.ownerSocket);
+      await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).resolves.toEqual({ locked: false });
+    } finally {
+      await Promise.all([stop(), stop()]);
+    }
+    await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).rejects.toThrow();
+    await expect(connect(config.ownerSocket)).rejects.toThrow();
+    expect(readState(config).locked).toBe(true);
+  });
+});

@@ -22,3 +22,6 @@ export function mul(amount: bigint, price: bigint, round: 'down' | 'up'): bigint
   const p = amount * price;
   return p / SCALE + (round === 'up' && p % SCALE !== 0n ? 1n : 0n);
 }
+
+/** The quote leg a maker order carries, rounded in the bot's favour: a buy never pays more, a sell never asks less, than amount × price. */
+export const makerQuoteAmount = (side: 'buy' | 'sell', amount: bigint, price: bigint): bigint => mul(amount, price, side === 'buy' ? 'down' : 'up');
