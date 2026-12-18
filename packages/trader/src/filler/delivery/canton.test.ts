@@ -379,14 +379,12 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
 
 describe('Canton delivery: a replica that lost its claim while signing (BUG-1969)', () => {
   test('TC-SDK-BUG-1969-01: replica A signs longer than its lease, replica B takes the claim over and commits → A submits nothing, the fill stays B\'s confirmed', async () => {
-    let b: Promise<DeliveryResult> | undefined;
     const h = harness({
       script: ['commit', 'commit'],
       beforeSign: async (call) => {
         if (call !== 1) return;
         h.clock.advance(60_001);
-        b = h.run(h.make('replica-2'));
-        await expect(b).resolves.toMatchObject({ status: 'sent' });
+        await expect(h.run(h.make('replica-2'))).resolves.toMatchObject({ status: 'sent' });
       },
     });
     await h.seed(h.ticket);
@@ -414,7 +412,30 @@ describe('Canton delivery: a replica that lost its claim while signing (BUG-1969
     expect(h.submits).toHaveLength(0);
     await expect(h.fill()).resolves.toMatchObject({ state: 'pending', owner: 'replica-2' });
     expect((await h.fill())?.sentAtMs).toBeUndefined();
-    await h.advance(60_001);
+    await h.advance(59_999);
+    expect(h.calls).toHaveLength(1);
+    await h.advance(2);
     expect(h.calls).toHaveLength(2);
+  });
+
+  test('TC-SDK-BUG-1969-03: A is stopped while it signs and loses its claim → it submits nothing and schedules no look again', async () => {
+    const a = { delivery: undefined as CantonDelivery | undefined };
+    const h = harness({
+      script: ['commit'],
+      beforeSign: async () => {
+        a.delivery!.stop();
+        h.clock.advance(60_001);
+        await h.store.withOrder(ORDER_HASH, async (tx) => {
+          const fill = (await tx.getFill(0))!;
+          await tx.putFill({ ...fill, owner: 'replica-2', leaseUntilMs: h.clock.now() + 60_000 });
+        });
+      },
+    });
+    a.delivery = h.make('replica-1');
+    await h.seed(h.ticket);
+    await expect(h.run(a.delivery)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    await h.advance(120_000);
+    expect(h.calls).toHaveLength(1);
+    expect(h.submits).toHaveLength(0);
   });
 });

@@ -137,14 +137,12 @@ export class CantonDelivery {
     let signedNow = false;
     const onSigned = async () => {
       signedNow = true;
-      const lostTo = await store.withOrder(orderHash, async (tx) => {
+      await store.withOrder(orderHash, async (tx) => {
         const fill = await tx.getFill(attempt);
-        if (fill?.state !== 'pending' || fill.owner !== instanceId) return fill ?? null;
+        // Taken over while this replica signed: its submit could commit after the new owner already closed the fill failed (BUG-1969).
+        if (fill?.state !== 'pending' || fill.owner !== instanceId) throw new ClaimLost(fill);
         if (fill.sentAtMs === undefined) await tx.putFill({ ...fill, sentAtMs, updatedAtMs: await store.now() });
-        return undefined;
       });
-      // Taken over while this replica signed: its submit could commit after the new owner already closed the fill failed (BUG-1969).
-      if (lostTo !== undefined) throw new ClaimLost(lostTo ?? undefined);
     };
     let submitted: Awaited<ReturnType<CantonOperations['fill']>>;
     try {
