@@ -65,6 +65,15 @@ export const intentTag = (key: string) => `cancore-botd:${key}`;
 /** How far the venue's clock may be behind ours when matching an order to an intent by its creation time. */
 const CLOCK_SKEW_MS = 5_000;
 
+/** An API amount `dec` cannot read (`5e-8`, over 10 decimals) is not our order: one such order must not fail the whole lookup (BUG-1946). */
+const sameAmount = (api: string, ours: bigint) => {
+  try {
+    return dec(api) === ours;
+  } catch {
+    return false;
+  }
+};
+
 /** The venue the config pins, or the SDK's for the network; undefined when neither is known. */
 export function pinnedVenue(options: Pick<EngineOptions, 'venuePartyId' | 'network' | 'baseUrl'>): string | undefined {
   const network = options.network ?? networkOf(options.baseUrl);
@@ -136,7 +145,7 @@ export function createEngine(options: EngineOptions): Engine {
         const at = Date.parse(o.createdAt);
         return !o.description?.startsWith(intentTag(''))
           && o.sourceTokenAddress === give && o.targetTokenAddress === get
-          && dec(o.sourceAmount) === dec(giveAmount) && dec(o.targetAmount) === dec(getAmount)
+          && sameAmount(o.sourceAmount, dec(giveAmount)) && sameAmount(o.targetAmount, dec(getAmount))
           && at >= intent.at - CLOCK_SKEW_MS && at - intent.at <= INTENT_WINDOW_MS;
       });
       return same?.id;

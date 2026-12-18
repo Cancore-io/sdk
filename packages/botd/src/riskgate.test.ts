@@ -266,3 +266,32 @@ describe('USD caps', () => {
     expect(checkTake({ orderId: 'x', amount: '100' }, { base: 'CC', quote: 'USDCx', side: 'buy', price: '0.15' }, state(), usd({ perOrderUsd: '10' }), NOW)).toEqual({ allow: false, reason: 'usd_order_exceeded' });
   });
 });
+
+describe('BUG-1946 check and checkTake count unconfirmed intents in every book limit, not only the USD one', () => {
+  const intent = (key: string, amount: string, side: 'buy' | 'sell' = 'buy') => ({ key, pair: 'CC/USDCx', side, amount, price: '0.15', at: NOW });
+  const taken = { base: 'CC', quote: 'USDCx', side: 'buy' as const, price: '0.15' };
+
+  it('three intents fill maxOpenOrders: a make and a take are refused', () => {
+    const s = state({ intents: [intent('a', '1'), intent('b', '1'), intent('c', '1')] });
+    expect(check(make(), s, limits, NOW)).toEqual({ allow: false, reason: 'open_orders_exceeded' });
+    expect(checkTake({ orderId: 'x', amount: '10' }, taken, s, limits, NOW)).toEqual({ allow: false, reason: 'open_orders_exceeded' });
+  });
+
+  it('an intent counts toward the worst-case position', () => {
+    // 495 pending + 10 > maxPosition 500
+    expect(check(make(), state({ intents: [intent('a', '495')] }), limits, NOW)).toEqual({ allow: false, reason: 'position_exceeded' });
+    expect(check(make({ side: 'sell' }), state({ intents: [intent('a', '495', 'sell')] }), limits, NOW)).toEqual({ allow: false, reason: 'position_exceeded' });
+  });
+
+  it('an intent counts toward the daily volume', () => {
+    // 990 traded + 5 pending + 10 > maxDailyVolume 1000; without the intent it is exactly 1000
+    const s = state({ dailyVolume: { CC: '990' }, intents: [intent('a', '5')] });
+    expect(check(make(), s, limits, NOW)).toEqual({ allow: false, reason: 'daily_volume_exceeded' });
+    expect(check(make(), state({ dailyVolume: { CC: '990' } }), limits, NOW)).toEqual({ allow: true });
+  });
+
+  it('an intent the daemon already merged into openOrders counts once', () => {
+    const s = state({ openOrders: [{ ...order('1'), orderId: 'intent:k' }, order('1')], intents: [intent('k', '1')] });
+    expect(check(make(), s, limits, NOW)).toEqual({ allow: true });
+  });
+});

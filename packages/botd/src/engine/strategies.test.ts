@@ -389,6 +389,53 @@ describe('lock during a tick', () => {
   });
 });
 
+describe('BUG-1946 a DCA order cancelled because a lock landed during its make', () => {
+  it.each([1, 2])('is placed again right after unlock (maxOrders %i): the cancel gives its seq back', async (maxOrders) => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', { kind: 'dca', base: 'CC', quote: 'USDCx', config: { side: 'buy', amountPerOrder: '10', intervalSeconds: 600, maxOrders } }, false);
+    let release!: (v: { orderId: string }) => void;
+    w.crash.slow = new Promise((r) => (release = r));
+    const ticking = w.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    const locking = w.call('lock', {}, true);
+    release({ orderId: 'late' });
+    await ticking;
+    await locking;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(w.cancelled).toEqual(['late']);
+    expect(strategyOf(w).placed).toEqual([]);
+    w.crash.slow = undefined;
+    await w.unlock();
+    await w.tick();
+    expect(w.made).toHaveLength(1);
+    expect(strategyOf(w)).toMatchObject({ status: 'running', placed: [expect.any(Number)] });
+  });
+
+  it('a dropped intent undoes only its own placement, not the others of the same millisecond', async () => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', grid, false);
+    // A tick places one level; three ticks on a still clock stamp all three alike. The third make loses its answer.
+    w.crash.atSave = () => {
+      if (w.state().openOrders.length === 2) w.crash.make = true;
+    };
+    for (let i = 0; i < 3; i++) await w.tick();
+    w.crash.atSave = undefined;
+    w.crash.make = false;
+    expect(strategyOf(w).placed).toHaveLength(3);
+    expect(w.state().intents).toHaveLength(1);
+    w.advance(61_000);
+    await w.tick();
+    w.advance(61_000);
+    await w.tick();
+    expect(w.state().intents).toEqual([]);
+    // Two kept placements plus the slot placed again.
+    expect(w.state().openOrders).toHaveLength(3);
+    expect(strategyOf(w).placed).toHaveLength(3);
+  });
+});
+
 describe('dca', () => {
   const dca = { kind: 'dca', base: 'CC', quote: 'USDCx', config: { side: 'buy', amountPerOrder: '10', intervalSeconds: 600, maxOrders: 3 } };
 
