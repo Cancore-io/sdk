@@ -2,7 +2,36 @@ import type { Hex } from '@cancore/contracts';
 import type { Cancel, Clock } from '../runtime';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease } from '../store';
 import type { DeliveryResult } from './executor';
-import { NotAdmittedError } from './transactions';
+
+/** `TransactionDriver.send` was refused by its `admit` check after signing: nothing was recorded or broadcast. */
+export class NotAdmittedError extends Error {
+  override readonly name = 'NotAdmittedError';
+}
+
+/**
+ * One delivery per attempt in this process. A wake-up that lands while one still runs — its store
+ * transaction not yet answered — starts the next after it, never folds into it (BUG-1911).
+ */
+export class AttemptWorkers<T> {
+  private readonly running = new Map<string, Promise<T>>();
+
+  /** The attempt's delivery under way, else `start` as the new one. */
+  run(orderHash: Hex, attempt: number, start: () => Promise<T>): Promise<T> {
+    const k = `${orderHash.toLowerCase()}:${attempt}`;
+    const current = this.running.get(k);
+    if (current) return current;
+    const work = start().finally(() => this.running.delete(k));
+    this.running.set(k, work);
+    return work;
+  }
+
+  /** Calls `wake` once no delivery of the attempt runs. */
+  after(orderHash: Hex, attempt: number, wake: () => void): void {
+    const current = this.running.get(`${orderHash.toLowerCase()}:${attempt}`);
+    if (current) void current.then(() => this.after(orderHash, attempt, wake));
+    else wake();
+  }
+}
 
 interface ClaimOptions {
   store: FillerStore;
@@ -36,13 +65,13 @@ export async function releaseClaim({ store, instanceId }: ClaimOptions, orderHas
 export type CloseBy = 'claim' | bigint;
 
 /**
- * Whether a replica may change `fill` by `by`. A claim: a `pending` one that is
- * its own or ran out. A nonce: unless the record names another nonce — a replica
+ * Whether a replica may change `fill` by `by`. A claim: only its own `pending` one, even past its lease —
+ * the replica holding it may only be slow (BUG-1909). A nonce: unless the record names another nonce — a replica
  * that lost the attempt never overwrites the record of the one that took it over.
  */
-export function mayClose(fill: FillRecord, instanceId: string, now: number, by: CloseBy): boolean {
+export function mayClose(fill: FillRecord, instanceId: string, by: CloseBy): boolean {
   if (by !== 'claim') return fill.nonce === undefined || fill.nonce === by.toString();
-  return fill.state === 'pending' && (fill.owner === instanceId || (fill.leaseUntilMs ?? 0) <= now);
+  return fill.state === 'pending' && fill.owner === instanceId;
 }
 
 /**

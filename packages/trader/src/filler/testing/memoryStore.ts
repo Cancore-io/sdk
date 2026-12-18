@@ -226,6 +226,7 @@ export class InMemoryFillerStore implements FillerStore {
         nonce,
         owner: request.owner,
         expiresAtMs: this.clock.now() + request.ttlMs,
+        generation: 0,
         transactions: [],
         state: 'open',
       };
@@ -263,6 +264,7 @@ export class InMemoryFillerStore implements FillerStore {
         if (record.state !== 'open' || record.expiresAtMs > now) continue;
         record.owner = request.owner;
         record.expiresAtMs = now + request.ttlMs;
+        record.generation += 1;
         claimed.push(copy(record));
       }
       return claimed;
@@ -276,10 +278,10 @@ export class InMemoryFillerStore implements FillerStore {
     },
   };
 
-  /** The record of `lease` if `lease.owner` still holds it by store time. */
+  /** The record of `lease` if `lease.owner` still holds it, under the same generation, by store time. */
   private held(lease: NonceLease): NonceRecord | undefined {
     const record = (this.nonceRecords.get(key(lease.chain, lease.address)) ?? []).find((r) => r.nonce === lease.nonce);
-    if (!record || record.state !== 'open' || record.owner !== lease.owner || record.expiresAtMs <= this.clock.now()) return undefined;
+    if (!record || record.state !== 'open' || record.owner !== lease.owner || record.generation !== lease.generation || record.expiresAtMs <= this.clock.now()) return undefined;
     return record;
   }
 }
@@ -290,4 +292,5 @@ const leaseOf = (record: NonceRecord): NonceLease => ({
   nonce: record.nonce,
   owner: record.owner,
   expiresAtMs: record.expiresAtMs,
+  generation: record.generation,
 });

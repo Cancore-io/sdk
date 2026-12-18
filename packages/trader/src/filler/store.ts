@@ -267,6 +267,12 @@ export interface NonceLease {
   owner: string;
   /** Unix ms by store time. */
   expiresAtMs: number;
+  /**
+   * Bumped by every `claimExpired` takeover, the same owner's included: a lease
+   * read before the takeover is no longer held, so a write that stalled past
+   * its expiry cannot land on the re-leased nonce (BUG-1911).
+   */
+  generation: number;
 }
 
 /** `cancel`: a zero-value transfer to self that frees a nonce whose transaction can no longer succeed. */
@@ -314,7 +320,7 @@ export interface NonceAllocation {
 
 /**
  * EVM nonces of the fill addresses. All operations are atomic in the store;
- * "held" means owner matches and the lease has not expired by store time.
+ * "held" means owner and generation match and the lease has not expired by store time.
  */
 export interface NonceLeases {
   /** Allocates the next nonce of `(chain, address)` and leases it to `owner`. */
@@ -327,7 +333,7 @@ export interface NonceLeases {
   complete(lease: NonceLease, minedHash: Hex): Promise<boolean>;
   /**
    * Takes over every open nonce of `(chain, address)` whose lease expired,
-   * leasing it to `owner` for `ttlMs`. The new owner reads the chain before it
+   * leasing it to `owner` for `ttlMs` under the next generation. The new owner reads the chain before it
    * resubmits or replaces (N-34).
    */
   claimExpired(request: { chain: EvmChainId; address: Hex; owner: string; ttlMs: number }): Promise<readonly NonceRecord[]>;
