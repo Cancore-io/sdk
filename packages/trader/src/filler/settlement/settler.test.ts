@@ -343,6 +343,24 @@ describe('signatures: only what settle accepts goes out', () => {
     await w.push(w.delivery({}, 'rest'));
     expect(w.settles()).toHaveLength(1);
   });
+
+  test.each([
+    ['proof.orderHash missing', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, orderHash: undefined } })],
+    ['a signature without signer', (f: Record<string, unknown>) => ({ ...f, signatures: [{ signature: '0x00' }] })],
+    ['amountDelivered not decimal', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, amountDelivered: 'abc' } })],
+    ['refundAfter not decimal', (f: Record<string, unknown>) => ({ ...f, refundAfter: '0x10' })],
+    ['proof.destination shorter than bytes32', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, destination: '0x12' } })],
+    ['proof.filledAt beyond uint64', (f: Record<string, unknown>, p: FillProofJson) => ({ ...f, proof: { ...p, filledAt: '18446744073709551616' } })],
+  ])('BUG-1916: a frame with %s is refused as mismatch with a reason, and the next valid frame settles', async (_, poison) => {
+    const w = await world();
+    const bad = w.delivery();
+    const frame = poison(bad.frame as unknown as Record<string, unknown>, w.proof);
+    await w.push({ ...bad, frame: frame as never, raw: utf8ToBytes(JSON.stringify(frame)) });
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.attestation()).toMatchObject({ verified: false, reason: expect.stringContaining('mismatch') });
+    await w.push(w.delivery({}, 'rest'));
+    expect(w.settles()).toHaveLength(1);
+  });
 });
 
 describe('the attestor set of the order (L3)', () => {
@@ -703,6 +721,15 @@ describe('review sdk#66', () => {
     expect(retry!.detail!.txHash).not.toBe(lost.hash);
     await w.tick(1_000);
     expect(await w.settlement()).toMatchObject({ state: 'confirmed', txHash: retry!.detail!.txHash });
+  });
+
+  test.each(['{"proof":{},"signatures":[]}', '{"proof":{},"signatures":[{}],"refundAfter":"soon"}'])('BUG-1916: load() refuses a stored frame (%s) whose fields are malformed before any rule or BigInt reads them, so the next frame replaces it', async (raw) => {
+    const w = await world();
+    await w.store.withOrder(w.orderHash, (tx) => tx.putAttestations({ orderHash: w.orderHash, attempt: 0, channel: 'ws', raw: new TextEncoder().encode(raw), verified: false, receivedAtMs: w.clock.now() }));
+    await expect(w.settler.selfSettle(w.orderHash)).rejects.toMatchObject({ reason: 'mismatch' });
+    expect(await w.attestation()).toMatchObject({ reason: expect.stringContaining('does not parse (orderHash is malformed') });
+    await w.push(w.delivery({}, 'rest'));
+    expect(w.settles()).toHaveLength(1);
   });
 
   test.each(['{not json', '{"type":"settle.attestations"}', '{"proof":null,"signatures":[]}', '[]'])('load(): a stored frame that does not parse (%s) gets a reason, so the next frame replaces it', async (raw) => {

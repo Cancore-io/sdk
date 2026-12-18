@@ -147,6 +147,20 @@ describe('Settler on a Canton source: SwapIntent_SettleWithProof by the party (C
     expect(w.stages('settle.alert').map((e) => e.detail?.kind)).toContain('divergent');
   });
 
+  test.each([
+    ['threshold 0 and no signatures', (f: Record<string, unknown>) => ({ ...f, threshold: 0, signatures: [] })],
+    ['proof.filledAt not decimal', (f: Record<string, unknown>) => ({ ...f, proof: { ...(f.proof as object), filledAt: 'soon' } })],
+  ])('BUG-1916: a frame with %s is refused as mismatch with a reason, nothing prepared, and the next valid frame settles', async (_, poison) => {
+    const w = await world();
+    const good = w.delivery();
+    const frame = poison(good.frame as unknown as Record<string, unknown>);
+    await w.push({ ...good, frame: frame as never, raw: utf8ToBytes(JSON.stringify(frame)), id: '0x01' });
+    expect(w.runs).toHaveLength(0);
+    await expect(w.store.withOrder(w.orderHash, (tx) => tx.getAttestations(0))).resolves.toMatchObject({ verified: false, reason: expect.stringContaining('mismatch') });
+    await w.push(good);
+    expect(w.runs).toHaveLength(1);
+  });
+
   test('from refundAfter on nothing is submitted (T-37)', async () => {
     const w = await world({ refundAfterS: 0 });
     await w.push(w.delivery());
