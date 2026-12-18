@@ -103,7 +103,7 @@ describe('BUG-1941: Daml Numeric 10 strings with trailing zeros build the same o
 
   test('a non-zero digit past the scale is still refused', () => {
     expect(() => buildCantonSourceOrder({ ...input, feeRate: '0.0030000001' })).toThrow(RangeError);
-    expect(() => buildCantonSourceOrder({ ...input, minReceived: `${input.minReceived}00000001` })).toThrow(RangeError);
+    expect(() => buildCantonSourceOrder({ ...input, minReceived: '1200.2500000001' })).toThrow(RangeError);
   });
 });
 
