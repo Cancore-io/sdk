@@ -487,6 +487,85 @@ describe('BUG-1615: a ticket action counts as delivered only once filler-gateway
   });
 });
 
+// BUG-1912: a passing refusal closer to the deadline than the retry delay scheduled nothing and marked nothing: the receipt's
+// TICKET_TTL_TOO_SHORT decline (T-29) was lost, and an unsent intent or decline kept the order open until the next login.
+describe('BUG-1912: a passing refusal too close to the deadline for one more try', () => {
+  const INTERNAL = (h: Harness): FakeAnswer => ({ status: 500, body: h.gateway.frame({ type: 'error', fillerId: FILLER, code: 'INTERNAL', message: 'refused' }) });
+  const rateLimitedFor = (retryAfterMs: number): FakeAnswer => ({ status: 429, body: { type: 'error', code: 'RATE_LIMITED', message: 'ticket rate class over its limit', retryAfterMs } });
+
+  test.each([-1, 0, 1])('BUG-1912: second receipt refusal retries at validUntil offset %d ms', async (offset) => {
+    const h = await harness();
+    const until = Number(h.w.nowS + 300n) * 1000;
+    let calls = 0;
+    h.answer.receipt = () => ++calls === 1 ? INTERNAL(h) : rateLimitedFor(until + offset - h.clock.now());
+    const { offer } = await consent(h);
+    h.socket.receive(h.gateway.frame(await h.issuedFrame(offer)));
+    await settle();
+    h.clock.advance(1_000);
+    await settle();
+    expect(h.sent('ticket.receipt')).toHaveLength(2);
+    expect(Boolean((await h.record())!.unsent)).toBe(offset > 0);
+    h.clock.advance(until + offset - h.clock.now());
+    await settle();
+    expect(h.sent('ticket.decline')).toEqual(offset > 0 ? [] : [expect.objectContaining({ reason: 'TICKET_TTL_TOO_SHORT' })]);
+    await h.filler.stop();
+  });
+
+  test('BUG-1912 a receipt refused with less than the retry delay left before validUntil − sendGuard: declined TICKET_TTL_TOO_SHORT before validUntil', async () => {
+    const h = await harness();
+    const receiptDeadlineMs = Number(h.w.nowS + 300n - BigInt(POLICY.sendGuardSec)) * 1000;
+    const retryAfterMs = receiptDeadlineMs - h.clock.now() + 5_000;
+    h.answer.receipt = () => rateLimitedFor(retryAfterMs);
+    const { offer } = await consent(h);
+    h.socket.receive(h.gateway.frame(await h.issuedFrame(offer)));
+    await settle();
+    expect(h.sent('ticket.receipt')).toHaveLength(1);
+    expect(await h.record()).toMatchObject({ state: 'receipted' });
+    expect((await h.record())!.sentAtMs).toBeUndefined();
+
+    h.clock.advance(retryAfterMs);
+    await settle();
+    expect(h.clock.now()).toBeGreaterThan(receiptDeadlineMs);
+    expect(h.sent('ticket.receipt')).toHaveLength(1);
+    expect(h.sent('ticket.decline')).toEqual([expect.objectContaining({ reason: 'TICKET_TTL_TOO_SHORT' })]);
+    expect(await h.record()).toMatchObject({ state: 'declined', sentAtMs: expect.any(Number) });
+    expect((await h.record())!.unsent).toBeUndefined();
+    expect(isBoundToDeliver((await h.record())!)).toBe(false);
+    expect(await h.store.listOpenOrders()).toEqual([]);
+    await h.filler.stop();
+  });
+
+  test('BUG-1912 a receipt refused with no retry possible before validUntil: marked unsent, binds no delivery, keeps nothing open', async () => {
+    const h = await harness();
+    const receiptDeadlineMs = Number(h.w.nowS + 300n - BigInt(POLICY.sendGuardSec)) * 1000;
+    h.answer.receipt = () => rateLimitedFor(receiptDeadlineMs - h.clock.now() + 60_000);
+    const { offer } = await consent(h);
+    h.socket.receive(h.gateway.frame(await h.issuedFrame(offer)));
+    await settle();
+    expect(h.sent('ticket.receipt')).toHaveLength(1);
+    expect(h.sent('ticket.decline')).toEqual([]);
+    expect(await h.record()).toMatchObject({ state: 'receipted', sentAtMs: expect.any(Number), unsent: true });
+    expect(isBoundToDeliver((await h.record())!)).toBe(false);
+    expect(await h.store.listOpenOrders()).toEqual([]);
+    await h.filler.stop();
+  });
+
+  test.each(['intent', 'decline'] as const)('BUG-1912 an offer-stage %s refused with less than SEND_RETRY_MS left before acceptBy: marked unsent, keeps nothing open', async (action) => {
+    const h = await harness(action === 'decline' ? { hook: async () => ({ decline: 'NO_INVENTORY' }) } : {});
+    h.answer[action] = () => INTERNAL(h);
+    await consent(h, { acceptBy: h.clock.now() + 600 });
+    expect(h.sent(`ticket.${action}`)).toHaveLength(1);
+    expect(await h.record()).toMatchObject({ state: action === 'intent' ? 'intent-sent' : 'declined', sentAtMs: expect.any(Number), unsent: true });
+    expect(await h.store.listOpenOrders()).toEqual([]);
+    const work = jest.spyOn(h.store, 'withOrder');
+    h.clock.advance(5_000);
+    await settle();
+    expect(work).not.toHaveBeenCalled();
+    expect(h.sent(`ticket.${action}`)).toHaveLength(1);
+    await h.filler.stop();
+  });
+});
+
 // BUG-1901: move() keeps the messages of the states it leaves, so a late answer of another replica for one of them
 // must not mark the current state sent (a delivery without an accepted receipt, T-22) or unsent (NO_SHOW).
 describe('BUG-1901: a late answer for a message of a state the attempt left touches nothing', () => {

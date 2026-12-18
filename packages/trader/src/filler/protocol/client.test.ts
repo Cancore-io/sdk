@@ -54,7 +54,18 @@ const settle = async () => {
 
 const pathOf = (url: string) => new URL(url).pathname;
 
-function harness(options: { random?: () => number; tokenTtlMs?: number; heartbeatIntervalMs?: number; webSocket?: WebSocketFactory } = {}) {
+/** BUG-1914: an adapter whose `close` throws, or one that never reports the close. */
+type CloseFault = 'throws' | 'silent';
+
+function faultyClose(factory: WebSocketFactory, fault: CloseFault): WebSocketFactory {
+  return (url, handlers, protocols) => {
+    const socket = factory(url, fault === 'silent' ? { ...handlers, onClose: () => undefined } : handlers, protocols);
+    if (fault === 'throws') socket.close = () => { throw new Error(`close refused for ${protocols.join(', ')}`); };
+    return socket;
+  };
+}
+
+function harness(options: { random?: () => number; tokenTtlMs?: number; heartbeatIntervalMs?: number; webSocket?: WebSocketFactory; closeFault?: CloseFault } = {}) {
   const clock = new FakeClock();
   const store = new InMemoryFillerStore(clock);
   const logger = createRecordingLogger();
@@ -88,7 +99,7 @@ function harness(options: { random?: () => number; tokenTtlMs?: number; heartbea
       gatewaySigner: gateway.address,
       tokens: rest,
       seal,
-      webSocket: options.webSocket ?? ws.factory,
+      webSocket: options.webSocket ?? (options.closeFault ? faultyClose(ws.factory, options.closeFault) : ws.factory),
       clock,
       logger,
       random: options.random ?? (() => 0),
@@ -624,6 +635,67 @@ describe('heartbeat and reconnect', () => {
     h.clock.advance(250);
     await settle();
     expect(h.ws.sockets).toHaveLength(2);
+  });
+
+  describe.each<CloseFault>(['throws', 'silent'])('BUG-1914: an SDK-initiated close does not wait on the adapter (close %s)', (fault) => {
+    test('a missed heartbeat drops ready, starts the REST fallback and reconnects', async () => {
+      const h = harness({ closeFault: fault });
+      void h.client.start();
+      await h.login();
+      h.clock.advance(3 * HEARTBEAT_MS);
+      expect(h.session.ready).toBe(false);
+      expect(h.session.state).toBe('waiting');
+      expect(h.events.events).toContainEqual(expect.objectContaining({ type: 'stage', stage: 'disconnected', detail: expect.objectContaining({ code: CLOSE_HEARTBEAT }) }));
+      h.clock.advance(250);
+      await h.login();
+      expect(h.ws.sockets).toHaveLength(2);
+      expect(h.session.ready).toBe(true);
+      h.client.stop();
+    });
+
+    test('a login timeout reconnects', async () => {
+      const h = harness({ closeFault: fault });
+      void h.client.start();
+      await h.connected();
+      h.clock.advance(15_000);
+      expect(h.session.state).toBe('waiting');
+      h.clock.advance(250);
+      await h.login();
+      expect(h.ws.sockets).toHaveLength(2);
+      expect(h.session.ready).toBe(true);
+      h.client.stop();
+    });
+
+    test('a socket error drops ready and reconnects', async () => {
+      const h = harness({ closeFault: fault });
+      void h.client.start();
+      const socket = await h.login();
+      socket.error(new Error('read ECONNRESET'));
+      expect(h.session.state).toBe('waiting');
+      expect(h.events.events).toContainEqual(expect.objectContaining({ type: 'stage', stage: 'disconnected', detail: expect.objectContaining({ code: CLOSE_SOCKET_ERROR }) }));
+      expect(JSON.stringify(h.logger.entries)).not.toContain(socket.token!);
+      h.clock.advance(250);
+      await h.login();
+      expect(h.ws.sockets).toHaveLength(2);
+      h.client.stop();
+    });
+  });
+
+  test('BUG-1914: the old socket\'s late close is ignored, so one heartbeat miss schedules one reconnect', async () => {
+    const h = harness({ closeFault: 'throws' });
+    void h.client.start();
+    const socket = await h.login();
+    h.clock.advance(3 * HEARTBEAT_MS);
+    socket.drop(1006, 'closeTimeout elapsed');
+    h.clock.advance(250);
+    await h.login();
+    // Past any reconnect the late close could have scheduled, short of the new socket's own heartbeat window.
+    h.clock.advance(2 * HEARTBEAT_MS);
+    await settle();
+    expect(h.ws.sockets).toHaveLength(2);
+    const disconnects = h.events.events.filter((e) => e.type === 'stage' && e.stage === 'disconnected');
+    expect(disconnects).toEqual([expect.objectContaining({ detail: expect.objectContaining({ code: CLOSE_HEARTBEAT }) })]);
+    h.client.stop();
   });
 
   test('any frame from filler-gateway counts as alive', async () => {
@@ -1301,5 +1373,47 @@ describe('createFrameIds', () => {
     expect(new Set(ids).size).toBe(3);
     for (const id of ids) expect(id.length).toBeLessThanOrEqual(64);
     expect(createFrameIds('x'.repeat(200), 1)().length).toBeLessThanOrEqual(64);
+  });
+});
+
+describe('BUG-1914 terminal sessions', () => {
+  test.each(['stop', 'fail'])('%s clears timers and ignores a late auth.ok', async (ending) => {
+    const h = harness({ closeFault: 'throws' });
+    h.session.start();
+    const socket = await h.connected();
+    socket.open();
+    expect(h.clock.pending).toBeGreaterThan(0);
+    if (ending === 'stop') h.session.stop();
+    else socket.receive(h.gateway.frame({ type: 'error', fillerId: FILLER, code: 'UNSUPPORTED_VERSION', message: 'unsupported' }));
+    await settle();
+    expect(h.clock.pending).toBe(0);
+    socket.receive(h.gateway.frame({ type: 'auth.ok', fillerId: FILLER, heartbeatIntervalMs: 60_000 }));
+    await settle();
+    expect(h.session.state).toBe(ending === 'stop' ? 'stopped' : 'failed');
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('stop during backoff cancels the reconnect timer without a socket', async () => {
+    const h = harness();
+    h.session.start();
+    (await h.connected()).drop();
+    expect(h.clock.pending).toBeGreaterThan(0);
+    h.session.stop();
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('synchronous factory error before socket assignment keeps the login timeout live', async () => {
+    const ws = createFakeWebSocketFactory();
+    const h = harness({
+      webSocket: (url, handlers, protocols) => {
+        handlers.onError(new Error('early error'));
+        return ws.factory(url, handlers, protocols);
+      },
+    });
+    h.session.start();
+    await h.connected();
+    h.clock.advance(15_000);
+    expect(h.session.state).toBe('waiting');
+    h.session.stop();
   });
 });
