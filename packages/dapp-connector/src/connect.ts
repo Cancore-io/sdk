@@ -4,6 +4,7 @@ import {
   type CancoreSession,
   type MessageEventLike,
   type PopupLike,
+  type ProviderRpcError,
   type WindowLike,
 } from './types';
 
@@ -45,6 +46,8 @@ export interface CeremonyOptions {
   /** App-session scopes. `wallet:connect` is added by the wallet when another `wallet:` scope is asked for. */
   scopes: string[];
   win: WindowLike;
+  /** Aborting ends the ceremony: the popup is closed and the promise rejects with 4900. */
+  signal?: AbortSignal;
 }
 
 interface ConnectResult {
@@ -64,6 +67,7 @@ interface ConnectResult {
  * popup opened after an await is a popup the browser blocks.
  */
 export function runConnectCeremony(options: CeremonyOptions): Promise<CancoreSession> {
+  if (options.signal?.aborted) return Promise.reject(ceremonyCancelled());
   const origin = new URL(options.host).origin;
   const popup = options.win.open(`${origin}/connect`, 'cancore-connect', POPUP_FEATURES);
   if (!popup) {
@@ -87,7 +91,7 @@ function awaitConsent(
         settle(() => reject(rpcError(RpcCode.USER_REJECTED, 'The consent window was closed')));
         return;
       }
-      popup.postMessage(handshake, origin);
+      postHandshake();
     }, HANDSHAKE_INTERVAL_MS);
 
     const expiry = setTimeout(() => {
@@ -99,7 +103,25 @@ function awaitConsent(
       clearInterval(ask);
       clearTimeout(expiry);
       options.win.removeEventListener('message', onMessage);
+      options.signal?.removeEventListener('abort', onAbort);
       finish();
+    }
+
+    function abandon(error: ProviderRpcError) {
+      popup.close();
+      settle(() => reject(error));
+    }
+
+    function onAbort() {
+      abandon(ceremonyCancelled());
+    }
+
+    function postHandshake() {
+      try {
+        popup.postMessage(handshake, origin);
+      } catch (cause) {
+        abandon(rpcError(RpcCode.INTERNAL, 'The consent window could not be reached', String(cause)));
+      }
     }
 
     function onMessage(event: MessageEventLike) {
@@ -118,8 +140,13 @@ function awaitConsent(
     }
 
     options.win.addEventListener('message', onMessage);
-    popup.postMessage(handshake, origin);
+    options.signal?.addEventListener('abort', onAbort);
+    postHandshake();
   });
+}
+
+export function ceremonyCancelled() {
+  return rpcError(RpcCode.DISCONNECTED, 'The consent ceremony was cancelled');
 }
 
 /**

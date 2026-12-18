@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed — one retry timer, one consent window, nothing left running after `close()` (BUG-1942)
+
+A dropped event stream keeps at most one pending retry: a newer drop replaces it instead of
+starting a second retry chain that doubled the ticket requests and the backoff. `close()` and
+`disconnect` clear that retry, so it no longer holds a Node process open for up to 30 seconds.
+A second `connect` while the consent window is open joins that ceremony instead of opening
+`cancore-connect` again, which reloaded the window and lost the user's login. `close()` or
+`disconnect` during the ceremony closes the window, drops its listener and timers, and that
+`connect` fails with `4900` instead of storing a grant later. A `postMessage` that throws ends
+the ceremony with `-32603` instead of leaving its listener and timers behind.
+
+### Added — `signal` in `runConnectCeremony` options (BUG-1942)
+
+Aborting it closes the consent window and rejects with `4900`.
+
 ### Fixed — a dead grant no longer wedges the provider (BUG-1925)
 
 A grant handed in as `session` that is already revoked or expired used to fail every `connect`

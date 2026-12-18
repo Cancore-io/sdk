@@ -177,3 +177,75 @@ describe('the dApp half of the consent ceremony', () => {
     await expect(ceremony(h.win)).rejects.toMatchObject({ code: RpcCode.DISCONNECTED });
   });
 });
+
+describe('BUG-1942: the ceremony lets go of its timers and listener however it ends', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  function cancellable(win: WindowLike, signal: AbortSignal) {
+    return runConnectCeremony({ host: HOST, appName: 'Test dApp', scopes: ['wallet:connect'], win, signal });
+  }
+
+  it('BUG-1942: a handshake that throws ends the ceremony instead of leaking it', async () => {
+    const h = harness();
+    h.popup.postMessage = () => {
+      throw new Error('DataCloneError');
+    };
+
+    await expect(ceremony(h.win)).rejects.toMatchObject({ code: RpcCode.INTERNAL });
+    expect(h.listening()).toBe(false);
+    expect(h.popup.closed).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('BUG-1942: a handshake that throws on a later tick ends the ceremony too', async () => {
+    const h = harness();
+    const running = ceremony(h.win);
+    h.popup.postMessage = () => {
+      throw new Error('DataCloneError');
+    };
+    jest.advanceTimersByTime(400);
+
+    await expect(running).rejects.toMatchObject({ code: RpcCode.INTERNAL });
+    expect(h.listening()).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('BUG-1942: aborting ends the ceremony and closes the popup', async () => {
+    const h = harness();
+    const cancel = new AbortController();
+    const running = cancellable(h.win, cancel.signal);
+
+    cancel.abort();
+    h.deliver(GRANT);
+
+    await expect(running).rejects.toMatchObject({ code: RpcCode.DISCONNECTED });
+    expect(h.popup.closed).toBe(true);
+    expect(h.listening()).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('BUG-1942: a signal already aborted ends the ceremony before any handshake', async () => {
+    const h = harness();
+    const cancel = new AbortController();
+    cancel.abort();
+
+    await expect(cancellable(h.win, cancel.signal)).rejects.toMatchObject({ code: RpcCode.DISCONNECTED });
+    expect(h.opened).toHaveLength(0);
+    expect(h.posts).toHaveLength(0);
+    expect(h.listening()).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('BUG-1942: an answered ceremony stops listening for the abort', async () => {
+    const h = harness();
+    const cancel = new AbortController();
+    const running = cancellable(h.win, cancel.signal);
+
+    h.deliver(GRANT);
+    await expect(running).resolves.toMatchObject({ token: 'cs_grant' });
+    cancel.abort();
+
+    expect(h.popup.closed).toBe(false);
+  });
+});

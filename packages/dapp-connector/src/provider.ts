@@ -1,4 +1,4 @@
-import { runConnectCeremony } from './connect';
+import { ceremonyCancelled, runConnectCeremony } from './connect';
 import {
   RpcCode,
   rpcError,
@@ -100,6 +100,11 @@ export interface CancoreProviderOptions {
   schedule?: (run: () => void, ms: number) => void;
 }
 
+interface Ceremony {
+  grant: Promise<CancoreSession>;
+  cancel: AbortController;
+}
+
 export class CancoreProvider implements Cip0103Provider {
   private readonly listeners = new Map<string, ProviderListener[]>();
   private readonly options: CancoreProviderOptions;
@@ -108,6 +113,10 @@ export class CancoreProvider implements Cip0103Provider {
   private listening: Promise<void> | null = null;
   private closed = false;
   private streamFailures = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryGeneration = 0;
+  private ceremony: Ceremony | null = null;
+  private connectEpoch = 0;
   private nextId = 1;
 
   constructor(options: CancoreProviderOptions) {
@@ -124,8 +133,17 @@ export class CancoreProvider implements Cip0103Provider {
     if (method !== 'connect') return this.send(method, params);
 
     // Synchronous up to here: `window.open` must still be inside the click.
-    const ceremony = this.session ? null : this.beginCeremony();
-    if (ceremony) this.session = await ceremony;
+    // A second `connect` joins the running ceremony: opening `cancore-connect` again reloads the popup mid-login.
+    const ceremony = this.session ? null : (this.ceremony ??= this.beginCeremony());
+    if (ceremony) {
+      const epoch = this.connectEpoch;
+      const session = await ceremony.grant;
+      // `close()` or `disconnect` may land after the grant arrived but before this resumes: it cancelled this `connect` too.
+      if (epoch !== this.connectEpoch) throw ceremonyCancelled();
+      this.session ??= session;
+      // Held until now, not dropped as the grant settles: a `connect` in between would find neither and open a second window.
+      if (this.ceremony === ceremony) this.ceremony = null;
+    }
     // Before the RPC, never after: `connect` answers on the stream
     // (`statusChanged` + `connected`), and a stream opened afterwards has
     // already missed them.
@@ -156,6 +174,8 @@ export class CancoreProvider implements Cip0103Provider {
   /** Drops the stream. The grant stays valid — `disconnect` is what revokes it. */
   close(): void {
     this.closed = true;
+    this.cancelRetry();
+    this.cancelCeremony();
     this.stream?.close();
     this.stream = null;
   }
@@ -166,6 +186,8 @@ export class CancoreProvider implements Cip0103Provider {
    * also stand in for the new grant's.
    */
   private async disconnect(params: unknown): Promise<unknown> {
+    // A consent window still open would otherwise store a grant the dApp has just let go of.
+    this.cancelCeremony();
     const session = this.session;
     try {
       return await this.send('disconnect', params);
@@ -179,25 +201,33 @@ export class CancoreProvider implements Cip0103Provider {
   /** Only the grant still held: a newer one is not what the wallet just answered about. */
   private forget(session: CancoreSession): void {
     if (this.session !== session) return;
+    this.cancelRetry();
     this.stream?.close();
     this.stream = null;
     this.session = null;
     this.streamFailures = 0;
   }
 
-  private beginCeremony(): Promise<CancoreSession> {
+  private beginCeremony(): Ceremony {
+    const cancel = new AbortController();
     const win = this.options.win ?? (globalThis as { window?: WindowLike }).window;
-    if (!win) {
-      return Promise.reject(
-        rpcError(RpcCode.DISCONNECTED, 'Connecting needs a browser window for the consent screen'),
-      );
-    }
-    return runConnectCeremony({
-      host: this.options.host,
-      appName: this.options.appName ?? 'A dApp',
-      scopes: this.options.scopes ?? ['wallet:connect', 'wallet:accounts'],
-      win,
-    });
+    const grant = win
+      ? runConnectCeremony({
+          host: this.options.host,
+          appName: this.options.appName ?? 'A dApp',
+          scopes: this.options.scopes ?? ['wallet:connect', 'wallet:accounts'],
+          win,
+          signal: cancel.signal,
+        })
+      : Promise.reject(rpcError(RpcCode.DISCONNECTED, 'Connecting needs a browser window for the consent screen'));
+    const ceremony: Ceremony = {
+      cancel,
+      grant: grant.catch((error: unknown) => {
+        if (this.ceremony === ceremony) this.ceremony = null;
+        throw error;
+      }),
+    };
+    return ceremony;
   }
 
   private async send(method: string, params: unknown): Promise<unknown> {
@@ -283,13 +313,17 @@ export class CancoreProvider implements Cip0103Provider {
     this.stream = stream;
   }
 
+  /** One pending retry at most: a second chain would double the ticket requests and the backoff step. */
   private reopen(): void {
     if (this.closed || !this.session) return;
+    this.cancelRetry();
     this.stream?.close();
     this.stream = null;
-    const schedule = this.options.schedule ?? setTimeout;
     const delay = Math.min(STREAM_RETRY_MS * 2 ** this.streamFailures++, STREAM_RETRY_MAX_MS);
-    schedule(() => {
+    const generation = this.retryGeneration;
+    const retry = () => {
+      if (generation !== this.retryGeneration) return;
+      this.retryTimer = null;
       void this.listen()
         // A revoked or expired grant was already dropped by `send`, and only if it was still the one held;
         // without a grant `reopen` stops, and the next `connect` runs the ceremony.
@@ -297,7 +331,22 @@ export class CancoreProvider implements Cip0103Provider {
         .then(() => {
           if (!this.stream) this.reopen();
         });
-    }, delay);
+    };
+    // An injected `schedule` gives no handle to clear: its late call is dropped by the generation check.
+    if (this.options.schedule) this.options.schedule(retry, delay);
+    else this.retryTimer = setTimeout(retry, delay);
+  }
+
+  private cancelCeremony(): void {
+    this.connectEpoch++;
+    this.ceremony?.cancel.abort();
+    this.ceremony = null;
+  }
+
+  private cancelRetry(): void {
+    this.retryGeneration++;
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
   }
 }
 
