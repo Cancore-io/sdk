@@ -291,7 +291,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
     return engine;
   };
 
-  const strategies = createStrategyLoop({ state: deps.state, limits: deps.limits, now: () => deps.now(), ordersPerHour: deps.ordersPerHour, every: deps.every, engine: () => engine, mutate, reconcile, run, later });
+  const strategies = createStrategyLoop({ state: deps.state, limits: deps.limits, now: () => deps.now(), ordersPerHour: () => deps.ordersPerHour, every: () => deps.every, engine: () => engine, mutate, reconcile, run, later });
 
   /** Marks the strategy ended and cancels its resting orders; one that will not cancel stays on the book. */
   async function endStrategy(id: string, status: StrategyRecord['status'], reason?: string) {

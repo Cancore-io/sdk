@@ -18,8 +18,8 @@ export interface StrategyLoopContext {
   state: StateStore;
   limits: { load(): Promise<Limits> };
   now(): number;
-  ordersPerHour?: number;
-  every?(fn: () => void): () => void;
+  ordersPerHour(): number | undefined;
+  every(): ((fn: () => void) => () => void) | undefined;
   engine(): Engine | undefined;
   mutate(fn: (s: BotState) => BotState): Promise<void>;
   reconcile(e: Engine): Promise<void>;
@@ -57,7 +57,7 @@ export function createStrategyLoop(ctx: StrategyLoopContext) {
 
   // The hourly budget is one for every source: waiting here beats a refused order.
   async function overHourlyBudget(rec: StrategyRecord, state: BotState, now: number): Promise<boolean> {
-    if (ordersLastHour(state, now) < (ctx.ordersPerHour ?? DEFAULT_ORDERS_PER_HOUR)) return false;
+    if (ordersLastHour(state, now) < (ctx.ordersPerHour() ?? DEFAULT_ORDERS_PER_HOUR)) return false;
     if (rec.status !== 'rate_limited') await setStrategy(rec, { status: 'rate_limited', reason: 'rate_limited' });
     return true;
   }
@@ -117,7 +117,7 @@ export function createStrategyLoop(ctx: StrategyLoopContext) {
     stopTicks?.();
     let ticking = false;
     // One tick at a time: a slow API must not pile ticks up in the queue ahead of settlements.
-    stopTicks = (ctx.every ?? everyFiveSeconds)(() => {
+    stopTicks = (ctx.every() ?? everyFiveSeconds)(() => {
       if (ticking) return;
       ticking = true;
       ctx.later(() => tick().finally(() => (ticking = false)));
