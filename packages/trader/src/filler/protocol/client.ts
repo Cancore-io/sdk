@@ -245,7 +245,6 @@ export class FillerProtocolClient implements SessionListener {
     const current = () => !this.stopped && this.pullGeneration === generation;
     try {
       for (const status of ['OFFERED', 'ISSUED'] as const) {
-        if (!current()) return;
         const items = await this.requireRest().listTickets(status, current);
         for (const item of items) {
           if (!current()) return;
@@ -253,7 +252,7 @@ export class FillerProtocolClient implements SessionListener {
         }
       }
     } catch (error) {
-      this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });
+      if (current()) this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });
     }
   }
 

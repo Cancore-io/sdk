@@ -128,10 +128,10 @@ export class GatewayRest {
     this.expect = { gatewaySigner: options.gatewaySigner, fillerId: options.fillerId };
   }
 
-  /** `GET /v1/filler/tickets?status=` — every page while `more()` holds; items that fail verification are dropped and logged. */
-  async listTickets(status?: 'OFFERED' | 'ISSUED', more?: () => boolean): Promise<VerifiedFrame[]> {
+  /** `GET /v1/filler/tickets?status=` — every page, each sent and read only while `wanted()` holds; items that fail verification are dropped and logged. */
+  async listTickets(status?: 'OFFERED' | 'ISSUED', wanted?: () => boolean): Promise<VerifiedFrame[]> {
     const out: VerifiedFrame[] = [];
-    await this.pages('/v1/filler/tickets', status ? { status } : {}, more, (item) => {
+    await this.pages('/v1/filler/tickets', status ? { status } : {}, wanted, (item) => {
       const verified = this.verifyItem(item, 'ticket');
       if (verified) out.push(verified);
     });
@@ -321,16 +321,16 @@ export class GatewayRest {
     return undefined;
   }
 
-  private async pages(path: string, query: Record<string, string>, more: (() => boolean) | undefined, each: (item: unknown) => void): Promise<void> {
+  private async pages(path: string, query: Record<string, string>, wanted: (() => boolean) | undefined, each: (item: unknown) => void): Promise<void> {
     let cursor: string | null = null;
     for (let page = 0; page < MAX_PAGES; page++) {
       const params = new URLSearchParams({ ...query, limit: String(PAGE_LIMIT), ...(cursor ? { cursor } : {}) });
-      const { text } = await this.authed('GET', `${path}?${params.toString()}`, 'read');
+      const { text } = await this.authed('GET', `${path}?${params.toString()}`, 'read', undefined, undefined, wanted);
       const body = parseJson(text, path);
       if (!isObject(body) || !Array.isArray(body.items)) throw new GatewayError('BAD_RESPONSE', false, `${path}: expected {items, nextCursor}`);
       body.items.forEach(each);
       cursor = typeof body.nextCursor === 'string' && body.nextCursor.length > 0 ? body.nextCursor : null;
-      if (!cursor || more?.() === false) return;
+      if (!cursor) return;
     }
     throw new GatewayError('BAD_RESPONSE', false, `${path}: more than ${MAX_PAGES} pages`);
   }
@@ -338,17 +338,17 @@ export class GatewayRest {
   /**
    * A bearer call of `rateClass`; refused locally while that class is paused.
    * On 401 the token is renewed once and the call repeated. `timeoutMs` bounds
-   * the wait for a token and the request each; a timed-out wait sends nothing.
+   * the wait for a token and the request each; a timed-out wait sends nothing. Once
+   * `wanted()` fails nothing is sent, and a late answer touches no token, limit or retry.
    */
-  private async authed(method: 'GET' | 'POST', path: string, rateClass: RateClass, body?: string, timeoutMs?: number): Promise<Reply> {
+  private async authed(method: 'GET' | 'POST', path: string, rateClass: RateClass, body?: string, timeoutMs?: number, wanted: () => boolean = () => true): Promise<Reply> {
     for (let round = 0; ; round++) {
       this.limits.check(rateClass, `${method} ${path}`);
       const token = timeoutMs === undefined ? await this.validToken() : await this.within(this.validToken(), timeoutMs, `${method} ${path} waiting for a token`);
+      if (!wanted()) throw new Error(`${method} ${path}: no longer wanted`);
       const response = await this.call(method, path, body, token.token, timeoutMs);
-      if (response.status === 401 && round === 0) {
-        this.dropToken(token.token);
-        continue;
-      }
+      if (!wanted()) throw new Error(`${method} ${path}: answered once no longer wanted`);
+      if (response.status === 401 && round === 0) { this.dropToken(token.token); continue; }
       return this.ok(response, path, rateClass);
     }
   }

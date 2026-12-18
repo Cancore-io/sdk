@@ -1473,23 +1473,28 @@ describe('BUG-1975 a ticket pull filler-gateway never answers', () => {
     expect(stopped).toBe(true);
   });
 
-  /** The first `GET /v1/filler/tickets?status=OFFERED` is held until `answer()`, then lists one offer; returns the GETs sent. */
-  const holdFirstOffered = (h: ReturnType<typeof harness>) => {
+  /** The first `GET /v1/filler/tickets?status=OFFERED` is held until `answer()`, then lists one offer (none if `empty`); returns the GETs sent. */
+  const holdFirstOffered = (h: ReturnType<typeof harness>, empty = false) => {
     const gets: string[] = [];
     let answer: () => void = () => undefined;
     h.http.routes['GET /v1/filler/tickets'] = (request) => {
       const status = new URL(request.url).searchParams.get('status')!;
       gets.push(status);
-      const listed = { status: 200, body: { items: status === 'OFFERED' ? [h.offer()] : [], nextCursor: null } };
+      const listed = { status: 200, body: { items: status === 'OFFERED' && !empty ? [h.offer()] : [], nextCursor: null } };
       return gets.length === 1 ? new Promise((resolve) => (answer = () => resolve(listed))) : listed;
     };
     return { gets, answer: () => answer() };
   };
 
-  test.each(['stop', 'timeout'])('BUG-1975-04: a pull answering after %s is neither handled nor followed by the next GET', async (ending) => {
+  test.each([
+    ['stop', false],
+    ['timeout', false],
+    ['stop', true],
+    ['timeout', true],
+  ])('BUG-1975-04: a pull answering after %s (empty page: %p) is neither handled nor followed by the next GET', async (ending, empty) => {
     const h = harness();
     const offers = record(h, 'ticket.offer');
-    const pull = holdFirstOffered(h);
+    const pull = holdFirstOffered(h, empty);
     void h.client.syncTickets();
     await settle();
     if (ending === 'stop') void h.client.stop();
@@ -1546,5 +1551,40 @@ describe('BUG-1975 a ticket pull filler-gateway never answers', () => {
     await settle();
     expect(h.store.journal().filter((e) => e.type === 'ticket.offer')).toHaveLength(1);
     expect(offers).toEqual([]);
+  });
+
+  test('BUG-1975-07: a pull stopped while it waits for its token sends no ticket GET once the login ends', async () => {
+    const h = harness();
+    const answer = h.gw.routes['POST /v1/filler/auth']!;
+    let login: () => void = () => undefined;
+    h.http.routes['POST /v1/filler/auth'] = (request) => new Promise((resolve) => (login = () => resolve(answer(request) as never)));
+    void h.client.syncTickets();
+    await settle();
+    const stopped = h.client.stop();
+    login();
+    await stopped;
+    await settle();
+    expect(h.requests('/v1/filler/tickets')).toHaveLength(0);
+  });
+
+  test('BUG-1975-08: a 429 answering a given-up pull late does not hold back the next pull', async () => {
+    const h = harness();
+    let answer: () => void = () => undefined;
+    let sent = 0;
+    h.http.routes['GET /v1/filler/tickets'] = () => {
+      sent++;
+      const limited = { status: 429, headers: { 'Retry-After': '600' }, body: { type: 'error', code: 'RATE_LIMITED', message: 'read class', retryAfterMs: 600_000 } };
+      return sent === 1 ? new Promise((resolve) => (answer = () => resolve(limited))) : { status: 200, body: { items: [], nextCursor: null } };
+    };
+    void h.client.syncTickets();
+    await settle();
+    h.clock.advance(TICKET_PULL_TIMEOUT_MS);
+    await settle();
+    answer();
+    await settle();
+    expect(h.rest.limits.remainingMs('read')).toBe(0);
+
+    await h.client.syncTickets();
+    expect(sent).toBe(3);
   });
 });
