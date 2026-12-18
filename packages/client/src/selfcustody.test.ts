@@ -2605,14 +2605,18 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
     const acct = createSelfCustody({ baseUrl, signer, fetchImpl: api.fetchImpl, ...fast });
     const events: ServeEvent[] = [];
     const handle = acct.serve({ reconcileMs: 3_600_000, acceptIncoming: true, onEvent: (e) => events.push(e) });
-    await until(() => signsAtPrepare !== undefined);
-
-    let stopped = false;
-    const stopping = handle.stop().then(() => (stopped = true));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(stopped).toBe(false);
-    release();
-    await stopping;
+    try {
+      await until(() => signsAtPrepare !== undefined);
+      let stopped = false;
+      const stopping = handle.stop().then(() => (stopped = true));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(stopped).toBe(false);
+      release();
+      await stopping;
+    } finally {
+      release();
+      await handle.stop();
+    }
 
     expect(signCount()).toBe(signsAtPrepare);
     expect(api.hits.filter((route) => route === 'POST /wallet/operations/prepare')).toHaveLength(1);
