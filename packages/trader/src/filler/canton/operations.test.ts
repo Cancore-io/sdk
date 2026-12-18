@@ -103,7 +103,15 @@ describe('party.allocate', () => {
     expect(ed25519.verify(hexToBytes(signature!.signature.slice(2)), hexToBytes(leg.hash.slice(2)), hexToBytes(NODE_KEY))).toBe(true);
   });
 
+  test('BUG-1940: hosting stated without the PAR:: prefix names the same participant and passes', async () => {
+    const h = harness({ prepared: () => allocated(h.clock, { summary: { ...allocated(h.clock).summary, hosting: { participantUid: PARTICIPANT.slice('PAR::'.length), permission: 'CONFIRMATION', threshold: 1 } } }) });
+    await expect(h.ops.allocateParty()).resolves.toMatchObject({ op: 'party.allocate' });
+    expect(h.submits).toHaveLength(1);
+  });
+
   test.each([
+    ['BUG-1940: another participant stated without the PAR:: prefix', (c: FakeClock) => allocated(c, { summary: { ...allocated(c).summary, hosting: { participantUid: 'evil::1220bb', permission: 'CONFIRMATION', threshold: 1 } } }), /stated hosting/],
+    ['BUG-1940: no participant stated', (c: FakeClock) => allocated(c, { summary: { ...allocated(c).summary, hosting: { permission: 'CONFIRMATION', threshold: 1 } } }), /stated hosting/],
     ['another key in the summary', (c: FakeClock) => allocated(c, { summary: { ...allocated(c).summary, publicKey: `0x${OTHER_KEY}` } }), /another key/],
     ['hosting stated on another participant', (c: FakeClock) => allocated(c, { summary: { ...allocated(c).summary, hosting: { participantUid: 'PAR::evil::1220bb', permission: 'CONFIRMATION', threshold: 1 } } }), /stated hosting/],
     ['a topology that hosts elsewhere, whatever the summary says', (c: FakeClock) => allocated(c, {}, allocation({ hosting: { participants: [{ uid: 'PAR::evil::1220bb', permission: 2 }] } })), /hosted elsewhere/],

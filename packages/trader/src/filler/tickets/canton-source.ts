@@ -86,6 +86,10 @@ export interface CantonSourceCheckInput {
 const qualified = (templateId: string): string => templateId.split(':').slice(1).join(':');
 const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n');
 const lower = (v: unknown): string => String(v).toLowerCase();
+const unixSeconds = (value: unknown, name: string): bigint => {
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) return BigInt(value);
+  throw new TicketRefusal('V-C6', 'ESCROW_MISMATCH', `${name} ${String(value)} is not unix seconds`);
+};
 
 /**
  * The EVM-form order of a Canton-source intent, built from its own fields
@@ -181,7 +185,7 @@ export async function checkCantonSource(input: CantonSourceCheckInput, pass: (ch
   pass('V-C5');
 
   // -- V-C6: the settlement window ----------------------------------------------------------------------
-  const window = BigInt(intent.refundAfter) - BigInt(intent.fillDeadline);
+  const window = unixSeconds(intent.refundAfter, 'refundAfter') - unixSeconds(intent.fillDeadline, 'fillDeadline');
   if (window < BigInt(input.requiredProofWindowSec)) {
     throw new TicketRefusal('V-C6', 'PROOF_WINDOW_TOO_SHORT', `refundAfter − fillDeadline = ${window} s < ${input.requiredProofWindowSec} s`);
   }

@@ -143,6 +143,10 @@ describe('holdings.transfer', () => {
     ['a factory not pinned for the admin', () => check(prepared(), [honest({ children: [holding('1', ME)] })]), /not a pinned factory/],
   ])('%s: refused', (_name, run, detail) => refused(run, detail));
 
+  test.each(['1e12', '0x10', '', ' 1790000000'])('BUG-1940: an executeBefore %p that is not unix seconds is a refusal, not a SyntaxError', (stated) => {
+    refused(() => check(prepared({ ...summary, executeBefore: stated }), [honest()]), /executeBefore is not unix seconds/);
+  });
+
   test('an executeBefore already passed is refused', () => {
     const past = String(NOW / 1000 - 1);
     const late = checkHoldingsTransfer({ params, publicKey: KEY, nowMs: NOW });

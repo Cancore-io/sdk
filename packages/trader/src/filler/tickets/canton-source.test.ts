@@ -226,6 +226,7 @@ describe('V-C1…V-C7 on the golden Canton-source order (CAN-1863, CAN-3408)', (
     ['V-C5: another party is registered for the fillerId', () => undefined, 'V-C5', 'OTHER', undefined, { ...ACTIVE, party: 'other::1220' }],
     ['V-C5: the registry cannot be read (N-12)', () => undefined, 'V-C5', 'OTHER', undefined, new GatewayError('CANTON_UNAVAILABLE', true, 'down')],
     ['V-C6: refundAfter − fillDeadline one second short of the proof window', () => undefined, 'V-C6', 'PROOF_WINDOW_TOO_SHORT', { requiredProofWindowSec: 3_601 }],
+    ['BUG-1940 V-C6: refundAfter is not unix seconds', (i) => void (i.refundAfter = i.allocation!.settlementDeadline = '1e12'), 'V-C6', 'ESCROW_MISMATCH'],
     ['V-C7 TC-SDK-3408-01: the registry rotated the settlement factory the owner approved', (i) => void (i.settlementFactory = { contractId: '00sf', live: false }), 'V-C7', 'OTHER'],
     ['V-C7 TC-SDK-3408-02: a filler-gateway before CAN-3408 says nothing of the factory', (i) => void delete i.settlementFactory, 'V-C7', 'OTHER'],
     ['V-C7 TC-SDK-3408-03: the factory is null', (i) => void (i.settlementFactory = null), 'V-C7', 'OTHER'],

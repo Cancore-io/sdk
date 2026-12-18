@@ -34,6 +34,7 @@ const TRANSFER_FACTORY = 'Splice.Api.Token.TransferInstructionV1:TransferFactory
 export const refuse = (detail: string): never => {
   throw new CantonRefusal('-', detail);
 };
+const seconds = (value: unknown, name: string): bigint => (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? BigInt(value) : refuse(`${name} is not unix seconds`));
 /** The holdings the backend chose for this fill: a refusal of them is one of the order, never of the registry (BUG-1528). */
 const refuseStatedInput = (detail: string): never => {
   throw new StatedInputRefusal('-', detail);
@@ -199,7 +200,7 @@ export function checkHoldingsTransfer(expect: {
     if (others.length > 0 || !isOwnParty(sender, expect.publicKey)) refuse('the transfer acts as another party than the node key’s');
     if (!sameSet(tx.actAs, [sender as string])) refuse('the transaction acts as another party');
     if (sender === asked.toParty) refuse('a transfer to the party itself');
-    if (BigInt(s.executeBefore) * 1000n <= BigInt(expect.nowMs)) refuse('executeBefore has passed');
+    if (seconds(s.executeBefore, 'executeBefore') * 1000n <= BigInt(expect.nowMs)) refuse('executeBefore has passed');
     if (subtree(tx, root.nodeId).length !== Object.keys(tx.nodes).length) refuse('the transaction holds nodes outside the transfer');
     checkTransferExercise(tx, root, {
       sender: sender as string,
@@ -321,7 +322,7 @@ export function checkTransferExercise(tx: CantonTransaction, node: ExerciseNode,
   if (party(field(instrument, 'admin')) !== asked.asset.admin || textOf(field(instrument, 'id')) !== asked.asset.id) refuse('the transfer moves another instrument');
   if (!sameSet(cids(field(transfer, 'inputHoldingCids')), o.stated)) refuse('the transfer spends other holdings than stated');
   const before = field(transfer, 'executeBefore');
-  if (before.t !== 'timestamp' || BigInt(before.v) !== BigInt(o.executeBefore) * 1_000_000n) refuse('executeBefore is not the stated one');
+  if (before.t !== 'timestamp' || BigInt(before.v) !== seconds(o.executeBefore, 'executeBefore') * 1_000_000n) refuse('executeBefore is not the stated one');
   registryTransferChecked(() => checkTransferSubtree(tx, node, o));
 }
 

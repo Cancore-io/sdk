@@ -162,6 +162,30 @@ const refused = (run: () => unknown, detail: RegExp) => {
   expect(run).toThrow(detail);
 };
 
+/** The honest settle with one word of its proof carried as `hex`, whatever the ledger would accept. */
+function withProofWord(word: keyof FillProofJson, hex: string): CantonTransaction {
+  const tx = honest();
+  const root = tx.nodes['0'] as ExerciseNode;
+  const proofRecord = (root.chosenValue as { v: Record<string, DamlValue> }).v.proof as { v: Record<string, DamlValue> };
+  proofRecord.v[word] = v.hex(hex);
+  return tx;
+}
+
+describe('intent.settle: a proof word that is not hex is a refusal, not a SyntaxError (BUG-1940)', () => {
+  test.each([
+    ['amountDelivered', 'zz'],
+    ['amountDelivered', '1'.repeat(65)],
+    ['orderHash', 'zz'.repeat(32)],
+    ['orderHash', ORDER_HASH.slice(0, -2)],
+  ] as const)('BUG-1940: proof.%s = %p is refused', (word, hex) => {
+    refused(() => check(prepared(), [withProofWord(word, hex)]), /hex digits/);
+  });
+
+  test('BUG-1940: an amountDelivered of fewer than 64 digits is the same uint256', () => {
+    expect(() => check(prepared(), [withProofWord('amountDelivered', BigInt(proof.amountDelivered).toString(16))])).not.toThrow();
+  });
+});
+
 describe('intent.settle: SwapIntent_SettleWithProof of the node’s own delivery (CAN-2321)', () => {
   test('the honest settle passes', () => {
     expect(() => check(prepared(), [honest()])).not.toThrow();

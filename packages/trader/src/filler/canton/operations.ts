@@ -42,7 +42,7 @@ import { canonicalDecimal, checkHoldingsTransfer, checkRegistryAccept } from './
 import { checkDeliveryFill, type DeliveryFillExpectation } from './delivery-check';
 import { checkPreapprovalCreate } from './preapproval-check';
 import { CANTON_TRANSFER_FACTORIES, type CantonTransferFactory } from './factories';
-import { CantonRefusal, legKind, verifyTopologyLeg, verifyTransactionLeg } from './legs';
+import { CantonRefusal, legKind, participantId, verifyTopologyLeg, verifyTransactionLeg } from './legs';
 import type { CantonTransaction } from './transaction';
 
 /** The filler party's Ed25519 key. Holds the key; the SDK never sees it. */
@@ -217,7 +217,7 @@ export class CantonOperations {
       const summary = (prepared as PreparedOf<'party.allocate'>).summary;
       if (lower(String(summary?.publicKey)) !== this.publicKey) refuse('the party is for another key');
       const hosting = summary?.hosting;
-      if (hosting?.participantUid !== this.options.participantUid || hosting.permission !== 'CONFIRMATION' || hosting.threshold !== 1) {
+      if (typeof hosting?.participantUid !== 'string' || participantId(hosting.participantUid) !== participantId(this.options.participantUid) || hosting.permission !== 'CONFIRMATION' || hosting.threshold !== 1) {
         refuse('the stated hosting is not Confirmation on the Cancore participant at threshold 1');
       }
       for (const leg of prepared.legs) {
