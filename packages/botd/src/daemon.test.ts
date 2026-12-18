@@ -631,6 +631,18 @@ describe('BUG-1928 the gate decides on the state, limits and clock read after it
     expect(fetches()).toBe(0);
   });
 
+  it('a pause that lands while prices are fetched is refused by the gate itself and not counted', async () => {
+    const { d, deps, getState, audited, atFetch, release } = await heldAt('referencePrices');
+    const commands = getState().recentCommands.length;
+    const sent = d.handle(order('1'), { owner: false });
+    await atFetch;
+    await deps.state.save({ ...getState(), paused: true });
+    release();
+    await expect(sent).rejects.toMatchObject({ code: ERROR.PAUSED });
+    expect(audited.filter((e) => e.method === 'order.make').map((e) => e.decision)).toEqual(['deny']);
+    expect(getState().recentCommands).toHaveLength(commands);
+  });
+
   it('a take whose pair the owner removes while the order is read is refused', async () => {
     const { d, deps, audited, atFetch, release, take } = await heldAt('order');
     deps.limits.load = async () => ({
