@@ -67,6 +67,17 @@ describe('release version --channel prod --cut (main)', () => {
     expect(r.originTags()).toContain('v2.0.0');
   });
 
+  it('BUG-1948 a BREAKING CHANGE line quoted in a body cuts v1.4.3, never v2.0.0; one in the footer cuts v2.0.0', async () => {
+    const quoted = seeded('v1.4.2');
+    quoted.commit('docs: explain footers\n\nBREAKING CHANGE: none\n\nOnly the docs move.');
+    expect((await run(quoted, ['version', '--channel', 'prod', '--cut'])).stdout.trim()).toBe('1.4.3');
+    expect(quoted.originTags()).toEqual(['v1.4.2', 'v1.4.3']);
+    const footer = seeded('v1.4.2');
+    footer.commit('fix: rename a field\n\nWhy.\n\nBREAKING CHANGE: `memo` is now `note`');
+    expect((await run(footer, ['version', '--channel', 'prod', '--cut'])).stdout.trim()).toBe('2.0.0');
+    expect(footer.originTags()).toEqual(['v1.4.2', 'v2.0.0']);
+  });
+
   it('writes version= and tag= to $GITHUB_OUTPUT', async () => {
     const r = seeded('v1.4.2');
     r.commit('feat: add a field');
@@ -454,6 +465,22 @@ describe('release version --cut --cut-branch dev', () => {
     expect(r.git('for-each-ref', '--contains', 'HEAD', '--format=%(refname)').split('\n')).toContain(ref);
     expect((await run(r, cutOnDev)).code).toBe(1);
     expect(r.originTags()).toEqual(['v1.4.2']);
+  });
+
+  // BUG-1948: a local branch or tag named origin/dev makes %(refname:short) print remotes/origin/dev for the real one.
+  it.each<[string, (r: Repo) => void]>([
+    ['refs/heads/origin/dev', (r) => void r.git('branch', 'origin/dev')],
+    ['refs/tags/origin/dev', (r) => void r.git('tag', 'origin/dev')],
+  ])('BUG-1948 detached, no GITHUB_REF, HEAD on origin/dev beside a local %s: cuts', async (_ref, place) => {
+    const r = seeded('v1.4.2', 'dev');
+    r.commit('feat: x');
+    r.git('push', '-q', '-u', 'origin', 'dev');
+    place(r);
+    r.git('checkout', '-q', '--detach', 'HEAD');
+    expect(r.git('branch', '-r', '--contains', 'HEAD', '--format=%(refname:short)').split('\n')).not.toContain('origin/dev');
+    const out = await run(r, cutOnDev);
+    expect(out.code).toBe(0);
+    expect(r.originTags()).toContain('v1.5.0');
   });
 
   // A set GITHUB_REF decides on a detached HEAD: origin/dev containing HEAD does not rescue another ref (audit BG-1).
