@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -122,7 +122,7 @@ describe('BUG-1947 cancore-mcp reports what really happened to the browser and t
       expect(out.status).toBe('granted');
       expect(gateway.requests).toEqual(['POST /auth/device/authorize', 'POST /auth/device/token']);
       expect(loadGrant(grants, gateway.url)?.token).toBe('tok1');
-      expect(loadGrant(grants, `${gateway.url}/`)).toBeUndefined();
+      expect(Object.keys(JSON.parse(readFileSync(grants, 'utf8')) as object)).toEqual([gateway.url]);
     } finally {
       await gateway.close();
       rmSync(home, { recursive: true, force: true });
