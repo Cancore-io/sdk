@@ -24,7 +24,7 @@
  * | V-C3 | the label binds the terms: that order's hash in the Canton source domain is `ticket.orderHash` and the intent's `orderHash` | `ESCROW_MISMATCH` |
  * | V-C4 | the give is committed to this filler: the allocation `allocationCid` is live, of a pinned registry template, `committed`, authorized by the owner, executors exactly operator and owner, `settlementDeadline == refundAfter`, legs exactly `payout` to the node's party and `fee` to the operator; of a CNRX registry, `lockedHoldingGuardian` is the pinned guardian | `ESCROW_NOT_OPEN` (not live), `ESCROW_MISMATCH` |
  * | V-C5 | the filler can be paid: `ticket.repayTo == keccak256(utf8(party))` (T-45), its `FillerRegistryEntry` is ACTIVE, and the instrument's pinned registry pays any party through a receipt-only allocation (`openReceipt`, T-9) | `TICKET_MISMATCH`, `OTHER` (detail `payout-not-ready`) |
- * | V-C6 | `refundAfter − fillDeadline ≥` the filler's own proof window for the destination, as V-E3 | `PROOF_WINDOW_TOO_SHORT` |
+ * | V-C6 | `refundAfter − fillDeadline ≥` the filler's own proof window for the destination, as V-E3 | `PROOF_WINDOW_TOO_SHORT`, `ESCROW_MISMATCH` (refundAfter or fillDeadline not unix seconds) |
  * | V-C7 | the settlement factory the owner approved into the intent is still the registry's (`settlementFactory.live`); absent on an older filler-gateway is a refusal too | `OTHER` (detail `payout-not-ready`), logged as a warning |
  *
  * `PAYOUT_NOT_READY` is a `TICKET_REFUSED` reason of filler-gateway, not a
