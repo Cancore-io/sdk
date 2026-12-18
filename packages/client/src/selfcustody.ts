@@ -394,6 +394,8 @@ export interface TokenCallOptions {
 /** This SDK's default ceiling on the platform fee rate (1.5%): a policy of the SDK, not of the platform. */
 export const DEFAULT_MAX_FEE_RATE = '0.015';
 const DEFAULT_SETTLEMENT_WINDOW_MS = 3 * 60 * 60_000;
+/** A trade's terms without the clock: each prepared step is read against the time it is signed at. */
+type TradeTerms = Omit<DvpTerms, 'now'>;
 /** What `GET /htlc/fee-config` answers; its `maxFeeRate` is not read: the ceiling is this account's `maxFeeRate`. */
 export type FeeConfig = { feeRate?: string; feeRecipient?: string; venue?: string; maxFeeRate?: string };
 
@@ -829,8 +831,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       throw new UnverifiedTransactionError(operation, 'the API returned it without its transaction bytes, so it cannot be read (allowUnverified signs it anyway)');
     }
     // The party the legs are held to is the API's answer; the key signs only for its own, so it is held to the key first.
-    const party = heldToKey(await ownParty());
-    await verify(legs.map((l) => ({ kind: l.kind, preparedTransactionHash: l.hash, preparedTransaction: l.preparedTransaction })), ccPins(), party);
+    await verify(legs.map((l) => ({ kind: l.kind, preparedTransactionHash: l.hash, preparedTransaction: l.preparedTransaction })), ccPins(), heldToKey(await ownParty()));
   };
 
   /**
@@ -841,7 +842,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * trade leg and the platform fee carved out of it) and signs both here, in one
    * pass on the same key the envelope ceremonies use.
    */
-  async function signDvp(operationType: DvpOperation, swapId: string, terms: DvpTerms, legId?: string): Promise<void> {
+  async function signDvp(operationType: DvpOperation, swapId: string, terms: TradeTerms, legId?: string): Promise<void> {
     const meta = { swapId };
     for (let attempt = 0; ; attempt++) {
       let prepared: PreparedCommand;
@@ -856,7 +857,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
           : []);
       // Nothing is signed that was not read first: the hash recomputed from the bytes, the bytes held to the trade.
       try {
-        await verifyDvpPrepared(operationType, transactions, terms);
+        await verifyDvpPrepared(operationType, transactions, { ...terms, now: now() });
       } catch (err) {
         throw new CeremonyError(operationType, 'prepare', err, meta);
       }
@@ -1190,7 +1191,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * configuration (rate, receiver and venue). Every prepared transaction is held
    * to it before the key signs.
    */
-  async function dvpTerms(order: Order, swapId: string | null, party: string, role: 'maker' | 'taker', forWithdraw = false): Promise<DvpTerms> {
+  async function dvpTerms(order: Order, swapId: string | null, party: string, role: 'maker' | 'taker', forWithdraw = false): Promise<TradeTerms> {
     heldToKey(party);
     // A withdraw names the instruments by the order and takes each one's admin from the allocation itself, held to
     // the SDK's pinned list: the stand's current instrument list is not part of it, so a pair switched off after
@@ -1230,7 +1231,6 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       feeParty: forWithdraw ? null : (config?.feeRecipient ?? null),
       feeRate,
       packages: trustedPackages,
-      now: now(),
       maxWindowMs: options.maxSettlementWindowMs ?? DEFAULT_SETTLEMENT_WINDOW_MS,
     };
   }
@@ -1285,7 +1285,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
   const owes = (info: SwapInfo, party: string) => info.legs.some((l) => l.sender === party && !l.lockRef);
 
   /** Fund every leg this party owes once the trade exists, then wait for the venue's atomic settle. */
-  async function fundAndSettle(swapId: string, terms: DvpTerms, info: SwapInfo, deadline: number, opts: SettleRun): Promise<Settled> {
+  async function fundAndSettle(swapId: string, terms: TradeTerms, info: SwapInfo, deadline: number, opts: SettleRun): Promise<Settled> {
     if (owes(info, terms.party)) await step(opts, 'dvpAllocateLeg', swapId, info.swap, () => signDvp('dvpAllocateLeg', swapId, terms));
     const settled = await waitDvp(swapId, terms.party, (i) => i.swap.status === 'dvp_settled', deadline, `swap ${swapId} to settle`, opts.signal);
     // Allocation settlement moves the holdings themselves: there is no transfer left to accept.
@@ -1378,15 +1378,16 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     assertCantonOrder(order);
     const self = await me();
     const party = heldToKey(self.partyId ?? (await ownParty()));
-    if (order.status === 'open') {
+    const wasOpen = order.status === 'open';
+    if (wasOpen) {
       assertDvpOrder(order, 'was placed without dvp: true, so the venue would settle it as HTLC', 'Nothing was accepted.');
       // The ask is not the route: an off pair becomes HTLC. shortcut: the stand lists instruments, not pairs, so two listed instruments on an off pair still pass; check per pair once the API answers per pair.
       await dvpInstruments(order);
       const open = order;
       order = await step(opts, 'taking the order', null, open, () => acceptOrder(open, self.partyId ?? undefined, opts));
     }
-    if (order.opponentUserId && order.opponentUserId !== self.id) {
-      throw new SettleError(`order ${orderId} was taken by another account`, null, order);
+    if (order.opponentUserId ? order.opponentUserId !== self.id : !wasOpen) {
+      throw new SettleError(order.opponentUserId ? `order ${orderId} was taken by another account` : `order ${orderId} is ${order.status}, with no taker on record`, null, order);
     }
     // Accepted by this account (now, or on an earlier run): from here it is a trade, never called off.
     opts.onAccepted?.();

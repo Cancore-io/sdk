@@ -119,6 +119,28 @@ describe('checkTake', () => {
     expect(checkTake({ orderId: 'x', amount: '1' }, o, state({ referencePrices: {} }), limits, NOW)).toEqual({ allow: false, reason: 'price_deviation_exceeded' }));
 });
 
+describe('BUG-1926 maker orders are judged on the 1e-10 quote amount the engine sends', () => {
+  const wide = { ...limits, maxOrderNotional: { USDCx: '100' } };
+  it.each<[string, Command, string | null]>([
+    // 1e-10 × 0.15 = 1.5e-11: a buy sends 0, a sell asks 1e-10 (a price of 1 against 0.15).
+    ['a dust buy whose quote leg rounds to zero', make({ side: 'buy', amount: '0.0000000001' }), 'no_rule'],
+    ['a dust sell whose quote leg rounds up off the price band', make({ side: 'sell', amount: '0.0000000001' }), 'price_deviation_exceeded'],
+    // 0.5 × 0.1515000001 = 0.07575000005: the buy pays 0.0757500000 (inside 100 bps), the sell asks 0.0757500001 (outside).
+    ['an inexact buy at the band edge rounds down into it', make({ side: 'buy', amount: '0.5', price: '0.1515000001' }), null],
+    ['an inexact sell at the band edge rounds up out of it', make({ side: 'sell', amount: '0.5', price: '0.1515000001' }), 'price_deviation_exceeded'],
+  ])('%s', (_, cmd, reason) => expect(check(cmd, state(), wide, NOW)).toEqual(reason ? { allow: false, reason } : { allow: true }));
+
+  it('a strategy whose levels round to a zero quote leg is refused at start', () => {
+    const grid = { method: 'strategy.start', params: { kind: 'grid', base: 'CC', quote: 'USDCx', config: { side: 'buy', levels: 1, amountPerLevel: '0.0000000001', lowerPrice: '0.15', upperPrice: '0.15' } } } as Command;
+    expect(check(grid, state(), { ...wide, maxOpenOrders: 10 }, NOW)).toEqual({ allow: false, reason: 'no_rule' });
+  });
+
+  it('a DCA strategy whose orders round to a zero quote leg is refused at start', () => {
+    const dca = { method: 'strategy.start', params: { kind: 'dca', base: 'CC', quote: 'USDCx', config: { side: 'buy', amountPerOrder: '0.0000000001', intervalSeconds: 3600, maxOrders: 1 } } } as Command;
+    expect(check(dca, state(), wide, NOW)).toEqual({ allow: false, reason: 'no_rule' });
+  });
+});
+
 describe('check: strategy.start', () => {
   const wide: Limits = { ...limits, maxOpenOrders: 10, maxOrderNotional: { USDCx: '1000' } };
   const grid = (c: Record<string, unknown> = {}): Command =>
@@ -128,10 +150,11 @@ describe('check: strategy.start', () => {
 
   it.each<[string, Command, Partial<Limits>, string | null]>([
     ['grid fits: 10 x 50 = 500 position', grid(), {}, null],
-    ['grid position + 1 unit', grid({ amountPerLevel: '50.0000000001' }), {}, 'position_exceeded'],
+    // An amount with an 11th product decimal rounds the buy below 0.1485, off the band (BUG-1926): these cases start at the reference.
+    ['grid position + 1 unit', grid({ amountPerLevel: '50.0000000001', lowerPrice: '0.15' }), {}, 'position_exceeded'],
     ['grid daily volume', grid(), { maxDailyVolume: { CC: '499.9999999999' } }, 'daily_volume_exceeded'],
     ['grid levels over open orders', grid({ levels: 11, amountPerLevel: '1' }), {}, 'open_orders_exceeded'],
-    ['grid level over order size', grid({ levels: 1, amountPerLevel: '100.0000000001' }), { maxPosition: { CC: '1000' } }, 'order_size_exceeded'],
+    ['grid level over order size', grid({ levels: 1, amountPerLevel: '100.0000000001', lowerPrice: '0.15' }), { maxPosition: { CC: '1000' } }, 'order_size_exceeded'],
     ['grid upper over notional', grid({ levels: 2 }), { maxOrderNotional: { USDCx: '7.5' } }, 'notional_exceeded'],
     ['grid band outside deviation', grid({ upperPrice: '0.1515000001' }), {}, 'price_deviation_exceeded'],
     ['grid inverted band', grid({ lowerPrice: '0.16', upperPrice: '0.15' }), {}, 'no_rule'],
