@@ -406,11 +406,14 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     executor.stop();
   });
 
-  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill or one sent with its update id, an unsigned claim, an EVM fill, attestations or a settlement held, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
+  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill or one sent with its update id, an unsigned claim, an EVM fill, attestations held (verified or not yet checked) or a settlement held, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
     const attested = (tx: OrderTransaction) => tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: true, receivedAtMs: START });
+    // Received, not yet checked (settler `load` keeps it `verified: false` with no reason).
+    const received = (tx: OrderTransaction) => tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: false, receivedAtMs: START });
     const settling = (tx: OrderTransaction) => tx.putSettlement({ orderHash: ORDER_HASH, attempt: 0, state: 'pending', chain: SOURCE, updatedAtMs: START });
     const cases: { ticket: (h: ReturnType<typeof harness>) => TicketRecord; fill: FillRecord; at: number; held?: (tx: OrderTransaction) => Promise<void> }[] = [
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: attested },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: received },
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: settling },
       { ticket: (h) => expiredTicket(h, 'FILLED'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => receipted(h), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
