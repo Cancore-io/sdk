@@ -160,7 +160,7 @@ describe('security: through the dispatcher', () => {
     expect(r.state().openOrders.map((o) => o.orderId)).toEqual(['sent']);
   });
 
-  it('a pause written between the take gate and its booking drops the queued take', async () => {
+  it('a pause written while the take is being queued drops it', async () => {
     r.engine.orders.set('late', { orderId: 'late', status: 'open', dvp: true, source: 'CC', sourceAmount: '10', target: 'USDCx', targetAmount: '1.5' });
     let release!: () => void;
     r.engine.takeHold = new Promise((res) => (release = res));
@@ -252,9 +252,9 @@ describe('BUG-1927 order.take books its reservation on disk before the take is q
     const pending = take('fast');
     await started;
     expect(onDiskAtQueue).toEqual(['fast']);
-    // The accept is out and the swap settles before the daemon's take call returns.
+    // The swap settles before the daemon's take call returns; serve has already forgotten the order, as after its finish().
     r.engine.untake = (id) => (r.engine.untaken.push(id), false);
-    r.engine.mayBeTrade = () => true;
+    r.engine.mayBeTrade = () => false;
     r.hooks().onSettled('fast');
     while (!r.state().fills?.length) await new Promise((res) => setImmediate(res));
     release();
@@ -284,6 +284,29 @@ describe('BUG-1927 order.take books its reservation on disk before the take is q
     expect(await pending).toBe(ERROR.LOCKED);
     await locking;
     expect(queued).toBe(false);
+    expect(bookedIds()).toEqual([]);
+  });
+
+  it('BUG-1927 a repeat take whose booking a release dropped after the take read the book is refused and never queued', async () => {
+    open('again');
+    expect(await take('again')).toBe('ok');
+    const order = r.engine.order.bind(r.engine);
+    const load = r.deps.state.load.bind(r.deps.state);
+    let loadsAfterGate = -1;
+    r.engine.order = async (id) => ((loadsAfterGate = 0), order(id));
+    // Loads after the gate's read of the order: its recentCommands write, the pre-execute pause check, then
+    // execute's own snapshot, which still holds the booking the release drops before the booking write.
+    r.deps.state.load = async () => {
+      const snapshot = await load();
+      if (loadsAfterGate >= 0 && ++loadsAfterGate === 3) {
+        loadsAfterGate = -1;
+        r.engine.order = order;
+        await r.dispatcher.handle(req('order.release', { orderId: 'again' }), owner);
+      }
+      return snapshot;
+    };
+    expect(await take('again')).toBe('cancelled');
+    expect(r.engine.taken).toHaveLength(1);
     expect(bookedIds()).toEqual([]);
   });
 

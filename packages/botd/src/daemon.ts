@@ -709,13 +709,13 @@ export function createDispatcher(deps: Deps): Dispatcher {
         // Only the take that booked it vouches for it: an earlier booking's accept may have gone out through a loop that is gone.
         if (added) takenWith.set(orderId, e);
         const result = await e.take(p as Params<'order.take'>).catch(async (err: unknown) => {
-          e.untake(orderId);
+          if (added) e.untake(orderId);
           if (added && !e.mayBeTrade(orderId)) await mutate(unbook);
           throw err;
         });
         // Called off by a pause or lock that landed while it was queued, or by a pause or release that unbooked it; never
         // once its accept is out (a trade stays booked), and one a settle already unbooked is not booked again.
-        const calledOffIn = (s: BotState) => (s.paused || engine !== e || !booked(s, orderId)) && (e.untake(orderId) || !e.mayBeTrade(orderId));
+        const calledOffIn = (s: BotState) => s.settledOrders?.[orderId] === undefined && (s.paused || engine !== e || !booked(s, orderId)) && (e.untake(orderId) || !e.mayBeTrade(orderId));
         let calledOff: { paused: boolean } | undefined;
         await mutate((s) => (calledOffIn(s) ? ((calledOff = { paused: s.paused }), added ? unbook(s) : s) : s));
         if (calledOff) throw takeCalledOff(engine !== e, calledOff.paused);
