@@ -105,6 +105,7 @@ describe('BUG-1948 parseConventionalBump: BREAKING CHANGE counts in the footer o
   it.each<[string, string]>([
     ['a footer above a separate co-author paragraph',
       'fix: rename (#7)\n\nWhy.\n\nBREAKING CHANGE: `memo` is now `note`\n\nCo-authored-by: Dev <dev@example.test>'],
+    ['a footer after a `Fixes #12` footer', 'fix: x\n\nWhy.\n\nFixes #12\nBREAKING CHANGE: gone'],
     ['a footer among other trailers', 'fix: x\n\nWhy.\n\nRefs: #12\nBREAKING CHANGE: gone\nSigned-off-by: Dev <dev@example.test>'],
     ['a footer whose value runs on over the next lines', 'fix: x\n\nWhy.\n\nBREAKING CHANGE: the memo field\nis now called note.'],
     ['the final squash footer above the generated co-author footer',

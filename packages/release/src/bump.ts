@@ -5,7 +5,8 @@ export type BumpLevel = 'major' | 'minor' | 'patch';
 export type BumpSignal = { level: BumpLevel; rationale: string; defaulted: boolean };
 
 const TRAILER_RE = /^(?:release|ring)-bump:\s*(major|minor|patch)\s*$/im;
-const TRAILER_LINE_RE = /^[a-z][\w-]*:[ \t]+\S.*$/i;
+// Conventional Commits also allows the `Token #value` separator (`Fixes #12`).
+const TRAILER_LINE_RE = /^[a-z][\w-]*(?::[ \t]+| #)\S.*$/i;
 const AUTHOR_TRAILER_RE = /^(?:co-authored-by|signed-off-by):[ \t]+\S/i;
 const BREAKING_FOOTER_RE = /^breaking[ -]change:[ \t]+\S/i;
 // One deviation from CAEF: a `!` typed inside the scope (`feat(api!):`) is read as breaking too, not as a scope name.
