@@ -136,6 +136,41 @@ live('CAN-2776: a block the answering node does not have yet, on anvil', () => {
     expect(sleeps).toEqual([]);
   });
 
+  test('BUG-1937-01: the node lacks the block and the spare endpoint is down: the read still waits and reads anvil’s value', async () => {
+    const { rpc, state } = lagging(anvil, { label: 'lb', behind: 1n, misses: 2 });
+    const down = { ...httpRpc('http://127.0.0.1:9'), label: 'down' };
+    const expected = BigInt(await anvil.request<string>({ method: 'eth_getBalance', params: [HOLDER, 'latest'] }));
+    await expect(client([rpc, down]).balance(HOLDER, { confirmations: 1 })).resolves.toBe(expected);
+    expect(state.missed).toBe(2);
+    expect(sleeps).toEqual([50, 100]);
+  });
+
+  test('BUG-1937-02: the node lacks the block and the spare endpoint serves another chain: the read still waits and reads anvil’s value', async () => {
+    const { rpc, state } = lagging(anvil, { label: 'lb', behind: 1n, misses: 2 });
+    const otherChain: EvmRpc = {
+      label: 'other-chain',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_chainId' ? Promise.resolve('0x1' as T) : anvil.request<T>(req)),
+    };
+    const expected = BigInt(await anvil.request<string>({ method: 'eth_getBalance', params: [HOLDER, 'latest'] }));
+    await expect(client([rpc, otherChain]).balance(HOLDER, { confirmations: 1 })).resolves.toBe(expected);
+    expect(state.missed).toBe(2);
+    expect(sleeps).toEqual([50, 100]);
+  });
+
+  test('BUG-1937-03: the node lacks the block and the spare endpoint on this chain fails otherwise: not a missing block, no waiting', async () => {
+    const { rpc } = lagging(anvil, { label: 'lb', behind: 1n, misses: 1_000 });
+    const broken: EvmRpc = {
+      label: 'broken',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_chainId' ? anvil.request<T>(req) : Promise.reject(new Error('connection reset'))),
+    };
+    const error = await client([rpc, broken]).balance(HOLDER, { confirmations: 1 }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: 'unavailable', blockMissing: false });
+    expect(sleeps).toEqual([]);
+  });
+
   test('BUG-1879-08: a read pinned to a block hash anvil does not know: anvil\'s own answer is taken as a missing block and retried', async () => {
     const unknownHash = `0x${'5a'.repeat(32)}` as Hex;
     const raw = await anvil.request({ method: 'eth_getBalance', params: [HOLDER, { blockHash: unknownHash, requireCanonical: true }] }).then(

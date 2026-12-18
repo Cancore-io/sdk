@@ -199,6 +199,8 @@ function isMissingBlock(error: unknown): boolean {
   return rpcCodes(error).includes(ANVIL_RESOURCE_NOT_FOUND) && /resource not found/i.test(text);
 }
 
+type FailureCounts = { missing: number; malformed: number; unverified: number };
+
 export class ChainClient {
   readonly chain: EvmChainId;
   private readonly endpoints: Endpoint[];
@@ -237,9 +239,12 @@ export class ChainClient {
   private async onEndpoint<T>(method: string, read: (rpc: EvmRpc) => Promise<T | typeof NO_BLOCK>): Promise<T> {
     const ordered = [...this.endpoints.filter((e) => !e.lagging), ...this.endpoints.filter((e) => e.lagging)];
     const errors: string[] = [];
-    const counts = { missing: 0, malformed: 0 };
+    const counts = { missing: 0, malformed: 0, unverified: 0 };
     for (const endpoint of ordered) {
-      if (!(await this.verified(endpoint, errors))) continue;
+      if (!(await this.verified(endpoint, errors))) {
+        counts.unverified += 1;
+        continue;
+      }
       try {
         const result = await read(endpoint.rpc);
         if (result !== NO_BLOCK) return result;
@@ -254,7 +259,7 @@ export class ChainClient {
   }
 
   /** Records one endpoint's failure; a revert is the chain's answer and is thrown at once. */
-  private endpointFailed(method: string, label: string, error: unknown, errors: string[], counts: { missing: number; malformed: number }): void {
+  private endpointFailed(method: string, label: string, error: unknown, errors: string[], counts: FailureCounts): void {
     if (isRevert(error)) throw new ChainReadError(this.chain, 'reverted', `${method} reverted: ${describeError(error)}`, { cause: error });
     if (isMissingBlock(error)) counts.missing += 1;
     if (error instanceof ChainReadError && error.reason === 'malformed') counts.malformed += 1;
@@ -262,11 +267,15 @@ export class ChainClient {
     this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: label, method, error: describeError(error) });
   }
 
-  /** Every endpoint failed: `malformed` or a missing block when each failure was one, else `exhausted`. */
-  private failedOnEvery(method: string, errors: string[], counts: { missing: number; malformed: number }): ChainReadError {
+  /**
+   * Every endpoint failed: `malformed` when each failure was one; a missing
+   * block when each endpoint verified on this chain lacked it (BUG-1937: one
+   * unreachable or wrong-chain spare must not turn off the retry); else `exhausted`.
+   */
+  private failedOnEvery(method: string, errors: string[], counts: FailureCounts): ChainReadError {
     if (counts.malformed > 0 && counts.malformed === errors.length) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint answered malformed (${errors.join('; ')})`);
     const error = this.exhausted(method, errors);
-    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === errors.length) {
+    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === errors.length - counts.unverified) {
       return new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
     }
     return error;
