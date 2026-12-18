@@ -686,25 +686,39 @@ export function createDispatcher(deps: Deps): Dispatcher {
         return { order: { orderId, base: params.base, quote: params.quote, side: params.side, amount: params.amount, price: params.price, filled: '0', status: 'open', createdAt: new Date(deps.now()).toISOString() } };
       }
       case 'order.take': {
-        const params = p as Params<'order.take'>;
+        const { orderId } = p as Params<'order.take'>;
         const e = needEngine();
-        const wasBooked = booked(state, params.orderId);
-        const result = await e.take(params);
-        // On the book until it settles: it counts against open orders and the worst-case position.
-        // Booked in the same write that re-checks pause: a pause that landed since the gate drops the
-        // queued take (as make's adoptOrCancel does); one already in flight is a trade and is booked.
         const view = taken!;
-        let dropped: { paused: boolean } | undefined;
-        await mutate((s) => {
-          if ((s.paused || engine !== e) && e.untake(params.orderId)) return (dropped = { paused: s.paused }), s;
-          if (booked(s, params.orderId)) return s;
-          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): booking it again would hold
-          // a slot no queued take fills, unless its accept is already out.
-          if (wasBooked && (e.untake(params.orderId) || !e.mayBeTrade(params.orderId))) return (dropped = { paused: s.paused }), s;
-          takenWith.set(params.orderId, e);
-          return { ...s, openOrders: [...s.openOrders, { orderId: params.orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
+        const unbook = (s: BotState): BotState => ({ ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId) });
+        // On the book until it settles (open orders, worst-case position). BUG-1927: booked on disk before the take is queued,
+        // as make writes its intent first: a failed write or a crash leaves no accept off the book, a fast settle finds it.
+        let [added, droppedSince] = [false, false];
+        await unlessPaused((s) => {
+          if (booked(s, orderId)) return s;
+          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): no queued take fills a new slot.
+          if (booked(state, orderId)) return (droppedSince = true), s;
+          added = true;
+          return { ...s, openOrders: [...s.openOrders, { orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
         });
-        if (dropped) throw takeCalledOff(engine !== e, dropped.paused);
+        if (droppedSince) throw takeCalledOff(engine !== e, false);
+        // A lock while that write waited: nothing is queued yet.
+        if (engine !== e) {
+          if (added) await mutate(unbook);
+          throw takeCalledOff(true, false);
+        }
+        // Only the take that booked it vouches for it: an earlier booking's accept may have gone out through a loop that is gone.
+        if (added) takenWith.set(orderId, e);
+        const result = await e.take(p as Params<'order.take'>).catch(async (err: unknown) => {
+          if (added) e.untake(orderId);
+          if (added && !e.mayBeTrade(orderId)) await mutate(unbook);
+          throw err;
+        });
+        // Still booked: a pause or lock since calls it off only if it is proven dequeued (serve forgets a settled order, so
+        // !mayBeTrade proves nothing then). Unbooked since by a pause or release: called off unless an accept is out.
+        const calledOffIn = (s: BotState) => s.settledOrders?.[orderId] === undefined && (booked(s, orderId) ? (s.paused || engine !== e) && e.untake(orderId) : e.untake(orderId) || !e.mayBeTrade(orderId));
+        let calledOff: { paused: boolean } | undefined;
+        await mutate((s) => (calledOffIn(s) ? ((calledOff = { paused: s.paused }), added ? unbook(s) : s) : s));
+        if (calledOff) throw takeCalledOff(engine !== e, calledOff.paused);
         return result;
       }
       case 'strategy.start': {
