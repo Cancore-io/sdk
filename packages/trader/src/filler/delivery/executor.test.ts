@@ -1264,7 +1264,8 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
     w.dst.router(DST_ROUTER).filled.set(w.orderHash.toLowerCase(), w.dst.head); // the fill of r2 went in first: the one of r1 reverts
     w.dst.minTip = 0n;
     await w.tick(10_000);
-    expect(w.stages('fill.reverted')).toHaveLength(1);
+    // BUG-1710: the final stage is the closing replica's; r1 closed nothing.
+    expect(w.stages('fill.reverted')).toHaveLength(0);
     expect(await fillOf(w)).toEqual(takenOver);
     executor.stop();
   });
