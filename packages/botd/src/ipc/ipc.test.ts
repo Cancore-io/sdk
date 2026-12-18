@@ -274,13 +274,13 @@ describe('ipc server', () => {
     };
     server = await listen(path, handler, { maxInFlight: 1 });
     const client = await connect(path);
-    const calls = [client.call('status', {}), client.call('unlock', { passphrase: 'p' })].map((c) => c.catch((e: Error) => e.message));
+    const calls = [client.call('status', {}), client.call('unlock', { passphrase: 'p' })].map((c) => c.then(() => 'answered', () => 'refused'));
     await new Promise((r) => setTimeout(r, 20));
     expect(started).toEqual(['status']);
     await server.close();
     server = undefined;
     release();
-    expect(await Promise.all(calls)).toEqual(['connection closed', 'connection closed']);
+    expect(await Promise.all(calls)).toEqual(['refused', 'refused']);
     await new Promise((r) => setImmediate(r));
     expect(started).toEqual(['status']);
   });

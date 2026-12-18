@@ -1124,9 +1124,13 @@ describe('cancore-botd end to end: shutdown (BUG-1930)', () => {
 
   it('BUG-1930: SIGTERM then SIGINT run one shutdown that leaves the key locked and refuses the owner socket', async () => {
     const stop = await start(config, await depsOver(config, fakeApi()));
-    const owner = await connect(config.ownerSocket);
-    await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).resolves.toEqual({ locked: false });
-    await Promise.all([stop(), stop()]);
+    let owner;
+    try {
+      owner = await connect(config.ownerSocket);
+      await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).resolves.toEqual({ locked: false });
+    } finally {
+      await Promise.all([stop(), stop()]);
+    }
     await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).rejects.toThrow();
     await expect(connect(config.ownerSocket)).rejects.toThrow();
     expect(readState(config).locked).toBe(true);
