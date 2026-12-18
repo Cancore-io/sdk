@@ -159,7 +159,7 @@ describe('InMemoryFillerStore: nonce leases by store time (N-34)', () => {
     expect(taken[0]).toMatchObject({ nonce: 0n, owner: 'r2', transactions: [{ hash: '0xaa' }] });
     expect(await store.nonces.recordTransaction(lease, tx('cc'))).toBe(false);
 
-    const r2 = { ...lease, owner: 'r2', expiresAtMs: taken[0]!.expiresAtMs };
+    const r2 = { ...lease, owner: 'r2', expiresAtMs: taken[0]!.expiresAtMs, generation: taken[0]!.generation };
     expect(await store.nonces.renew(r2, 60_000)).toMatchObject({ owner: 'r2' });
     expect(await store.nonces.complete(r2, '0xaa')).toBe(true);
     expect(await store.nonces.listOpen(where.chain, where.address)).toEqual([]);
