@@ -8,7 +8,7 @@ import {
 } from './client';
 import { isWebPage } from './browser';
 import { AGENT_SCOPES, awaitGrant, startAuthorization, type DeviceStart, type PollOutcome } from './device';
-import { defaultGrantPath, forgetGrant, loadGrant, saveGrant, withoutTrailingSlash } from './grant';
+import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
 
 export interface SessionConfig {
   /** Gateway root, e.g. https://api-dev.cancore.app */
@@ -52,7 +52,7 @@ export class CancoreSession {
   #pending: { start: DeviceStart; expiresAt: number } | undefined;
 
   constructor(config: SessionConfig, deps: SessionDeps = {}) {
-    this.#config = { ...config, apiBaseUrl: withoutTrailingSlash(config.apiBaseUrl) };
+    this.#config = config;
     this.#deps = { fetchImpl: deps.fetchImpl ?? globalThis.fetch, ...deps };
     this.#grantPath = config.grantPath ?? defaultGrantPath();
   }

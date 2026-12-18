@@ -59,6 +59,7 @@ test('BUG-1947 a trailing slash names the same stand in the grant file', () => {
   saveGrant(path, `${DEV}/`, { token: 'tok', scopes: [], appName: 'Claude' });
 
   expect(loadGrant(path, DEV)?.token).toBe('tok');
+  expect(loadGrant(path, `${DEV}//`)?.token).toBe('tok');
   forgetGrant(path, `${DEV}//`, 'tok');
   expect(loadGrant(path, DEV)).toBeUndefined();
 });
