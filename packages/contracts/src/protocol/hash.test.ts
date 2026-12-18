@@ -47,6 +47,20 @@ describe('JCS (RFC 8785) golden cases', () => {
     expect(jcs(nested)).toBe(jcs(JSON.parse(JSON.stringify(nested))));
   });
 
+  test.each([
+    ['a sparse array', Object.assign(new Array<number>(3), { 0: 1, 2: 2 })],
+    ['a Date', new Date(0)],
+    ['a class instance', new (class Point { x = 1; })()],
+    ['a Map', new Map([['a', 1]])],
+  ])('BUG-1950 refuses %s instead of writing text JSON.stringify would not', (_n, value) => {
+    expect(() => jcs(value)).toThrow(TypeError);
+  });
+
+  test('BUG-1950 a null-prototype object is still a plain object', () => {
+    const bare = Object.assign(Object.create(null), { b: 2, a: 1 });
+    expect(jcs(bare)).toBe('{"a":1,"b":2}');
+  });
+
   test('still throws TypeError for top-level undefined and array [undefined]', () => {
     expect(() => jcs(undefined)).toThrow(TypeError);
     expect(() => jcs([undefined])).toThrow(TypeError);

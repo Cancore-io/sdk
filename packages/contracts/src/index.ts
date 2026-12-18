@@ -23,8 +23,7 @@ export { BUILD_HASHES, BYTECODE_HASHES, CONTRACTS_RELEASE } from './generated/me
 export function describeRevert(selectorOrData: string, tables: ReadonlyArray<Readonly<Record<string, string>>>): string | undefined {
   const selector = selectorOrData.slice(0, 10).toLowerCase();
   for (const table of tables) {
-    const hit = table[selector];
-    if (hit) return hit;
+    if (Object.hasOwn(table, selector)) return table[selector];
   }
   return undefined;
 }

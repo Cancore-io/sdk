@@ -92,6 +92,17 @@ test('the HTLC selectors agree with the table the app maintained by hand', () =>
   expect(describeRevert('0x00000000', [abi.HTLC_ERRORS, abi.FEE_VAULT_ERRORS])).toBeUndefined();
 });
 
+test('BUG-1950 describeRevert names only a selector the table itself holds, never an inherited key', () => {
+  for (const key of ['__proto__', '__PROTO__']) {
+    expect(describeRevert(key, [abi.HTLC_ERRORS])).toBeUndefined();
+  }
+});
+
+test("BUG-1950 deploymentOf resolves the 'eth' alias as networkOf does", () => {
+  expect(deploymentOf('mainnet', 'eth')).toBe(deploymentOf('mainnet', 'ethereum'));
+  expect(deploymentOf('mainnet', 'eth')).toBeDefined();
+});
+
 test('the release identity names the contracts version and a build hash per contract in the release', () => {
   expect(CONTRACTS_RELEASE.version).toMatch(/^\d+\.\d+\.\d+/);
   expect(CONTRACTS_RELEASE.commit).toMatch(/^[0-9a-f]{40}$/);

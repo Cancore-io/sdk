@@ -307,6 +307,83 @@ describe('idb keystore', () => {
     await expect(getPersistedWallet()).rejects.toThrow('db blocked');
   });
 
+  it('BUG-1950 a block that clears within the grace period does not fail the operation and leaves no timer', async () => {
+    jest.useFakeTimers();
+    try {
+      setupMockIndexedDB();
+      const idb = (global as unknown as { indexedDB: { open: () => { onblocked?: () => void } } }).indexedDB;
+      const open = idb.open;
+      idb.open = () => {
+        const request = open();
+        void Promise.resolve().then(() => request.onblocked?.());
+        return request;
+      };
+      const reading = getPersistedWallet();
+      await jest.advanceTimersByTimeAsync(10);
+      await expect(reading).resolves.toBeNull();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('BUG-1950 an open that fails after a block leaves no grace timer behind', async () => {
+    jest.useFakeTimers();
+    try {
+      const failure = new Error('open failed');
+      const request: { error?: Error; onblocked?: () => void; onerror?: () => void } = {};
+      (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
+        void Promise.resolve().then(() => {
+          request.onblocked?.();
+          request.error = failure;
+          request.onerror?.();
+        });
+        return request;
+      };
+      await expect(getPersistedWallet()).rejects.toBe(failure);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('BUG-1950 rejects when another tab blocks the upgrade past the grace period, and closes a late connection', async () => {
+    const BLOCKED_UPGRADE_GRACE_MS = 3_000;
+    jest.useFakeTimers();
+    try {
+      const db = { close: jest.fn() };
+      const request: { result: typeof db; onblocked?: () => void; onsuccess?: () => void } = { result: db };
+      (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
+        void Promise.resolve().then(() => request.onblocked?.());
+        return request;
+      };
+      let settled = false;
+      const reading = getPersistedWallet().finally(() => {
+        settled = true;
+      });
+      const rejected = expect(reading).rejects.toThrow('IndexedDB upgrade blocked');
+      await jest.advanceTimersByTimeAsync(BLOCKED_UPGRADE_GRACE_MS - 1);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await rejected;
+
+      request.onsuccess?.();
+      expect(db.close).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('BUG-1950 an open connection yields to a newer version opened in another tab', async () => {
+    const db = setupMockIndexedDB() as ReturnType<typeof setupMockIndexedDB> & { onversionchange?: () => void };
+    await getPersistedWallet();
+    db.close.mockClear();
+
+    expect(db.onversionchange).toBeInstanceOf(Function);
+    db.onversionchange?.();
+    expect(db.close).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects with a generic message when open() errors without an Error object', async () => {
     (global as unknown as { indexedDB: { open: () => { onerror?: () => void; error?: unknown } } }).indexedDB.open =
       () => {

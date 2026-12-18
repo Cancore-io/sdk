@@ -120,9 +120,14 @@ export function waitForOrder(
     let last: Order | undefined;
 
     const unsubscribe = orderUpdates(socket, (order) => {
-      if (order.id !== id) return;
+      // The payload is the gateway's word, not checked: a null one must not throw inside the socket's emit.
+      if (typeof order !== 'object' || order === null || order.id !== id) return;
       last = order;
-      if (isTerminal(order)) settle(() => resolve(order));
+      try {
+        if (isTerminal(order)) settle(() => resolve(order));
+      } catch (err) {
+        settle(() => reject(err));
+      }
     });
 
     const timer = setTimeout(() => settle(() => reject(new OrderWaitTimeoutError(id, last))), timeoutMs);

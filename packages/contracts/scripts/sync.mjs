@@ -17,12 +17,12 @@
 // package's constants to the contract's (SDK-6).
 //
 //   EVM_CONTRACTS_DIR=../evm-contracts npm run sync
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
+import { cleanCheckoutCommit } from './checkout.mjs';
 import render from './render.cjs';
 
 const { renderAbiModule, renderErrors, renderIndex } = render;
@@ -31,24 +31,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const pkg = resolve(here, '..');
 const src = resolve(process.env.EVM_CONTRACTS_DIR ?? resolve(pkg, '../../../evm-contracts'));
 
-// CONTRACTS_RELEASE names the evm-contracts commit the data came from, read from
-// the checkout itself and nowhere else: a directory that is not the root of a git
-// checkout, or one with uncommitted changes, is refused before anything is read,
-// so the release can never be stamped with a commit its data did not come from.
-const git = (...args) => {
-  try {
-    return execFileSync('git', ['-C', src, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  } catch {
-    return null;
-  }
-};
-const top = git('rev-parse', '--show-toplevel');
-if (top === null || realpathSync(top) !== realpathSync(src)) {
-  throw new Error(`${src} is not the root of a git checkout of evm-contracts; sync from a checkout`);
-}
-const dirty = git('status', '--porcelain');
-if (dirty === null || dirty !== '') throw new Error(`${src} has uncommitted changes; sync from a clean checkout`);
-const commit = git('rev-parse', 'HEAD');
+const commit = cleanCheckoutCommit(src);
 
 const abiDir = join(src, 'abi');
 const vendorDir = join(src, 'vendor');

@@ -12,6 +12,7 @@
  * identifies what was built rather than proving what an address runs
  * (immutables alone change runtime code).
  */
+import { NETWORK_ALIASES } from './networks';
 
 export type DeploymentEnv = 'mainnet' | 'testnet' | 'devnet';
 
@@ -63,5 +64,6 @@ export const DEPLOYMENTS: Readonly<Record<DeploymentEnv, readonly EvmDeployment[
 export const PERMIT2_ADDRESS = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as const;
 
 export function deploymentOf(env: DeploymentEnv, network: string): EvmDeployment | undefined {
-  return DEPLOYMENTS[env].find((d) => d.network === network);
+  const id = NETWORK_ALIASES[network] ?? network;
+  return DEPLOYMENTS[env].find((d) => d.network === id);
 }
