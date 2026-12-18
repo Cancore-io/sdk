@@ -298,6 +298,39 @@ describe('start', () => {
     }
     expect(deps.keystore.lock).toHaveBeenCalled();
   });
+
+  it('BUG-1930: an unlock sent while stop drains never brings the key back', async () => {
+    const { deps, getState } = fakeDeps([]);
+    const create = jest.spyOn(deps, 'createEngine');
+    const config = { ...DEFAULTS, clientsGroup: undefined as never, agentSocket: join(dir, 'bot.sock'), ownerSocket: join(dir, 'owner.sock') };
+    const stop = await start(config, deps);
+    const owner = await connect(config.ownerSocket);
+    await owner.call('unlock', { passphrase: 'right' });
+    let engineStopped: (() => void) | undefined;
+    (create.mock.results[0]!.value.stop as jest.Mock).mockImplementation(() => new Promise<void>((r) => (engineStopped = r)));
+    const stopped = stop();
+    const late = owner.call('unlock', { passphrase: 'right' }).catch((e: Error) => e.message);
+    while (!engineStopped) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 20));
+    engineStopped();
+    await stopped;
+    expect(await late).toBe('connection closed');
+    await new Promise((r) => setImmediate(r));
+    expect(deps.keystore.unlock).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(getState().locked).toBe(true);
+  });
+
+  it('BUG-1930: a second stop (SIGTERM then SIGINT) is the same stop and closes the audit log once', async () => {
+    const { deps } = fakeDeps([]);
+    const config = { ...DEFAULTS, clientsGroup: undefined as never, agentSocket: join(dir, 'bot.sock'), ownerSocket: join(dir, 'owner.sock') };
+    const stop = await start(config, deps);
+    const first = stop();
+    const second = stop();
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+    expect(deps.audit.close).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('pause against an in-flight order.make', () => {
