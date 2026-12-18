@@ -6,7 +6,7 @@ import { userInfo } from 'os';
 import { createKeystore } from './keystore';
 import { openLockedAudit } from './state-lock';
 import { applyFill, auditIntact, createStateStore, rollDaily, type StateStore } from './state';
-import { fileLimits, parseLimits } from './limits';
+import { fileLimits, parseLimits, savedLimitsFault } from './limits';
 import { check, checkTake, dcaConfig, DEFAULT_ORDERS_PER_HOUR, gridConfig, ordersLastHour } from './riskgate';
 import { dcaNext } from './engine/dca';
 import { gridNext, gridRefill, gridSlots } from './engine/grid';
@@ -825,7 +825,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
         } catch (err) {
           throw new RpcFault(ERROR.INVALID_PARAMS, `invalid limits: ${(err as Error).message}`);
         }
-        await deps.limits.save(limits);
+        await deps.limits.save(limits).catch(savedLimitsFault);
         return { limits: { ...limits } };
       }
     }

@@ -2,6 +2,9 @@ import { constants } from 'fs';
 import { open, rename, rm } from 'fs/promises';
 import { dirname } from 'path';
 
+/** The new contents are in place and every reader sees them; only their survival of a power loss is unconfirmed. */
+export class ReplacedNotDurableError extends Error {}
+
 /**
  * Replaces `path` with `data` (mode 0600) through `${path}.tmp` and a rename, fsyncing the file
  * and then the directory: a power loss leaves the old or the new contents, never a torn or empty file.
@@ -20,10 +23,14 @@ export async function writeFileAtomic(path: string, data: string): Promise<void>
     await fh.close();
   }
   await rename(tmp, path);
-  const dir = await open(dirname(path), 'r');
   try {
-    await dir.sync();
-  } finally {
-    await dir.close();
+    const dir = await open(dirname(path), 'r');
+    try {
+      await dir.sync();
+    } finally {
+      await dir.close();
+    }
+  } catch (error) {
+    throw new ReplacedNotDurableError(`${path}: replaced, but its directory fsync failed`, { cause: error });
   }
 }

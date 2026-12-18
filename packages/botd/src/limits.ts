@@ -1,6 +1,8 @@
 import { constants } from 'fs';
 import { open } from 'fs/promises';
-import { writeFileAtomic } from './atomic-write';
+import { ReplacedNotDurableError, writeFileAtomic } from './atomic-write';
+import { RpcFault } from './ipc/server';
+import { ERROR } from './protocol/index';
 import { z } from 'zod';
 import { dec } from './decimal';
 import type { Limits } from './types';
@@ -60,6 +62,15 @@ export async function loadLimits(path: string): Promise<Limits> {
   } finally {
     await fh.close();
   }
+}
+
+/**
+ * A failed `limits.set` as the owner sees it. Once the rename is done the risk gate already trades on the new
+ * limits, so that failure must not read as "nothing changed": it says they apply and asks for a repeat to make them stick.
+ */
+export function savedLimitsFault(err: unknown): never {
+  if (!(err instanceof ReplacedNotDurableError)) throw err;
+  throw new RpcFault(ERROR.INTERNAL, `limits applied, but not confirmed on disk (${String(err.cause)}); set them again`, { reason: 'applied_not_durable' } as never);
 }
 
 export function fileLimits(path: string) {
