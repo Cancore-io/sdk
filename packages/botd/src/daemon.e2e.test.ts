@@ -1115,3 +1115,24 @@ describe('cancore-botd end to end: a maker order is judged on the quote amount i
     }
   });
 });
+
+describe('cancore-botd end to end: shutdown (BUG-1930)', () => {
+  let dir: string;
+  let config: BotConfig;
+  beforeAll(async () => ({ dir, config } = await botDir('botd-e2e-stop-', LIMITS)));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('BUG-1930: SIGTERM then SIGINT run one shutdown that leaves the key locked and refuses the owner socket', async () => {
+    const stop = await start(config, await depsOver(config, fakeApi()));
+    let owner;
+    try {
+      owner = await connect(config.ownerSocket);
+      await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).resolves.toEqual({ locked: false });
+    } finally {
+      await Promise.all([stop(), stop()]);
+    }
+    await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).rejects.toThrow();
+    await expect(connect(config.ownerSocket)).rejects.toThrow();
+    expect(readState(config).locked).toBe(true);
+  });
+});
