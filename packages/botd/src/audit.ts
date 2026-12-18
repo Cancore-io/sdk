@@ -128,12 +128,12 @@ export async function openAuditLog(path: string): Promise<OpenedAuditLog> {
     tornTail,
     append: (input) =>
       serial(async () => {
+        if (unrecoverable !== undefined) throw new Error('audit log: an earlier append could not be rolled back; restart the daemon', { cause: unrecoverable });
         // JSON round-trip so the hash covers exactly what is written and read back.
         const body = JSON.parse(
           JSON.stringify({ ...input, params: redact(input.params), seq, at: new Date().toISOString(), prev }),
         ) as Omit<AuditEntry, 'hash'>;
         const entry: AuditEntry = { ...body, hash: hashEntry(body) };
-        if (unrecoverable !== undefined) throw new Error('audit log: an earlier failed append could not be rolled back; reopen the log', { cause: unrecoverable });
         await appendDurably(fh, Buffer.from(`${JSON.stringify(entry)}\n`)).catch((error: unknown) => {
           if (error instanceof RollbackFailed) unrecoverable = error.cause;
           throw error;

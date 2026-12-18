@@ -240,7 +240,7 @@ describe('audit log', () => {
       jest.spyOn(proto, 'sync').mockRejectedValueOnce(enospc());
       jest.spyOn(proto, 'truncate').mockRejectedValueOnce(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }));
       await expect(log.append(entry(1))).rejects.toThrow(/could not be rolled back/);
-      await expect(log.append(entry(2))).rejects.toThrow(/reopen the log/);
+      await expect(log.append(entry(2))).rejects.toThrow(/restart the daemon/);
       expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 2 });
       const reopened = await openAuditLog(file);
       expect((await reopened.append(entry(2))).seq).toBe(2);

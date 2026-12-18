@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -97,12 +98,21 @@ describe('BUG-1945 limits file handling', () => {
     await expect(fs.stat(`${file}.tmp`)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('save does not follow a symlink planted at the tmp path', async () => {
+  it.each([
+    ['symlink', fs.symlink],
+    ['hard link', fs.link],
+  ])('save leaves the target of a %s planted at the tmp path untouched', async (_, plant) => {
     const target = path.join(dir, 'elsewhere');
     await fs.writeFile(target, 'untouched');
-    await fs.symlink(target, `${file}.tmp`);
-    await expect(fileLimits(file).save(parseLimits(good))).rejects.toMatchObject({ code: 'ELOOP' });
+    await plant(target, `${file}.tmp`);
+    await fileLimits(file).save(parseLimits(good));
     expect(await fs.readFile(target, 'utf8')).toBe('untouched');
+    expect(await loadLimits(file)).toEqual(good);
+  });
+
+  it('loadLimits refuses a FIFO without blocking on it', async () => {
+    execFileSync('mkfifo', ['-m', '600', file]);
+    await expect(loadLimits(file)).rejects.toThrow(/regular file/);
   });
 
   it('concurrent saves land whole, the last one wins', async () => {
@@ -111,4 +121,3 @@ describe('BUG-1945 limits file handling', () => {
     expect((await loadLimits(file)).maxOpenOrders).toBe(5);
   });
 });
-

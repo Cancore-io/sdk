@@ -1,5 +1,5 @@
 import { constants } from 'fs';
-import { open, rename } from 'fs/promises';
+import { open, rename, rm } from 'fs/promises';
 import { dirname } from 'path';
 import { z } from 'zod';
 import { dec } from './decimal';
@@ -48,7 +48,8 @@ export function emptyLimits(): Limits {
  */
 export async function loadLimits(path: string): Promise<Limits> {
   // One descriptor for the checks and the read, and no symlink: the file vetted is the file parsed.
-  const fh = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // O_NONBLOCK so a FIFO put in its place is refused below instead of hanging every trade.
+  const fh = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = await fh.stat();
     if (!st.isFile()) throw new Error(`${path}: not a regular file`);
@@ -64,9 +65,10 @@ export async function loadLimits(path: string): Promise<Limits> {
 /** Atomic replace (tmp + rename, file and directory fsynced): a power loss leaves the old or the new limits, never an empty file. */
 async function writeLimits(path: string, limits: Limits): Promise<void> {
   const tmp = `${path}.tmp`;
-  const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+  // A fresh inode: a leftover tmp may be a symlink or a hard link into some other file.
+  await rm(tmp, { force: true });
+  const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    await fh.chmod(0o600); // a leftover tmp keeps its old mode through O_CREAT
     await fh.writeFile(JSON.stringify(limits, null, 2));
     await fh.sync();
   } finally {
