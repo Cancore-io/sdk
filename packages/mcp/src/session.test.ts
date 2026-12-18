@@ -575,6 +575,7 @@ describe('the consent link (BUG-1618)', () => {
     ['a protocol-relative host', '//evil.example/wallet/authorize'],
     ['a user name on the wallet host', 'https://owner@app-dev.cancore.app/wallet/authorize'],
     ['a password on the wallet host', 'https://:secret@app-dev.cancore.app/wallet/authorize'],
+    ['BUG-1931 a blob: link that borrows the wallet origin', 'blob:https://app-dev.cancore.app/wallet/authorize'],
   ])('%s is refused: not opened, not shown, not polled', async (_case, verificationUri) => {
     const { result, opened, calls } = connect(verificationUri);
 
@@ -598,7 +599,40 @@ describe('the consent link (BUG-1618)', () => {
   test('a CANCORE_APP_URL that is not a URL refuses instead of opening a guess', async () => {
     const { result, opened } = connect('/wallet/authorize?code=ABCD-EFGH', 'app-dev.cancore.app');
 
-    expect((await result).error).toMatch(/is not on app-dev\.cancore\.app/);
+    expect((await result).error).toMatch(/CANCORE_APP_URL app-dev\.cancore\.app is not an http\(s\) URL/);
+    expect(opened).toEqual([]);
+  });
+
+  // A host:port without a scheme parses with the opaque origin 'null', the same origin as any file: link.
+  test.each([
+    ['localhost:3000', 'file:///C:/Windows/System32/calc.exe'],
+    ['app-dev.cancore.app:443', 'smb://evil.example/share/payload.exe'],
+    ['localhost:3000', 'ms-msdt:/id'],
+    ['file:///home/owner/wallet', 'file:///home/owner/.ssh/id_ed25519'],
+  ])('BUG-1931 wallet URL %s without a web scheme refuses %s before asking the gateway: nothing opened or shown', async (appBaseUrl, verificationUri) => {
+    const { result, opened, calls } = connect(verificationUri, appBaseUrl);
+
+    const out = await result;
+
+    expect(out.error).toBe(
+      `CANCORE_APP_URL ${appBaseUrl} is not an http(s) URL — write it with its scheme (e.g. https://app-dev.cancore.app, or http://localhost:3000 for a local wallet)`,
+    );
+    expect(out).not.toHaveProperty('page');
+    expect(opened).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  test.each(['http://localhost:3000', 'HTTP://LOCALHOST:3000/'])('BUG-1931 a local wallet at %s still opens its consent page', async (appBaseUrl) => {
+    const { result, opened } = connect('/wallet/authorize?code=ABCD-EFGH', appBaseUrl);
+
+    expect((await result).page).toBe('http://localhost:3000/wallet/authorize?code=ABCD-EFGH');
+    expect(opened).toEqual(['http://localhost:3000/wallet/authorize?code=ABCD-EFGH']);
+  });
+
+  test('BUG-1931 a file: link is refused on a web wallet URL too', async () => {
+    const { result, opened } = connect('file:///C:/Windows/System32/calc.exe');
+
+    expect((await result).error).toMatch(/is not on https:\/\/app-dev\.cancore\.app/);
     expect(opened).toEqual([]);
   });
 });

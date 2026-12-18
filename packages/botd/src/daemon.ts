@@ -687,25 +687,39 @@ export function createDispatcher(deps: Deps): Dispatcher {
         return { order: { orderId, base: params.base, quote: params.quote, side: params.side, amount: params.amount, price: params.price, filled: '0', status: 'open', createdAt: new Date(deps.now()).toISOString() } };
       }
       case 'order.take': {
-        const params = p as Params<'order.take'>;
+        const { orderId } = p as Params<'order.take'>;
         const e = needEngine();
-        const wasBooked = booked(state, params.orderId);
-        const result = await e.take(params);
-        // On the book until it settles: it counts against open orders and the worst-case position.
-        // Booked in the same write that re-checks pause: a pause that landed since the gate drops the
-        // queued take (as make's adoptOrCancel does); one already in flight is a trade and is booked.
         const view = taken!;
-        let dropped: { paused: boolean } | undefined;
-        await mutate((s) => {
-          if ((s.paused || engine !== e) && e.untake(params.orderId)) return (dropped = { paused: s.paused }), s;
-          if (booked(s, params.orderId)) return s;
-          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): booking it again would hold
-          // a slot no queued take fills, unless its accept is already out.
-          if (wasBooked && (e.untake(params.orderId) || !e.mayBeTrade(params.orderId))) return (dropped = { paused: s.paused }), s;
-          takenWith.set(params.orderId, e);
-          return { ...s, openOrders: [...s.openOrders, { orderId: params.orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
+        const unbook = (s: BotState): BotState => ({ ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId) });
+        // On the book until it settles (open orders, worst-case position). BUG-1927: booked on disk before the take is queued,
+        // as make writes its intent first: a failed write or a crash leaves no accept off the book, a fast settle finds it.
+        let [added, droppedSince] = [false, false];
+        await unlessPaused((s) => {
+          if (booked(s, orderId)) return s;
+          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): no queued take fills a new slot.
+          if (booked(state, orderId)) return (droppedSince = true), s;
+          added = true;
+          return { ...s, openOrders: [...s.openOrders, { orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
         });
-        if (dropped) throw takeCalledOff(engine !== e, dropped.paused);
+        if (droppedSince) throw takeCalledOff(engine !== e, false);
+        // A lock while that write waited: nothing is queued yet.
+        if (engine !== e) {
+          if (added) await mutate(unbook);
+          throw takeCalledOff(true, false);
+        }
+        // Only the take that booked it vouches for it: an earlier booking's accept may have gone out through a loop that is gone.
+        if (added) takenWith.set(orderId, e);
+        const result = await e.take(p as Params<'order.take'>).catch(async (err: unknown) => {
+          if (added) e.untake(orderId);
+          if (added && !e.mayBeTrade(orderId)) await mutate(unbook);
+          throw err;
+        });
+        // Still booked: a pause or lock since calls it off only if it is proven dequeued (serve forgets a settled order, so
+        // !mayBeTrade proves nothing then). Unbooked since by a pause or release: called off unless an accept is out.
+        const calledOffIn = (s: BotState) => s.settledOrders?.[orderId] === undefined && (booked(s, orderId) ? (s.paused || engine !== e) && e.untake(orderId) : e.untake(orderId) || !e.mayBeTrade(orderId));
+        let calledOff: { paused: boolean } | undefined;
+        await mutate((s) => (calledOffIn(s) ? ((calledOff = { paused: s.paused }), added ? unbook(s) : s) : s));
+        if (calledOff) throw takeCalledOff(engine !== e, calledOff.paused);
         return result;
       }
       case 'strategy.start': {
@@ -729,12 +743,23 @@ export function createDispatcher(deps: Deps): Dispatcher {
         // Runs inside the key queue (see run): a concurrent unlock sees the engine, a lock waits and then wins.
         // Already unlocked: a second engine would run beside the first with a destroyed signer.
         if (engine) return { locked: false };
-        signer = await deps.keystore.unlock((p as Params<'unlock'>).passphrase).catch(() => {
+        const nextSigner = await deps.keystore.unlock((p as Params<'unlock'>).passphrase).catch(() => {
           throw new RpcFault(ERROR.LOCKED, 'unlock failed');
         });
-        engine = deps.createEngine(signer, hooks);
+        let nextEngine: Engine;
+        let partyKnown = false;
+        try {
+          nextEngine = deps.createEngine(nextSigner, hooks);
+          await mutate((s) => ((partyKnown = Boolean(s.partyId)), { ...s, locked: false }));
+        } catch (err) {
+          // Nothing started yet: a failed unlock must not leave the decrypted key in memory or an engine that gates would trade through.
+          nextSigner.destroy();
+          deps.keystore.lock();
+          throw err;
+        }
+        signer = nextSigner;
+        engine = nextEngine;
         unlocks++;
-        await mutate((s) => ({ ...s, locked: false }));
         engine.start();
         // In the background: a slow API must not time the unlock out after the key is already loaded.
         const unlocked = engine;
@@ -743,7 +768,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
         later(() => reconcile(unlocked));
         // First unlock of an account registered elsewhere (the web app): onboard it and learn its party.
         // A key with no account (none made in My bots) fails here quietly and is logged; `register` says why.
-        if (!(await deps.state.load()).partyId) {
+        if (!partyKnown) {
           const e = engine;
           later(async () => {
             const partyId = await e.onboard().catch(() => undefined);
@@ -852,26 +877,29 @@ export function createDispatcher(deps: Deps): Dispatcher {
     const relocked = async () => {
       if (engine !== e) await deny(ERROR.LOCKED, 'locked');
     };
+    // A paused daemon answers at once, without the network; the check that counts is the one after the fetches.
+    if ((await deps.state.load()).paused) await deny(ERROR.PAUSED, 'paused');
+    // Every network read comes first: the clock, the state and the limits the decision uses are read after the last
+    // slow await, so a limits.set or a settle that lands while a price or the order is fetched is not missed.
+    const [referencePrices, usdPrices, info] = await Promise.all([
+      // Fresh prices for every decision: an unreachable price feed leaves none, and the gate then refuses.
+      e!.referencePrices().catch(() => ({})),
+      // Never from disk: a stale or edited state file must not value an order.
+      e!.usdPrices().catch(() => ({})),
+      request.method === 'order.take' ? e!.order((request.params as Params<'order.take'>).orderId).catch(() => undefined) : undefined,
+    ]);
+    await relocked();
     const now = deps.now();
     const [loaded, stored] = await Promise.all([deps.state.load(), deps.limits.load()]);
     const limits: Limits = { ...stored, ordersPerHour: deps.ordersPerHour ?? DEFAULT_ORDERS_PER_HOUR };
     await relocked();
     if (loaded.paused) await deny(ERROR.PAUSED, 'paused');
-    // Fresh prices for every decision: an unreachable price feed leaves none, and the gate then refuses.
-    const [referencePrices, usdPrices] = await Promise.all([
-      e!.referencePrices().catch(() => ({})),
-      // Never from disk: a stale or edited state file must not value an order.
-      e!.usdPrices().catch(() => ({})),
-    ]);
-    await relocked();
     // An unconfirmed intent may be an order on the book: it counts as one.
     const intents = (loaded.intents ?? []).map(({ key, at: _at, ...o }) => ({ ...o, orderId: `${INTENT_ORDER_PREFIX}${key}` }));
     const state: BotState = { ...rollDaily(loaded, now), referencePrices, usdPrices, openOrders: [...loaded.openOrders, ...intents] };
     let decision: Decision;
     if (request.method === 'order.take') {
       const params = request.params as Params<'order.take'>;
-      const info = await e!.order(params.orderId).catch(() => undefined);
-      await relocked();
       // The order's amounts are the API's: one that does not parse is a refusal, never an unaudited throw.
       let whole = false;
       try {
@@ -946,7 +974,7 @@ export async function defaultDeps(config: BotConfig, engine: Partial<Pick<Engine
   };
 }
 
-/** Opens both sockets; resolves with a stop function that locks and closes them. */
+/** Opens both sockets; resolves with a stop function that closes them and locks; calling it again returns the same stop. */
 export async function start(config: BotConfig, deps: Deps): Promise<() => Promise<void>> {
   const dispatcher = createDispatcher(deps);
   const servers: IpcServer[] = [];
@@ -965,11 +993,14 @@ export async function start(config: BotConfig, deps: Deps): Promise<() => Promis
     finally { await deps.audit.close(); }
     throw error;
   }
-  return async () => {
-    await dispatcher.lock().catch(() => undefined);
-    await Promise.all(servers.map((s) => s.close()));
-    await deps.audit.close();
-  };
+  let stopping: Promise<void> | undefined;
+  // Sockets close before the lock: an unlock that could still arrive would queue behind it and bring the key back.
+  return () =>
+    (stopping ??= (async () => {
+      await Promise.all(servers.map((s) => s.close()));
+      await dispatcher.lock().catch(() => undefined);
+      await deps.audit.close();
+    })());
 }
 
 /** cancore-botd [--config <path>] [--dev]. Resolves with the exit code once SIGTERM/SIGINT has shut it down. */
