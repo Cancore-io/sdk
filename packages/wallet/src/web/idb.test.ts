@@ -307,16 +307,24 @@ describe('idb keystore', () => {
     await expect(getPersistedWallet()).rejects.toThrow('db blocked');
   });
 
-  it('BUG-1950 a block that clears within the grace period does not fail the operation', async () => {
-    setupMockIndexedDB();
-    const idb = (global as unknown as { indexedDB: { open: () => { onblocked?: () => void } } }).indexedDB;
-    const open = idb.open;
-    idb.open = () => {
-      const request = open();
-      queueMicrotask(() => request.onblocked?.());
-      return request;
-    };
-    await expect(getPersistedWallet()).resolves.toBeNull();
+  it('BUG-1950 a block that clears within the grace period does not fail the operation and leaves no timer', async () => {
+    jest.useFakeTimers();
+    try {
+      setupMockIndexedDB();
+      const idb = (global as unknown as { indexedDB: { open: () => { onblocked?: () => void } } }).indexedDB;
+      const open = idb.open;
+      idb.open = () => {
+        const request = open();
+        queueMicrotask(() => request.onblocked?.());
+        return request;
+      };
+      const reading = getPersistedWallet();
+      await jest.advanceTimersByTimeAsync(10);
+      await expect(reading).resolves.toBeNull();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('BUG-1950 rejects when another tab blocks the upgrade past the grace period, and closes a late connection', async () => {
@@ -329,12 +337,15 @@ describe('idb keystore', () => {
         queueMicrotask(() => request.onblocked?.());
         return request;
       };
-      const reading = expect(getPersistedWallet()).rejects.toThrow('IndexedDB upgrade blocked');
-      await Promise.resolve();
-      jest.advanceTimersByTime(BLOCKED_UPGRADE_GRACE_MS - 1);
-      expect(db.close).not.toHaveBeenCalled();
-      jest.advanceTimersByTime(1);
-      await reading;
+      let settled = false;
+      const reading = getPersistedWallet().finally(() => {
+        settled = true;
+      });
+      const rejected = expect(reading).rejects.toThrow('IndexedDB upgrade blocked');
+      await jest.advanceTimersByTimeAsync(BLOCKED_UPGRADE_GRACE_MS - 1);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await rejected;
 
       request.onsuccess?.();
       expect(db.close).toHaveBeenCalledTimes(1);

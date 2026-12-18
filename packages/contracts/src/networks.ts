@@ -77,8 +77,7 @@ export const NETWORKS: Readonly<Record<string, Network>> = {
 export const NETWORK_ALIASES: Readonly<Record<string, string>> = { eth: 'ethereum' };
 
 export function networkOf(id: string): Network | undefined {
-  const key = NETWORK_ALIASES[id] ?? id;
-  return Object.hasOwn(NETWORKS, key) ? NETWORKS[key] : undefined;
+  return NETWORKS[NETWORK_ALIASES[id] ?? id];
 }
 
 export function networkKindOf(id: string): NetworkKind | undefined {

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -41,9 +41,24 @@ test('a checkout with uncommitted changes is refused', () => {
 });
 
 describe('BUG-1950 sync-typed-data.mjs refuses what sync.mjs refuses', () => {
-  const typedScript = join(__dirname, '..', 'scripts', 'sync-typed-data.mjs');
-  const syncTyped = (dir: string) =>
-    spawnSync(process.execPath, [typedScript], { env: { ...process.env, EVM_CONTRACTS_DIR: dir }, encoding: 'utf8' });
+  // A copy of the package, so a refusal that regresses writes into scratch, never into this package.
+  const syncTyped = (dir: string) => {
+    const pkg = `${scratch}-pkg`;
+    for (const file of ['sync-typed-data.mjs', 'checkout.mjs', 'render.cjs']) {
+      cpSync(join(__dirname, '..', 'scripts', file), join(pkg, 'scripts', file));
+    }
+    cpSync(join(__dirname, '..', 'spec', 'typed-data'), join(pkg, 'spec', 'typed-data'), { recursive: true });
+    mkdirSync(join(pkg, 'src', 'generated'), { recursive: true });
+    symlinkSync(join(__dirname, '..', 'node_modules'), join(pkg, 'node_modules'));
+    try {
+      return spawnSync(process.execPath, [join(pkg, 'scripts', 'sync-typed-data.mjs')], {
+        env: { ...process.env, EVM_CONTRACTS_DIR: dir },
+        encoding: 'utf8',
+      });
+    } finally {
+      rmSync(pkg, { recursive: true, force: true });
+    }
+  };
   const git = (...args: string[]) =>
     expect(spawnSync('git', ['-C', scratch, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args]).status).toBe(0);
 

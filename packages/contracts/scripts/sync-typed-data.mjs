@@ -27,12 +27,12 @@ if (files.length === 0) throw new Error(`no typed-data schemas under ${src}`);
 // under spec/ and fail generated.test.ts later. Removing one is a decision.
 const orphans = existsSync(spec) ? readdirSync(spec).filter((f) => f.endsWith('.json') && !files.includes(f)) : [];
 if (orphans.length > 0) throw new Error(`spec/typed-data has snapshots the source no longer has: ${orphans.join(', ')}`);
-mkdirSync(join(pkg, 'spec', 'typed-data'), { recursive: true });
+mkdirSync(spec, { recursive: true });
 
 const entries = [];
 for (const file of files) {
   const schema = JSON.parse(readFileSync(join(src, file), 'utf8'));
-  copyFileSync(join(src, file), join(pkg, 'spec', 'typed-data', file)); // byte-identical by construction
+  copyFileSync(join(src, file), join(spec, file)); // byte-identical by construction
   entries.push([file, schema]);
 }
 writeFileSync(
