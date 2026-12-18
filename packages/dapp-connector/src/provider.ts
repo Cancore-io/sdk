@@ -141,6 +141,8 @@ export class CancoreProvider implements Cip0103Provider {
       // `close()` or `disconnect` may land after the grant arrived but before this resumes: it cancelled this `connect` too.
       if (epoch !== this.connectEpoch) throw ceremonyCancelled();
       this.session ??= session;
+      // Held until now, not dropped as the grant settles: a `connect` in between would find neither and open a second window.
+      if (this.ceremony === ceremony) this.ceremony = null;
     }
     // Before the RPC, never after: `connect` answers on the stream
     // (`statusChanged` + `connected`), and a stream opened afterwards has
@@ -220,8 +222,9 @@ export class CancoreProvider implements Cip0103Provider {
       : Promise.reject(rpcError(RpcCode.DISCONNECTED, 'Connecting needs a browser window for the consent screen'));
     const ceremony: Ceremony = {
       cancel,
-      grant: grant.finally(() => {
+      grant: grant.catch((error: unknown) => {
         if (this.ceremony === ceremony) this.ceremony = null;
+        throw error;
       }),
     };
     return ceremony;

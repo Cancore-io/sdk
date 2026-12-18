@@ -931,6 +931,32 @@ describe('BUG-1942: CancoreProvider keeps one retry timer and one consent ceremo
     expect(win.listeners.size).toBe(0);
   });
 
+  it.each([1, 2, 3, 4, 5])(
+    'BUG-1942: a connect %i microtask(s) after the grant arrived joins the finished ceremony',
+    async (ticks) => {
+      const win = heldConsentWindow();
+      const { fetchImpl, calls } = transport(() => ({ body: { result: { ticket: 't' } } }));
+      const provider = new CancoreProvider({
+        host: 'https://app-dev.cancore.app',
+        fetchImpl,
+        openStream: () => fakeStream(),
+        win,
+      });
+
+      const first = provider.request({ method: 'connect' });
+      win.grant('cs_fresh');
+      const second = (async () => {
+        for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+        return provider.request({ method: 'connect' });
+      })();
+      await Promise.all([first, second]);
+
+      expect(win.open).toHaveBeenCalledTimes(1);
+      expect(win.listeners.size).toBe(0);
+      expect(calls.every((call) => call.init.headers.Authorization === 'Bearer cs_fresh')).toBe(true);
+    },
+  );
+
   it('BUG-1942: close during the ceremony ends it: popup closed, listener gone, no connect sent', async () => {
     jest.useFakeTimers();
     const win = heldConsentWindow();
