@@ -1140,16 +1140,38 @@ describe('BUG-1915: Executor after stop()', () => {
   };
   const sentAnything = (w: Awaited<ReturnType<typeof world>>) => [...w.dst.mempool.values(), ...w.dst.minedTransactions.values()].map((t) => ({ hash: t.hash, to: t.to }));
 
+  test('BUG-1915 stop during fee lookup prevents signing', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const driver = executor.driver(DST)!;
+    const fees = driver.marketFees.bind(driver);
+    jest.spyOn(driver, 'marketFees').mockImplementationOnce(async () => {
+      executor.stop();
+      return fees();
+    });
+    const sign = jest.spyOn(fillSigner, 'signTransaction');
+    try {
+      await executor.deliver(w.orderHash, 0);
+      expect(driver.marketFees).toHaveBeenCalled();
+      expect(sign).not.toHaveBeenCalled();
+      expect(w.fills()).toHaveLength(0);
+    } finally {
+      sign.mockRestore();
+    }
+  });
+
   test('BUG-1915 stop() while the nonce is taken: the fill is neither signed nor broadcast, it stays pending and its claim is released', async () => {
     const w = await world();
     const nonce = holdRpc(w, 'eth_getTransactionCount');
     const executor = w.executor();
+    const fees = jest.spyOn(executor.driver(DST)!, 'marketFees');
     const delivering = executor.deliver(w.orderHash, 0);
     await flush();
     expect(nonce.held).toBe(true);
     executor.stop();
     nonce.release();
     expect(await delivering).toMatchObject({ status: 'waiting' });
+    expect(fees).not.toHaveBeenCalled();
     await w.tick(5_000);
     expect(sentAnything(w)).toEqual([]);
     expect(w.stages('fill.sent')).toEqual([]);

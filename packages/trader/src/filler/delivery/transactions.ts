@@ -194,7 +194,9 @@ export class TransactionDriver {
   async withNonce<T>(use: (lease: NonceLease) => Promise<T>): Promise<T> {
     const turn = await this.nextTurn();
     try {
-      return await use(this.holdTurn(turn, await this.acquire()));
+      const lease = this.holdTurn(turn, await this.acquire());
+      this.refuseHalted();
+      return await use(lease);
     } finally {
       this.endTurn(turn);
     }

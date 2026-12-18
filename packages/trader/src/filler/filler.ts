@@ -548,9 +548,10 @@ export function createFiller(config: FillerConfig): Filler {
   );
   protocol.attach(session, rest);
   // The party's operations ride the same REST login and message key as the session.
+  let stopped = false;
   const canton = config.canton
     ? new CantonOperations({
-        rest, seal, nextId, signer: config.canton.partySigner, participantUid: config.canton.participantUid, clock, logger,
+        stopped: () => stopped, rest, seal, nextId, signer: config.canton.partySigner, participantUid: config.canton.participantUid, clock, logger,
         ...(config.canton.registries ? { registries: config.canton.registries } : {}),
       })
     : undefined;
@@ -579,7 +580,6 @@ export function createFiller(config: FillerConfig): Filler {
   let reconfirmHook: ReconfirmHook | undefined;
   let ticketHook: TicketOfferHook | undefined;
   let starting: Promise<void> | undefined;
-  let stopped = false;
   // Tickets, delivery and settlement schedule on this clock, so stop() leaves none of their timers behind.
   const timers = stoppableClock(clock);
   new QuoteDesk({

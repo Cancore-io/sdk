@@ -93,6 +93,8 @@ export type SubmittedOf<K extends CantonOp> = Extract<CantonSubmitted, { op: K }
 export type CantonOpCheck<K extends CantonOp> = (prepared: PreparedOf<K>, transactions: readonly CantonTransaction[]) => void | Promise<void>;
 
 export interface CantonOperationsOptions {
+  /** Direct filler.canton calls have no delivery or settlement hooks. */
+  stopped?: () => boolean;
   rest: Pick<GatewayRest, 'postCanton' | 'getCantonParty' | 'listCantonHoldings' | 'listCantonDeliveryOrders' | 'getCantonIntent' | 'getCantonRecipientReadiness'>;
   /** Seals every filler → filler-gateway message with the message key. */
   seal: Sealer;
@@ -202,12 +204,13 @@ export class CantonOperations {
    */
   async run<K extends CantonOp>(op: K, params: CantonOpParams[K], check: CantonOpCheck<K>, hooks: RunHooks = {}): Promise<SubmittedOf<K>> {
     const { clock, logger } = this.options;
+    const halted = () => this.options.stopped?.() === true || hooks.halted?.() === true;
     const refuseHalted = () => {
-      if (hooks.halted?.()) throw new FillerStoppedError(`${op}: stopped, nothing is submitted`);
+      if (halted()) throw new FillerStoppedError(`${op}: stopped, nothing is submitted`);
     };
     refuseHalted();
     const request = await this.options.seal<CantonPrepare>({ type: 'canton.prepare', id: this.options.nextId(), op, params } as Unsealed<CantonPrepare>);
-    const prepared = (await this.options.rest.postCanton('prepare', request, hooks.halted)).frame as unknown as PreparedOf<K>;
+    const prepared = (await this.options.rest.postCanton('prepare', request, halted)).frame as unknown as PreparedOf<K>;
     const operationId = prepared.operationId;
     const refuse = (detail: string): never => {
       throw new CantonRefusal('-', `${op}: ${detail}`);
@@ -247,11 +250,11 @@ export class CantonOperations {
     }
     logger.info('canton: signed', { op, operationId, legs: prepared.legs.length });
     refuseHalted();
-    if (!hooks.onSigned) return this.submit(op, operationId, signatures, hooks.halted);
+    if (!hooks.onSigned) return this.submit(op, operationId, signatures, halted);
     // From here a submit may reach the ledger: whatever fails after this point leaves the outcome unknown.
     await hooks.onSigned(operationId);
     try {
-      return await this.submit(op, operationId, signatures, hooks.halted);
+      return await this.submit(op, operationId, signatures, halted);
     } catch (error) {
       throw unknownUnlessStopped(op, operationId, error);
     }
