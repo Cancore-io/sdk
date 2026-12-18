@@ -264,6 +264,35 @@ describe('BUG-1927 order.take books its reservation on disk before the take is q
     expect(r.audit().some((e) => e.reason === 'unbooked_fill')).toBe(false);
   });
 
+  it('BUG-1927 a pause that lands after the swap settled but before its fill is written keeps the booking: the fill is booked once, with no unbooked_fill', async () => {
+    open('settled');
+    let releaseTake!: () => void;
+    r.engine.takeHold = new Promise((res) => (releaseTake = res));
+    const started = new Promise<void>((res) => (r.engine.onTakeStart = res));
+    const pending = take('settled');
+    await started;
+    // serve has finished the swap and forgotten the order: it can neither dequeue it nor vouch for its accept.
+    r.engine.untake = (id) => (r.engine.untaken.push(id), false);
+    r.engine.mayBeTrade = () => false;
+    let pricesAsked!: () => void;
+    const asked = new Promise<void>((res) => (pricesAsked = res));
+    let releasePrices!: () => void;
+    const prices = new Promise<void>((res) => (releasePrices = res));
+    const usdPrices = r.engine.usdPrices;
+    r.engine.usdPrices = async () => (pricesAsked(), await prices, usdPrices());
+    r.hooks().onSettled('settled');
+    await asked;
+    await r.dispatcher.handle(req('pause', { reason: 'owner stop' }), owner);
+    releaseTake();
+    expect(await pending).toBe('ok');
+    expect(bookedIds()).toEqual(['settled']);
+    releasePrices();
+    while (!r.state().fills?.length) await new Promise((res) => setImmediate(res));
+    expect(r.state()).toMatchObject({ paused: true, pauseReason: 'owner stop', openOrders: [] });
+    expect(r.state().fills).toEqual([expect.objectContaining({ instrument: 'CC', amount: '10' })]);
+    expect(r.audit().some((e) => e.reason === 'unbooked_fill')).toBe(false);
+  });
+
   it('BUG-1927 a lock that lands while the booking is written undoes it, and nothing is queued', async () => {
     open('slow');
     let queued = false;
