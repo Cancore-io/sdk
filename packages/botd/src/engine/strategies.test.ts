@@ -389,6 +389,30 @@ describe('lock during a tick', () => {
   });
 });
 
+describe('BUG-1946 a DCA order cancelled because a lock landed during its make', () => {
+  it.each([1, 2])('is placed again right after unlock (maxOrders %i): the cancel gives its seq back', async (maxOrders) => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', { kind: 'dca', base: 'CC', quote: 'USDCx', config: { side: 'buy', amountPerOrder: '10', intervalSeconds: 600, maxOrders } }, false);
+    let release!: (v: { orderId: string }) => void;
+    w.crash.slow = new Promise((r) => (release = r));
+    const ticking = w.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    const locking = w.call('lock', {}, true);
+    release({ orderId: 'late' });
+    await ticking;
+    await locking;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(w.cancelled).toEqual(['late']);
+    expect(strategyOf(w).placed).toEqual([]);
+    w.crash.slow = undefined;
+    await w.unlock();
+    await w.tick();
+    expect(w.made).toHaveLength(1);
+    expect(strategyOf(w)).toMatchObject({ status: 'running', placed: [expect.any(Number)] });
+  });
+});
+
 describe('dca', () => {
   const dca = { kind: 'dca', base: 'CC', quote: 'USDCx', config: { side: 'buy', amountPerOrder: '10', intervalSeconds: 600, maxOrders: 3 } };
 

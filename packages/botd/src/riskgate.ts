@@ -33,6 +33,12 @@ const exactNotional = (leg: Leg) => leg.quoteAmount === undefined ? leg.amount *
 const abs = (v: bigint) => (v < 0n ? -v : v);
 const capOf = (m: Record<string, string>, k: string) => (Object.hasOwn(m, k) ? dec(m[k]!) : undefined);
 
+/** Every order that may be on the book: open orders and unconfirmed intents, each once, even when the caller already merged its intents in as `${INTENT_ORDER_PREFIX}<key>`. */
+const reservedOrders = (state: BotState) => {
+  const ids = new Set(state.openOrders.map((o) => o.orderId));
+  return [...state.openOrders, ...(state.intents ?? []).filter((i) => !ids.has(`${INTENT_ORDER_PREFIX}${i.key}`))];
+};
+
 /** Checks a batch of orders placed now, together, against every trade limit. */
 function checkLegs(legs: Leg[], state: BotState, limits: Limits, now: number): Decision {
   if (state.locked) return deny('locked');
@@ -72,7 +78,8 @@ function checkLegs(legs: Leg[], state: BotState, limits: Limits, now: number): D
   let daily = Object.hasOwn(state.dailyVolume, base) ? dec(state.dailyVolume[base]!) : 0n;
   const pos = Object.hasOwn(state.positions, base) ? dec(state.positions[base]!) : 0n;
   let [openBuys, openSells] = [0n, 0n];
-  for (const o of state.openOrders) {
+  const reserved = reservedOrders(state);
+  for (const o of reserved) {
     if (o.pair.split('/')[0] !== base) continue;
     daily += dec(o.amount);
     if (o.side === 'buy') openBuys += dec(o.amount);
@@ -82,7 +89,7 @@ function checkLegs(legs: Leg[], state: BotState, limits: Limits, now: number): D
   // Only the side the new legs add to is checked: a sell never makes the long worst case worse.
   if (maxPos === undefined || (buys > 0n && pos + openBuys + buys > maxPos) || (sells > 0n && pos - openSells - sells < -maxPos)) return deny('position_exceeded');
 
-  if (state.openOrders.length + legs.length > limits.maxOpenOrders) return deny('open_orders_exceeded');
+  if (reserved.length + legs.length > limits.maxOpenOrders) return deny('open_orders_exceeded');
   return checkUsd(legs, state, limits, now);
 }
 
@@ -117,10 +124,7 @@ function checkUsd(legs: Leg[], state: BotState, limits: Limits, now: number): De
     if (f.usdValue === undefined) return deny('usd_daily_exceeded');
     day += dec(f.usdValue);
   }
-  // The daemon may already have merged intents into openOrders as `${INTENT_ORDER_PREFIX}<key>`: count each once.
-  const ids = new Set(state.openOrders.map((o) => o.orderId));
-  const reserved = [...state.openOrders, ...(state.intents ?? []).filter((i) => !ids.has(`${INTENT_ORDER_PREFIX}${i.key}`))];
-  for (const o of reserved) day += usd(o.pair.split('/')[0]!, dec(o.amount));
+  for (const o of reservedOrders(state)) day += usd(o.pair.split('/')[0]!, dec(o.amount));
   if (missing) return deny('usd_price_missing');
   return day > dec(limits.perDayUsd) ? deny('usd_daily_exceeded') : ALLOW;
 }
