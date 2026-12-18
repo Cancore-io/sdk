@@ -152,8 +152,8 @@ export class CantonDelivery {
         amountOut: offer.amountOut,
       }, { onSigned, halted: () => this.stopped });
     } catch (error) {
-      // Stopped before the submit: nothing reached the ledger, the attempt is free for the next start.
-      if (error instanceof FillerStoppedError) return this.release(orderHash, attempt).then(() => ({ status: 'waiting', detail: 'delivery stopped' }));
+      // Stopped before the first submit: nothing reached the ledger, the attempt is free for the next start, not signed by this try.
+      if (error instanceof FillerStoppedError) return this.release(orderHash, attempt, signedBefore ? undefined : sentAtMs).then(() => ({ status: 'waiting', detail: 'delivery stopped' }));
       return this.failed(ticket, error, signedNow || signedBefore, validUntilMs, again);
     }
 
@@ -295,11 +295,14 @@ export class CantonDelivery {
     });
   }
 
-  private async release(orderHash: Hex, attempt: number): Promise<void> {
+  /** Frees this replica's claim; `unsentAtMs` is the `sentAtMs` this try wrote but never submitted under, dropped so the next try is not taken as signed. */
+  private async release(orderHash: Hex, attempt: number, unsentAtMs?: number): Promise<void> {
     const { store, instanceId } = this.options;
     await store.withOrder(orderHash, async (tx) => {
       const fill = await tx.getFill(attempt);
-      if (fill?.state === 'pending' && fill.owner === instanceId) await tx.putFill({ ...fill, leaseUntilMs: 0, updatedAtMs: await store.now() });
+      if (fill?.state !== 'pending' || fill.owner !== instanceId) return;
+      const { sentAtMs, ...unsent } = fill;
+      await tx.putFill({ ...(sentAtMs !== undefined && sentAtMs === unsentAtMs ? unsent : fill), leaseUntilMs: 0, updatedAtMs: await store.now() });
     });
   }
 

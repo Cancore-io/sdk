@@ -15,7 +15,7 @@ import {
 import { allocation, NODE_KEY, NODE_PRIVATE_KEY, OTHER_KEY, PARTICIPANT, party, topologyLeg, transactionLeg } from './fixtures';
 import type { CantonTransferFactory } from './factories';
 import { CantonRefusal } from './legs';
-import { CantonSubmitUnknown, type CantonPartySigner, createCantonOperations, signatureHex } from './operations';
+import { type CantonPartySigner, createCantonOperations, signatureHex } from './operations';
 import type { DamlTransaction_Node, Value } from '@canton-network/core-ledger-proto';
 
 const GATEWAY_KEY: Hex = '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a';
@@ -42,7 +42,7 @@ const gatewayError = (gateway: TestGatewaySigner, code: string, message: string)
   gateway.frame({ type: 'error', id: `g-${code}`, fillerId: FILLER, code, message } as never);
 
 /** A filler-gateway with the Canton routes; `prepared(body)` and `submitted(body)` shape the answers. */
-function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; submit?: (gateway: TestGatewaySigner) => FakeRoute; registries?: Record<string, readonly CantonTransferFactory[]> }) {
+function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; submit?: (gateway: TestGatewaySigner) => FakeRoute; registries?: Record<string, readonly CantonTransferFactory[]>; onSeal?: () => void }) {
   const clock = new FakeClock();
   const gateway = createTestGatewaySigner(GATEWAY_KEY, clock);
   const login = createFakeGatewayLogin(gateway, { fillerId: FILLER, clock });
@@ -68,7 +68,7 @@ function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; su
     gatewayUrl: 'wss://filler-gateway.example/v1',
     fillerId: FILLER,
     gatewaySigner: gateway.address,
-    messageSigner,
+    messageSigner: { address: messageSigner.address, signTypedData: async (input) => (answer.onSeal?.(), messageSigner.signTypedData(input)) },
     partySigner: signer,
     participantUid: PARTICIPANT,
     fetch: http.fetch,
@@ -77,7 +77,7 @@ function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; su
     instanceId: 'replica-1',
     ...(answer.registries ? { registries: answer.registries } : {}),
   });
-  return { clock, ops, signer, messageSigner, submits, http, logger };
+  return { clock, ops, signer, submits, http, logger };
 }
 
 const allocated = (clock: FakeClock, over: Body = {}, txs = allocation()) => ({
@@ -181,62 +181,63 @@ describe('other operations', () => {
     expect(onSigned).not.toHaveBeenCalled();
   });
 
-  test('BUG-1915 stop after the first leg skips the second signature', async () => {
-    const h = harness({ prepared: async () => {
-      const prepared = await settle(h.clock);
-      return { ...prepared, legs: [...prepared.legs, { ...prepared.legs[0], legId: 'tx-1' }] };
-    } });
-    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => h.signer.signed.length > 0 });
-    await expect(run).rejects.toBeInstanceOf(FillerStoppedError);
+  test('BUG-1915 halted while the first of two legs is signed: the second leg is not signed, nothing is submitted', async () => {
+    const h = harness({ prepared: async () => ({ ...(await settle(h.clock)), legs: [await transactionLeg(), await transactionLeg({ legId: 'tx-1' })] }) });
+    let stopped = false;
+    const signHash = h.signer.signHash.bind(h.signer);
+    h.signer.signHash = async (hash) => {
+      stopped = true;
+      return signHash(hash);
+    };
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
     expect(h.signer.signed).toHaveLength(1);
     expect(h.submits).toEqual([]);
   });
 
-  test('BUG-1915 stop during onSigned prevents sealing the submit', async () => {
-    const h = harness({ prepared: () => settle(h.clock) });
+  test('BUG-1915 stop while sealing prepare skips the HTTP request', async () => {
     let stopped = false;
-    const seal = jest.spyOn(h.messageSigner, 'signTypedData');
+    const h = harness({ prepared: () => settle(h.clock), onSeal: () => { stopped = true; } });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.http.requests.filter((r) => r.url.endsWith('/canton/prepare'))).toEqual([]);
+  });
+
+  test('BUG-1915 halted while onSigned records the signature: nothing is submitted, the stop is not an unknown outcome', async () => {
+    const onSeal = jest.fn();
+    const h = harness({ prepared: () => settle(h.clock), onSeal });
+    let stopped = false;
     const onSigned = async () => {
-      seal.mockClear();
+      await Promise.resolve();
+      onSeal.mockClear();
       stopped = true;
     };
-    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped });
-    await expect(run).rejects.toBeInstanceOf(CantonSubmitUnknown);
-    await expect(run).rejects.toMatchObject({ cause: expect.any(FillerStoppedError) });
-    expect(seal).not.toHaveBeenCalled();
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(onSeal).not.toHaveBeenCalled();
+    expect(h.signer.signed).toHaveLength(1);
     expect(h.submits).toEqual([]);
   });
 
-  test.each(['prepare', 'submit'])('BUG-1915 stop while sealing %s skips the HTTP request', async (step) => {
-    const h = harness({ prepared: () => settle(h.clock) });
+  test('BUG-1915 halted while the submit envelope is signed (intent.settle, no onSigned): nothing is posted', async () => {
     let stopped = false;
-    const sign = h.messageSigner.signTypedData.bind(h.messageSigner);
-    const stopOnSeal = () => {
-      jest.spyOn(h.messageSigner, 'signTypedData').mockImplementationOnce(async (input) => {
-        stopped = true;
-        return sign(input);
-      });
-    };
-    if (step === 'prepare') stopOnSeal();
-    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => {
-      if (step === 'submit') stopOnSeal();
-    }, { halted: () => stopped });
-    await expect(run).rejects.toBeInstanceOf(FillerStoppedError);
-    expect(h.http.requests.filter((r) => r.url.endsWith('/canton/' + step))).toEqual([]);
+    const h = harness({ prepared: () => settle(h.clock), onSeal: () => void (h.signer.signed.length > 0 && (stopped = true)) });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.signer.signed).toHaveLength(1);
+    expect(h.http.requests.filter((r) => r.url.endsWith('/canton/submit'))).toEqual([]);
   });
 
-  test('BUG-1915 a retryable response received after stop does not trigger another submit', async () => {
-    let calls = 0;
+  test('BUG-1915 halted after a failed submit: no retry is posted, and the failure is thrown, not a stop — the first post may have reached the ledger', async () => {
+    let posts = 0;
+    let stopped = false;
     const h = harness({
       prepared: () => settle(h.clock),
       submit: (gateway) => () => {
-        calls++;
+        posts++;
+        stopped = true;
         return { status: 503, body: gatewayError(gateway, 'CANTON_UNAVAILABLE', 'participant down') };
       },
     });
-    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => calls > 0 });
-    await expect(run).rejects.toBeInstanceOf(FillerStoppedError);
-    expect(calls).toBe(1);
+    const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped });
+    await expect(run).rejects.toBeInstanceOf(GatewayError);
+    expect(posts).toBe(1);
   });
 
   test('a topology leg outside party.allocate is refused', async () => {

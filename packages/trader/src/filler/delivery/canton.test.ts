@@ -79,6 +79,7 @@ function harness(opts: { validUntilSec?: number; validFromSec?: number; script: 
       if (step === 'factory-untrusted') throw new GatewayError('REGISTRY_FACTORY_UNTRUSTED', true, 'delivery.fill: registry factory of DSO/Amulet is not in INTENT_FACTORY_PIN_ALLOWLIST; not pinned');
       if (step === 'registry-transfer-refused') throw new RegistryTransferRefusal('-', 'the transfer exercises Holding.EventLog_HoldingsChange on 00ee, a contract of the sender that is not a stated input');
       await hooks.onSigned?.('op-1');
+      if (hooks.halted?.()) throw new FillerStoppedError('delivery.fill: stopped, nothing is submitted');
       if (step === 'transport-after-sign') throw new CantonSubmitUnknown('delivery.fill', 'op-1', new Error('socket hang up'));
       if (step === 'closed-after-sign') throw new CantonSubmitUnknown('delivery.fill', 'op-1', new GatewayError('TICKET_CLOSED', true, 'already submitted'));
       return { type: 'canton.submitted', op: 'delivery.fill', operationId: 'op-1', updateId: 'upd-1', result: { receiptCid: '00cc' }, delivered: order.minReceived } as never;
@@ -382,6 +383,42 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     expect(h.calls).toHaveLength(0);
     await expect(h.fill()).resolves.toMatchObject({ state: 'pending', leaseUntilMs: 0 });
     expect(h.events.events).not.toContainEqual(expect.objectContaining({ stage: 'fill.refused' }));
+  });
+
+  test('BUG-1915 stopped while the signature is recorded: nothing is submitted, the claim is not left signed, and the next start delivers it', async () => {
+    const h = harness({ script: ['commit', 'commit'] });
+    await h.seed(h.ticket);
+    const delivery = h.make('replica-1');
+    const withOrder = h.store.withOrder.bind(h.store);
+    const recorded = jest.spyOn(h.store, 'withOrder').mockImplementation(async (orderHash, work) => {
+      const result = await withOrder(orderHash, work);
+      if (h.calls.length === 1) delivery.stop();
+      return result;
+    });
+    await expect(h.run(delivery)).resolves.toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
+    recorded.mockRestore();
+    const claim = await h.fill();
+    expect(claim).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(claim?.sentAtMs).toBeUndefined();
+    expect(h.events.events).not.toContainEqual(expect.objectContaining({ stage: 'fill.sent' }));
+    delivery.start();
+    await expect(h.run(delivery)).resolves.toMatchObject({ status: 'sent', txHash: cantonFillRef('upd-1') });
+    expect(h.calls).toHaveLength(2);
+  });
+
+  test('BUG-1915 a stop after a signature recorded by an earlier try keeps it signed: that try may have committed', async () => {
+    const h = harness({ script: ['commit'] });
+    await h.seed(h.ticket);
+    await h.store.withOrder(ORDER_HASH, (tx) => tx.putFill({ orderHash: ORDER_HASH, attempt: 0, chain: 'canton:devnet', txRef: '', amount: '1', state: 'pending', owner: 'replica-1', leaseUntilMs: 0, updatedAtMs: START, sentAtMs: START - 1_000 }));
+    const delivery = h.make('replica-1');
+    const withOrder = h.store.withOrder.bind(h.store);
+    jest.spyOn(h.store, 'withOrder').mockImplementation(async (orderHash, work) => {
+      const result = await withOrder(orderHash, work);
+      if (h.calls.length === 1) delivery.stop();
+      return result;
+    });
+    await expect(h.run(delivery)).resolves.toMatchObject({ status: 'waiting', detail: 'delivery stopped' });
+    expect((await withOrder(ORDER_HASH, (tx) => tx.getFill(0)))?.sentAtMs).toBe(START - 1_000);
   });
 
   test('BUG-1915 an Executor started again after stop() delivers Canton tickets again', async () => {
