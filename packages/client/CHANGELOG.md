@@ -2,14 +2,18 @@
 
 ## Unreleased
 
-### Fixed
+### Changed
 
-- The `@cancore/wallet` peer range starts at 0.4.19, the wallet this client is built and tested against: an older
-  wallet walks a node reached twice once per path (before 0.4.10, exponential in the depth) and hashes fields that hashing
-  scheme V2 does not cover (before 0.4.18), which can then change under the same signature.
-  `@canton-network/core-ledger-proto` and `@canton-network/core-tx-visualizer` are no longer runtime dependencies:
+- **Breaking for an install that holds `@cancore/wallet` below 0.4.18:** the wallet peer range starts at 0.4.18. An
+  older wallet walks a node reached twice once per path (before 0.4.10, exponential in the depth) and hashes fields that
+  hashing scheme V2 does not cover (before 0.4.18), which can then change under the same signature. npm refuses the
+  upgrade (`ERESOLVE`) until the wallet is raised too.
+- `@canton-network/core-ledger-proto` and `@canton-network/core-tx-visualizer` are no longer runtime dependencies:
   nothing the package ships imports them, and the visualizer's own `core-ledger-proto` was installed beside the
   wallet's (BUG-1934).
+
+### Fixed
+
 - The HTLC verifiers refuse terms they cannot read before reading any leg: an `amount` that is not a positive Numeric 10
   decimal, a `maxFeeRate` that is not a Numeric 10 decimal, a `timeoutHours` that is not a positive finite number, a
   Flow B `now` or an accept-counter `minTimeout` that is not a finite instant. An unreadable amount on both sides used to

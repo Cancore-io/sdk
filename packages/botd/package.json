@@ -59,7 +59,7 @@
   "dependencies": {
     "@cancore/client": "workspace:^0.13.4",
     "@cancore/trader": "workspace:^0.1.0-rc.5",
-    "@cancore/wallet": "workspace:>=0.4.19 <1.0.0",
+    "@cancore/wallet": "workspace:^0.4.18",
     "undici": "^8.12.4",
     "zod": "^4.6.6"
   },

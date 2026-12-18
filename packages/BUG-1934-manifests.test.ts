@@ -28,10 +28,31 @@ const versionOf = new Map(manifests.map(({ manifest }) => [manifest.name, manife
 function floorOf(range: string, sibling: string): string {
   const spec = range.replace(/^workspace:/, '');
   if (['^', '~', '*'].includes(spec)) return versionOf.get(sibling)!;
-  const floor = /^(?:\^|~|>=)\s*(\d[^\s]*)/.exec(spec)?.[1];
-  if (!floor) throw new Error(`${sibling}@${range}: no lower bound to read`);
+  const floor = /^(?:\^|~|>=|=)?\s*(\d+\.\d+\.\d+(?:-[\w.]+)?)(?:\s+<\S+)?$/.exec(spec)?.[1];
+  if (!floor) throw new Error(`${sibling}@${range}: write the range as ^x, ~x, x or >=x <y so its lower bound can be read`);
   return floor;
 }
+
+function compareVersions(a: string, b: string): number {
+  const parts = (version: string) => version.split(/[.-]/).map((part) => (/^\d+$/.test(part) ? Number(part) : part));
+  const [left, right] = [parts(a), parts(b)];
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    // A release (no prerelease part) sorts after its prereleases.
+    if (left[i] === undefined || right[i] === undefined) return left[i] === undefined ? 1 : -1;
+    if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** The oldest sibling release each package works with, and why. A new link needs a row. */
+const MINIMUM: Record<string, Record<string, string>> = {
+  // The V2 hash refuses a node reached twice (BUG-1617, 0.4.10) and every field scheme V2 does not cover (BUG-1903, 0.4.18).
+  '@cancore/client': { '@cancore/wallet': '0.4.18' },
+  '@cancore/trader': { '@cancore/wallet': '0.4.18', '@cancore/contracts': '0.2.0-rc.32' },
+  // client 0.13.4 is the first to hash with the wallet's port (BUG-1617); trader and botd are unpublished, so their own tree.
+  '@cancore/botd': { '@cancore/wallet': '0.4.18', '@cancore/client': '0.13.4', '@cancore/trader': '0.1.0-rc.5' },
+  '@cancore/bot-mcp': { '@cancore/botd': '0.1.0-rc.0' },
+};
 
 const siblingRanges = manifests.flatMap(({ manifest }) =>
   Object.entries({ ...manifest.dependencies, ...manifest.optionalDependencies, ...manifest.peerDependencies })
@@ -61,8 +82,12 @@ function runtimeImports(dir: string): Set<string> {
 }
 
 describe('BUG-1934 published manifests', () => {
-  test.each(siblingRanges)('%s admits no %s older than the one in this tree (%s)', (_, sibling, range) => {
-    expect(floorOf(range, sibling)).toBe(versionOf.get(sibling));
+  test.each(siblingRanges)('%s takes %s from its minimum up to the one in this tree (%s)', (dependent, sibling, range) => {
+    const minimum = MINIMUM[dependent]?.[sibling];
+    if (!minimum) throw new Error(`${dependent} -> ${sibling}: name the oldest release it works with in MINIMUM`);
+    const floor = floorOf(range, sibling);
+    expect(compareVersions(floor, minimum)).toBeGreaterThanOrEqual(0);
+    expect(compareVersions(floor, versionOf.get(sibling)!)).toBeLessThanOrEqual(0);
   });
 
   const published = manifests.filter(({ manifest }) => !manifest.private && manifest.dependencies);

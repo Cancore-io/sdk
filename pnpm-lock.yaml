@@ -255,7 +255,7 @@ importers:
         specifier: workspace:^0.1.0-rc.5
         version: link:../trader
       '@cancore/wallet':
-        specifier: workspace:>=0.4.19 <1.0.0
+        specifier: workspace:^0.4.18
         version: link:../wallet
       undici:
         specifier: ^8.12.4
@@ -271,7 +271,7 @@ importers:
   packages/client:
     dependencies:
       '@cancore/wallet':
-        specifier: workspace:>=0.4.19 <1.0.0
+        specifier: workspace:>=0.4.18 <1.0.0
         version: link:../wallet
     devDependencies:
       '@canton-network/core-ledger-proto':
@@ -312,7 +312,7 @@ importers:
         specifier: workspace:^0.2.0-rc.32
         version: link:../contracts
       '@cancore/wallet':
-        specifier: workspace:^0.4.19
+        specifier: workspace:^0.4.18
         version: link:../wallet
       '@noble/curves':
         specifier: ^2.4.0

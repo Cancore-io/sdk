@@ -388,7 +388,7 @@ over each one's hash (the same signer as every other ceremony), and
 **Every DvP step is read before it is signed.** (So is the fee split's send, unless the caller
 allows it blind — see above.) The signature covers the hash of a prepared transaction, so
 before the key is used the account takes the transaction's bytes (`preparedTransactions[]`),
-recomputes the hash from them with Canton's hashing scheme v2 (`@cancore/wallet`'s port, 0.4.19 or later)
+recomputes the hash from them with Canton's hashing scheme v2 (`@cancore/wallet`'s port, 0.4.18 or later)
 and refuses on any difference. It then walks the whole decoded tree, not just its command:
 
 - every node is reachable from the one command, and none is rolled back;
