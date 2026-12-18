@@ -280,7 +280,6 @@ export interface BridgeClient {
   executeLoop(input: LoopCommandInput, submit: LoopSubmitter, checks?: LoopSubmitChecks): Promise<LoopResult>;
 }
 
-// The chain recorder stores the node's lowercase hash, and the API matches a deposit's row by the exact string.
 const withLowercaseHash = <T extends { evmTxHash?: string | null }>(input: T): T =>
   typeof input.evmTxHash === 'string' ? { ...input, evmTxHash: input.evmTxHash.toLowerCase() } : input;
 

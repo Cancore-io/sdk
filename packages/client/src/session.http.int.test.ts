@@ -29,12 +29,14 @@ describe('BUG-1943 a 401 over real HTTP', () => {
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    let giveUp: ReturnType<typeof setTimeout> | undefined;
     try {
       const session = createSession({ baseUrl, signer });
       const res = await session.request(`${baseUrl}/orders`, {});
       expect(res.status).toBe(200);
-      await expect(Promise.race([closed.then(() => 'closed'), new Promise((r) => setTimeout(() => r('still open'), 2_000))])).resolves.toBe('closed');
+      await expect(Promise.race([closed.then(() => 'closed'), new Promise((r) => { giveUp = setTimeout(() => r('still open'), 2_000); })])).resolves.toBe('closed');
     } finally {
+      clearTimeout(giveUp);
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }

@@ -178,8 +178,8 @@ export async function requestGrant(options: RequestGrantOptions): Promise<Pendin
           case 'slow_down':
             // RFC 8628 §3.5: five seconds more, for the rest of this wait.
             intervalMs += 5000;
-            // Capped at the grant's expiry: a longer wait is pointless, and past 2^31-1 ms a timer fires at once.
-            delayMs = Math.min(Math.max(intervalMs, answer.retryAfterMs ?? 0), Math.max(0, expiresAtMs - Date.now()));
+            // Retry-After is capped at the grant's expiry (past 2^31-1 ms a timer fires at once); the interval is the floor.
+            delayMs = Math.max(intervalMs, Math.min(answer.retryAfterMs ?? 0, Math.max(0, expiresAtMs - Date.now()) || 0));
             break;
           default:
             throw new Error(`POST /auth/device/token answered an unknown status: ${JSON.stringify(answer)}`);

@@ -6,13 +6,13 @@ const LIMITS = { maxOrderUsd: 250, windowUsd: 1000, windowSeconds: 86400 };
 const START = { deviceCode: 'dc_secret', userCode: 'ABCDEFGH', verificationUri: '/wallet/authorize?code=ABCDEFGH', expiresIn: 600, interval: 5 };
 
 /** The device routes, scripted: the authorize answer, then one reply per poll (the last one repeats). */
-function fakeApi(polls: Array<{ status?: number; body: unknown; headers?: Record<string, string> }>) {
+function fakeApi(polls: Array<{ status?: number; body: unknown; headers?: Record<string, string> }>, start = START) {
   const calls: Array<{ path: string; body: unknown }> = [];
   let i = 0;
   const request = async (url: string, init: RequestInit) => {
     const path = new URL(url).pathname;
     calls.push({ path, body: JSON.parse(String(init.body)) });
-    const reply = path === '/auth/device/authorize' ? { body: START } : (polls[Math.min(i++, polls.length - 1)] ?? { body: {} });
+    const reply = path === '/auth/device/authorize' ? { body: start } : (polls[Math.min(i++, polls.length - 1)] ?? { body: {} });
     return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200, headers: reply.headers });
   };
   const slept: number[] = [];
@@ -160,7 +160,16 @@ describe('BUG-1943 slow down and abort', () => {
     expect(api.slept[0]).toBeLessThanOrEqual(START.expiresIn * 1000);
   });
 
-  test('a sleep that rejects no abort listener on the caller’s signal', async () => {
+  test('a 429 on a grant about to expire still waits the interval', async () => {
+    const tooMany = { status: 429, body: { statusCode: 429, message: 'Rate limit exceeded' }, headers: { 'retry-after': '60' } };
+    const api = fakeApi([tooMany, { body: { status: 'granted', token: 'cs_token' } }], { ...START, expiresIn: 0 });
+    const grant = await requestGrant(api.options());
+
+    await expect(grant.wait({ sleep: api.sleep })).resolves.toBe('cs_token');
+    expect(api.slept).toEqual([10_000]);
+  });
+
+  test('a sleep that rejects leaves no abort listener on the caller’s signal', async () => {
     const api = fakeApi([pending]);
     const grant = await requestGrant(api.options());
     const controller = new AbortController();
