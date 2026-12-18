@@ -183,6 +183,27 @@ describe('dispatcher', () => {
     expect(create.mock.results[0]!.value.stop).toHaveBeenCalled();
   });
 
+  it('BUG-1923 a lock whose engine stop never ends (a hung serve poll read) still lands locked, within the drain bound', async () => {
+    const { deps, getState } = fakeDeps([]);
+    const createEngine = deps.createEngine;
+    deps.createEngine = (...args) => ({ ...createEngine(...args), stop: () => new Promise<void>(() => undefined) });
+    const d = createDispatcher(deps);
+    await d.handle(req('unlock', { passphrase: 'right' }), { owner: true });
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+    try {
+      let locked = false;
+      const locking = d.handle(req('lock', {}), { owner: true }).then(() => void (locked = true));
+      await jest.advanceTimersByTimeAsync(4_000);
+      expect(locked).toBe(false);
+      await jest.advanceTimersByTimeAsync(1_001);
+      await locking;
+      expect(getState().locked).toBe(true);
+      expect(deps.keystore.lock).toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('skips a tick while the previous one is still running', async () => {
     const { deps } = fakeDeps([]);
     let fire: () => void = () => undefined;

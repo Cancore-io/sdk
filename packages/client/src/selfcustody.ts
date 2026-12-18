@@ -22,7 +22,7 @@
  * is not this signer.
  */
 import { assertOperationLegs, settleSubmitAnswer, signLegs, TOPOLOGY_OPERATION, type OperationLeg, type OperationStatusView } from '@cancore/wallet/operations';
-import { isPartyOfKey } from '@cancore/wallet';
+import { bytesToBinaryString, isPartyOfKey } from '@cancore/wallet';
 export { UnexpectedLegError } from '@cancore/wallet/operations';
 import { CancoreApiError, createHttp, type Http } from './http';
 import { refusalOf } from './refusal';
@@ -391,6 +391,9 @@ export interface TokenCallOptions {
   allowUnverified?: boolean;
 }
 
+/** With `signal`: one aborted before its accept is signed is not signed (thrown: the signal's reason), and `acceptIncoming` ends there. */
+export type AcceptOptions = TokenCallOptions & { signal?: AbortSignal };
+
 /** This SDK's default ceiling on the platform fee rate (1.5%): a policy of the SDK, not of the platform. */
 export const DEFAULT_MAX_FEE_RATE = '0.015';
 const DEFAULT_SETTLEMENT_WINDOW_MS = 3 * 60 * 60_000;
@@ -577,7 +580,7 @@ export interface SelfCustodyAccount {
    * exactly this transfer, in which the account spends nothing. With `options.maxFee` the accept also
    * asks for its network fee leg and pays at most that; without it no fee leg is asked for or signed.
    */
-  accept(transfer: IncomingTransfer, options?: TokenCallOptions): Promise<void>;
+  accept(transfer: IncomingTransfer, options?: AcceptOptions): Promise<void>;
   /**
    * Accept every incoming transfer still acceptable — swap deliveries and
    * cashback payouts alike, or the ones `filter` keeps. One refusal does not
@@ -587,7 +590,7 @@ export interface SelfCustodyAccount {
    * reads what it signs signs no more fee than that. Each call is a new
    * budget; `allowUnverified` reads nothing and so puts nothing under one.
    */
-  acceptIncoming(filter?: (transfer: IncomingTransfer) => boolean, options?: TokenCallOptions): Promise<{
+  acceptIncoming(filter?: (transfer: IncomingTransfer) => boolean, options?: AcceptOptions): Promise<{
     accepted: IncomingTransfer[];
     failed: Array<{ transfer: IncomingTransfer; error: unknown }>;
   }>;
@@ -750,7 +753,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     type: string,
     params: Record<string, unknown> | undefined,
     rerunOnStalePrepare: boolean,
-    check?: (legs: PreparedLeg[], meta: TMeta | null) => Promise<void>,
+    check?: (legs: PreparedLeg[], meta: TMeta | null) => Promise<void>, signal?: AbortSignal,
   ): Promise<Executed<TMeta>> {
     for (let attempt = 0; ; attempt++) {
       let prepared: { operationId: string; legs: PreparedLeg[]; meta: TMeta | null };
@@ -771,6 +774,8 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
         throw new CeremonyError(type, 'prepare', err, null);
       }
       if (prepared.legs.length === 0) return { meta: prepared.meta, result: null };
+      // After the prepare and the reading, nothing awaited before the signature: a caller stopped by now gets none.
+      signal?.throwIfAborted();
       const signatures = await signLegs(signer, prepared.legs, { operation: type });
       try {
         const send = () => retrying(() => http.post('/wallet/operations/submit', { operationId: prepared.operationId, signatures }));
@@ -898,7 +903,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
    * supplies, so the account's own `maxFee` is never spent on it. Without a ceiling no fee leg is
    * asked for, and one prepared anyway is refused.
    */
-  async function acceptOne(transfer: IncomingTransfer, call?: TokenCallOptions, spent: (fee: bigint) => void = () => undefined): Promise<void> {
+  async function acceptOne(transfer: IncomingTransfer, call?: AcceptOptions, spent: (fee: bigint) => void = () => undefined): Promise<void> {
     const ceiling = call?.maxFee === undefined ? 0n : units(call.maxFee);
     if (ceiling < 0n) throw new RangeError(`maxFee must be a decimal of at most ten places, got ${String(call?.maxFee)}`);
     const pays = ceiling > 0n;
@@ -916,10 +921,10 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
       spent(await acceptCost(legs, {
         party, instructionCid: transfer.contractId, pinnedAdmins: admins, dso: pins.dso, maxFee: fromUnits(ceiling), feeRecipients: pins.feeRecipients,
       }));
-    }));
+    }), call?.signal);
   }
 
-  const accept = (transfer: IncomingTransfer, call?: TokenCallOptions): Promise<void> => acceptOne(transfer, call);
+  const accept = (transfer: IncomingTransfer, call?: AcceptOptions): Promise<void> => acceptOne(transfer, call);
 
   async function send(input: { receiverPartyId: string; amount: string; tokenId?: string; description?: string } & TokenCallOptions): Promise<unknown> {
     const { receiverPartyId, amount, tokenId, description } = input;
@@ -1500,7 +1505,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     return result;
   }
 
-  async function acceptIncoming(filter: (transfer: IncomingTransfer) => boolean = () => true, call?: TokenCallOptions) {
+  async function acceptIncoming(filter: (transfer: IncomingTransfer) => boolean = () => true, call?: AcceptOptions) {
     const accepted: IncomingTransfer[] = [];
     const failed: Array<{ transfer: IncomingTransfer; error: unknown }> = [];
     // The list is the API's. Whatever it holds, the fee this call signs is one budget — `call.maxFee` —
@@ -1515,6 +1520,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
         await acceptOne(transfer, { ...call, maxFee: left > 0n ? fromUnits(left) : undefined }, (fee) => { left -= fee; });
         accepted.push(transfer);
       } catch (error) {
+        if (call?.signal?.aborted && error === call.signal.reason) break;
         failed.push({ transfer, error });
       }
     }
@@ -1551,7 +1557,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     const user = await me();
     const issuedAt = new Date(now()).toISOString();
     const message = legalConsentMessage({ version, partyId: user.partyId ?? user.id, issuedAt, documents });
-    const signature = await signer.signMessage(utf8ToBinaryString(message));
+    const signature = await signer.signMessage(bytesToBinaryString(new TextEncoder().encode(message)));
     await http.post('/legal/consent', { version, documents, issuedAt, signature });
   }
 
@@ -1579,7 +1585,7 @@ export function createSelfCustody(options: SelfCustodyOptions): SelfCustodyAccou
     // The text the app signs. The faucet keeps it as the record of the terms accepted;
     // what it authorizes by is the party in the JWT.
     const message = `CANCORE_FAUCET_TERMS_OF_SERVICE_V1:${await ownParty()}:${agreementTimestamp}`;
-    const agreementSignature = await signer.signMessage(utf8ToBinaryString(message));
+    const agreementSignature = await signer.signMessage(bytesToBinaryString(new TextEncoder().encode(message)));
     return http.post<FaucetClaim>('/faucet/request', { agreementSignature, agreementTimestamp });
   }
 
@@ -1682,10 +1688,4 @@ export function legalConsentMessage(input: { version: string; partyId: string; i
     `issuedAt:${input.issuedAt}`,
     `documents:${documents}`,
   ].join('\n');
-}
-
-function utf8ToBinaryString(text: string): string {
-  let out = '';
-  for (const byte of new TextEncoder().encode(text)) out += String.fromCharCode(byte);
-  return out;
 }

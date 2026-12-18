@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- `serve()` keeps its `stop()` promise: a loop started on an already aborted `signal` runs no poll, `stop()` resolves only
+  after the poll in flight ends, the poll reads and signs nothing once stopped (no further `acceptIncoming` transfer is
+  signed, no event follows the resolved `stop()`), and `stop()` takes its listener off the caller's `signal` (BUG-1923).
+  `stop()` now also waits for the poll's read in flight, which carries no timeout: a caller that must stop by a
+  deadline races it against its own timer, as `@cancore/botd`'s lock does.
+- `accept()` and `acceptIncoming()` take `signal` (`AcceptOptions`), looked at right before the key signs: an accept
+  aborted while it is being prepared or read is not signed (it throws the signal's reason), and `acceptIncoming()` ends
+  there. `serve()` passes its stop signal, so a `stop()` during an incoming accept's prepare signs nothing (BUG-1923).
 - The HTLC verifiers refuse terms they cannot read before reading any leg: an `amount` that is not a positive Numeric 10
   decimal, a `maxFeeRate` that is not a Numeric 10 decimal, a `timeoutHours` that is not a positive finite number, a
   Flow B `now` or an accept-counter `minTimeout` that is not a finite instant. An unreadable amount on both sides used to
