@@ -344,6 +344,9 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
       socket?.off(SWAP_UPDATED_EVENT, onSwap);
       options.signal?.removeEventListener('abort', onAbort);
       again.clear();
+      // Read once the caller's stack unwinds: a stop() called synchronously from a poll's or a handler's first step
+      // finds that poll or handler registered, not the one before it.
+      await undefined;
       await Promise.allSettled([ticking, ...active.values()]);
     })();
     return stopped;

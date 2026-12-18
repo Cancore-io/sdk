@@ -543,8 +543,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
     deps.keystore.lock();
     const stopping = running?.stop().catch(() => undefined);
     // Bounded: hooks still in flight finish or are left behind, the lock does not wait on the network.
-    // The trade queue too: a make or take already past its gate finishes (and is cancelled as late) before locked lands.
-    // The engine's stop as well: it waits for the serve poll's reads, which carry no timeout.
+    // The trade queue too: a make or take already past its gate finishes (and is cancelled as late) before locked lands; the engine's stop too (its poll reads carry no timeout).
     await Promise.race([Promise.all([stopping, background, tradeQueue]), new Promise((r) => setTimeout(r, LOCK_DRAIN_MS).unref())]);
     await mutate((s) => ({ ...s, locked: true }));
   }

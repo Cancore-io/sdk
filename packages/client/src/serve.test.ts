@@ -753,6 +753,50 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     expect(events).toEqual([{ type: 'accepted', transfer: transfer('t1') }]);
   });
 
+  test('stop() called synchronously from a timer-started poll’s first read waits for that poll', async () => {
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => (release = resolve));
+    let polls = 0;
+    let handle!: ReturnType<typeof serve>;
+    let stopping: Promise<unknown> | undefined;
+    let stopped = false;
+    const { acct } = account([], async (id) => settledOf(id));
+    Object.assign(acct.swap, { listMine: async () => {
+      if (++polls === 2) {
+        stopping = handle.stop().then(() => (stopped = true));
+        await reading;
+      }
+      return { items: [], page: 1, pageSize: 100, total: 0 };
+    } });
+    handle = serve(acct, { reconcileMs: 5 }, noneLocked);
+    await until(() => stopping !== undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+  });
+
+  test('stop() called synchronously from a handler’s first read waits for that handler', async () => {
+    let release!: () => void;
+    const reading = new Promise<void>((resolve) => (release = resolve));
+    let handle!: ReturnType<typeof serve>;
+    let stopping: Promise<unknown> | undefined;
+    let stopped = false;
+    const { acct } = account([order('a')], async (id) => settledOf(id));
+    Object.assign(acct.swap, { get: async (id: string) => {
+      stopping ??= handle.stop().then(() => (stopped = true));
+      await reading;
+      return order(id);
+    } });
+    handle = serve(acct, { reconcileMs: 3_600_000 }, noneLocked);
+    handle.take('a');
+    await until(() => stopping !== undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+  });
+
   test('stop() takes its listener off the caller’s signal', async () => {
     const controller = new AbortController();
     const added = jest.spyOn(controller.signal, 'addEventListener');
