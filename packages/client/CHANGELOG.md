@@ -9,6 +9,10 @@
   signed, no event follows the resolved `stop()`), and `stop()` takes its listener off the caller's `signal` (BUG-1923).
   `stop()` now also waits for the poll's read in flight, which carries no timeout: a caller that must stop by a
   deadline races it against its own timer, as `@cancore/botd`'s lock does.
+- `accept()` and `acceptIncoming()` take `signal` (`AcceptOptions`), looked at right before the key signs: an accept
+  aborted while it is being prepared or read is not signed (it throws the signal's reason), and `acceptIncoming()` ends
+  there. `serve()` passes its stop
+  signal, so a `stop()` during an incoming accept's prepare signs nothing (BUG-1923).
 
 ## 0.13.4
 

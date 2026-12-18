@@ -92,8 +92,9 @@ export interface ServeHandle {
   /**
    * Stop: nothing new is started or signed from here on; resolves once the poll and the handlers in flight are done — a
    * step already being signed is finished, a wait ends within one poll interval (`pollMs`, 5 s by default), and the
-   * poll in flight ends after its current read or, with `acceptIncoming`, after the transfer being accepted. The API
-   * reads carry no timeout, so a caller that must stop by a deadline races this promise against its own timer.
+   * poll in flight ends after its current read or, with `acceptIncoming`, after the accept already being signed (one
+   * still being prepared or read is not signed). The API reads carry no timeout, so a caller that must stop by a
+   * deadline races this promise against its own timer.
    */
   stop(): Promise<void>;
 }
@@ -300,9 +301,9 @@ export function serve(acct: SelfCustodyAccount, options: ServeOptions = {}, lock
     for (const swap of await expiredSwaps()) if (swap.orderId) kick(swap.orderId, true);
     for (const orderId of toTake) if (!refused.has(orderId)) kick(orderId);
     if (acceptIncoming && !stopper.signal.aborted) {
-      // Asked right before each accept is signed: a stop() mid-call signs no further transfer.
+      // Asked right before each accept is prepared; the signal is looked at again right before it is signed.
       const wanted = (transfer: IncomingTransfer) => !stopper.signal.aborted && (typeof acceptIncoming !== 'function' || acceptIncoming(transfer));
-      const { accepted, failed } = await acct.acceptIncoming(wanted);
+      const { accepted, failed } = await acct.acceptIncoming(wanted, { signal: stopper.signal });
       for (const transfer of accepted) emit({ type: 'accepted', transfer });
       for (const { transfer, error } of failed) emit({ type: 'error', swapId: transfer.swapContext?.swapId ?? null, error });
     }

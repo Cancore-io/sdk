@@ -2574,6 +2574,67 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
     expect(accepted.map((t) => t.contractId)).toEqual([hexCid('ti-0')]);
   });
 
+  test('BUG-1923 serve(): a stop() while the incoming accept is being prepared signs nothing, reports nothing, and waits for it', async () => {
+    const { signer, me } = await who(660);
+    const signs = (['signMessage', 'signChallenge', 'signPreparedHash'] as const)
+      .filter((method) => typeof signer[method] === 'function')
+      .map((method) => jest.spyOn(signer, method));
+    const signCount = () => signs.reduce((n, spy) => n + spy.mock.calls.length, 0);
+    let release!: () => void;
+    const answered = new Promise<void>((resolve) => (release = resolve));
+    let signsAtPrepare: number | undefined;
+    const api = stub({
+      'GET /auth/me': () => ({ id: 'me', partyId: me }),
+      'GET /orders/my': () => ({ items: [], page: 1, pageSize: 100, total: 0 }),
+      'GET /htlc/swaps': () => [],
+      'GET /tokens/transfer-requests/incoming': () => [0, 1].map((i) => (
+        { contractId: hexCid(`ti-${i}`), templateId: 't', instrumentAdmin: DEV.cbtcRegistrar, instrumentId: 'CBTC', executeBefore: new Date(Date.now() + 60_000).toISOString() })),
+      'POST /wallet/operations/prepare': async (body) => {
+        const { instructionCid } = body.params as { instructionCid: string };
+        signsAtPrepare ??= signCount();
+        await answered;
+        return { operationId: instructionCid, legs: await acceptLegs(me, instructionCid), meta: null };
+      },
+      'POST /wallet/operations/submit': () => ({ outcome: 'committed' }),
+    });
+    const acct = createSelfCustody({ baseUrl, signer, fetchImpl: api.fetchImpl, ...fast });
+    const events: ServeEvent[] = [];
+    const handle = acct.serve({ reconcileMs: 3_600_000, acceptIncoming: true, onEvent: (e) => events.push(e) });
+    await until(() => signsAtPrepare !== undefined);
+
+    let stopped = false;
+    const stopping = handle.stop().then(() => (stopped = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stopped).toBe(false);
+    release();
+    await stopping;
+
+    expect(signCount()).toBe(signsAtPrepare);
+    expect(api.hits.filter((route) => route === 'POST /wallet/operations/prepare')).toHaveLength(1);
+    expect(api.hits).not.toContain('POST /wallet/operations/submit');
+    expect(events).toEqual([]);
+  });
+
+  test('BUG-1923 accept() aborted while it is being prepared throws the signal’s reason, and nothing is signed', async () => {
+    const { signer, me } = await who(661);
+    const controller = new AbortController();
+    const api = stub({
+      'GET /auth/me': () => ({ id: 'me', partyId: me }),
+      'POST /wallet/operations/prepare': async (body) => {
+        const { instructionCid } = body.params as { instructionCid: string };
+        controller.abort(new Error('stopped'));
+        return { operationId: instructionCid, legs: await acceptLegs(me, instructionCid), meta: null };
+      },
+    });
+    const acct = createSelfCustody({ baseUrl, signer, fetchImpl: api.fetchImpl, ...fast });
+    const transfer = { contractId: hexCid('ti-0'), templateId: 't', instrumentAdmin: DEV.cbtcRegistrar, executeBefore: new Date(Date.now() + 60_000).toISOString() } as IncomingTransfer;
+
+    const error = await acct.accept(transfer, { signal: controller.signal }).catch((e: unknown) => e);
+
+    expect(error).toBe(controller.signal.reason);
+    expect(api.hits).not.toContain('POST /wallet/operations/submit');
+  });
+
   test('a budget of nothing asks for no fee leg, in one accept as in an inbox; a budget that is not a number is refused outright', async () => {
     const none = await madeUp(642, 1);
     const [transfer] = await none.acct.incoming();
