@@ -1,10 +1,10 @@
 import type { Hex } from '@cancore/contracts';
-import { canonicalDecimal, checkHoldingsTransfer, checkRegistryAccept, isOwnParty } from './checks';
+import { canonicalDecimal, checkHoldingsTransfer, checkRegistryAccept, checkTransferExercise, isOwnParty } from './checks';
 import { CANTON_TRANSFER_FACTORIES } from './factories';
 import { NODE_KEY, OTHER_KEY, party } from './fixtures';
 import { CantonRefusal } from './legs';
 import type { PreparedOf } from './operations';
-import type { CantonTransaction, DamlValue, TransactionNode } from './transaction';
+import type { CantonTransaction, DamlValue, ExerciseNode, TransactionNode } from './transaction';
 
 const KEY = `0x${NODE_KEY}` as Hex;
 const ME = party();
@@ -145,6 +145,12 @@ describe('holdings.transfer', () => {
 
   test.each(['1e12', '0x10', '', ' 1790000000'])('BUG-1940: an executeBefore %p that is not unix seconds is a refusal, not a SyntaxError', (stated) => {
     refused(() => check(prepared({ ...summary, executeBefore: stated }), [honest()]), /executeBefore is not unix seconds/);
+  });
+
+  test('BUG-1940: checkTransferExercise refuses an executeBefore that is not unix seconds, whoever calls it', () => {
+    const tx = honest();
+    const root = tx.nodes[tx.roots[0]!] as ExerciseNode;
+    refused(() => checkTransferExercise(tx, root, { sender: ME, asked: params, stated: ['h1', 'h2'], executeBefore: '1e12', factories: CANTON_TRANSFER_FACTORIES }), /executeBefore is not unix seconds/);
   });
 
   test('an executeBefore already passed is refused', () => {
