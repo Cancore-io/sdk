@@ -736,7 +736,8 @@ export class Settler {
   private async close(orderHash: Hex, attempt: number, state: SettlementRecord['state'], reason?: string, txHash?: Hex): Promise<boolean> {
     return this.options.store.withOrder(orderHash, async (tx) => {
       const current = await tx.getSettlement();
-      if (current?.state === 'settled' || (current?.state === state && current.reason === reason && state !== 'confirmed')) return false;
+      // A late `failed` (a settle whose nonce was lost, one reverted) never reopens a settlement already confirmed or refunded.
+      if (current?.state === 'settled' || (isTerminal(current) && !isTerminal({ state, reason })) || (current?.state === state && current.reason === reason && state !== 'confirmed')) return false;
       const { owner: _o, leaseUntilMs: _l, ...rest } = current ?? ({} as Partial<SettlementRecord>);
       await tx.putSettlement({ ...rest, orderHash, attempt, state, ...(txHash ? { txHash } : {}), ...(reason ? { reason } : {}), updatedAtMs: await this.options.store.now() });
       return true;

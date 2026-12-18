@@ -1,3 +1,6 @@
+import type { Hex } from '@cancore/contracts';
+import type { FillerStore } from '../store';
+
 /** Why a delivery was not started. */
 export type FillRefusal =
   /** No `ticket.receipt` went out for the attempt (T-22). */
@@ -20,3 +23,15 @@ export type FillRefusal =
   | 'fee-ceiling'
   /** BUG-1528, a Canton output: its registry factory cannot be pinned, or its transfer fails the node check — for every order of the route. */
   | 'output-unservable';
+
+/** Closes `failed` a `pending` attempt no live claim holds; false when another replica holds it or moved it past `pending` (its fill may be out). */
+export async function closeUnclaimed({ store, instanceId }: { store: FillerStore; instanceId: string }, orderHash: Hex, attempt: number, reason: string): Promise<boolean> {
+  return store.withOrder(orderHash, async (otx) => {
+    const fill = await otx.getFill(attempt);
+    if (!fill || fill.state === 'failed') return true;
+    const now = await store.now();
+    if (fill.state !== 'pending' || (fill.owner !== instanceId && (fill.leaseUntilMs ?? 0) > now)) return false;
+    await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: now });
+    return true;
+  });
+}

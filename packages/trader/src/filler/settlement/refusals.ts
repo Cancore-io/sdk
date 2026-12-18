@@ -82,7 +82,7 @@ export interface Settleable {
  * A `failed` settle for any other reason, and a `sent` one whose nonce was lost,
  * are retried while the intent is open and `refundAfter` has not come.
  */
-export const isTerminal = (s: SettlementRecord | undefined): boolean =>
+export const isTerminal = (s: Pick<SettlementRecord, 'state' | 'reason'> | undefined): boolean =>
   s?.state === 'confirmed' || s?.state === 'settled' || (s?.state === 'failed' && (s.reason?.startsWith('refunded') ?? false));
 
 /** A settlement already closed: settled, or lost to the maker's refund. */
