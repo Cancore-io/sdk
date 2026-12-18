@@ -2595,9 +2595,9 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
     expect(accepted.map((t) => t.contractId)).toEqual([hexCid('ti-0')]);
   });
 
-  /** Every signature the key makes, whichever method makes it. */
+  /** Every transaction signature the key makes; a sign-in's challenge, which the session renews on its own clock, is not one. */
   const countingSigns = (signer: Awaited<ReturnType<typeof who>>['signer']) => {
-    const spies = (['signMessage', 'signChallenge', 'signPreparedHash'] as const)
+    const spies = (['signMessage', 'signPreparedHash'] as const)
       .filter((method) => typeof signer[method] === 'function')
       .map((method) => jest.spyOn(signer, method));
     return () => spies.reduce((n, spy) => n + spy.mock.calls.length, 0);
