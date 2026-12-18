@@ -964,18 +964,38 @@ describe('BUG-1942: CancoreProvider keeps one retry timer and one consent ceremo
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it('BUG-1942: a connect after close runs a ceremony of its own', async () => {
+  it.each(['close', 'disconnect'] as const)(
+    'BUG-1942: %s after the grant arrived but before connect resumed still cancels that connect',
+    async (how) => {
+      const win = heldConsentWindow();
+      const { fetchImpl } = transport(() => ({ body: { result: null } }));
+      const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
+
+      const connecting = failure(provider.request({ method: 'connect' }));
+      win.grant('cs_late');
+      if (how === 'close') provider.close();
+      else void provider.request({ method: 'disconnect' }).catch(() => {});
+
+      expect((await connecting).code).toBe(RpcCode.DISCONNECTED);
+      expect((await failure(provider.request({ method: 'status' }))).code).toBe(RpcCode.DISCONNECTED);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it('BUG-1942: a connect after close runs a ceremony of its own, which a later connect joins', async () => {
     const win = heldConsentWindow();
     const { fetchImpl } = transport(() => ({ body: { result: null } }));
     const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
 
     const cancelled = failure(provider.request({ method: 'connect' }));
     provider.close();
-    await cancelled;
     win.popup.closed = false;
     const next = provider.request({ method: 'connect' });
+    await cancelled;
+    await flush();
+    const joined = provider.request({ method: 'connect' });
     win.grant('cs_fresh');
-    await next;
+    await Promise.all([next, joined]);
 
     expect(win.open).toHaveBeenCalledTimes(2);
     expect(fetchImpl.mock.calls.at(-1)![1].headers.Authorization).toBe('Bearer cs_fresh');

@@ -1,4 +1,4 @@
-import { runConnectCeremony } from './connect';
+import { ceremonyCancelled, runConnectCeremony } from './connect';
 import {
   RpcCode,
   rpcError,
@@ -116,6 +116,7 @@ export class CancoreProvider implements Cip0103Provider {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryGeneration = 0;
   private ceremony: Ceremony | null = null;
+  private connectEpoch = 0;
   private nextId = 1;
 
   constructor(options: CancoreProviderOptions) {
@@ -135,9 +136,10 @@ export class CancoreProvider implements Cip0103Provider {
     // A second `connect` joins the running ceremony: opening `cancore-connect` again reloads the popup mid-login.
     const ceremony = this.session ? null : (this.ceremony ??= this.beginCeremony());
     if (ceremony) {
+      const epoch = this.connectEpoch;
       const session = await ceremony.grant;
       // `close()` or `disconnect` may land after the grant arrived but before this resumes: it cancelled this `connect` too.
-      if (ceremony.cancel.signal.aborted) throw ceremonyCancelled();
+      if (epoch !== this.connectEpoch) throw ceremonyCancelled();
       this.session ??= session;
     }
     // Before the RPC, never after: `connect` answers on the stream
@@ -333,6 +335,7 @@ export class CancoreProvider implements Cip0103Provider {
   }
 
   private cancelCeremony(): void {
+    this.connectEpoch++;
     this.ceremony?.cancel.abort();
     this.ceremony = null;
   }
@@ -342,10 +345,6 @@ export class CancoreProvider implements Cip0103Provider {
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
     this.retryTimer = null;
   }
-}
-
-function ceremonyCancelled() {
-  return rpcError(RpcCode.DISCONNECTED, 'The consent ceremony was cancelled');
 }
 
 function defaultStream(url: string): StreamLike {

@@ -10,9 +10,9 @@ starting a second retry chain that doubled the ticket requests and the backoff. 
 A second `connect` while the consent window is open joins that ceremony instead of opening
 `cancore-connect` again, which reloaded the window and lost the user's login. `close()` or
 `disconnect` during the ceremony closes the window, drops its listener and timers, and that
-`connect` fails with `4900` instead of storing a grant later. A `postMessage` that throws ends the ceremony with
-`-32603` instead of leaving its listener and timers behind. `runConnectCeremony` takes an
-optional `signal` to cancel it.
+`connect` fails with `4900` instead of storing a grant later. A `postMessage` that throws ends
+the ceremony with `-32603` instead of leaving its listener and timers behind.
+`runConnectCeremony` takes an optional `signal` to cancel it.
 
 ### Fixed — a dead grant no longer wedges the provider (BUG-1925)
 

@@ -231,6 +231,7 @@ describe('BUG-1942: the ceremony lets go of its timers and listener however it e
     cancel.abort();
 
     await expect(cancellable(h.win, cancel.signal)).rejects.toMatchObject({ code: RpcCode.DISCONNECTED });
+    expect(h.opened).toHaveLength(0);
     expect(h.posts).toHaveLength(0);
     expect(h.listening()).toBe(false);
     expect(jest.getTimerCount()).toBe(0);

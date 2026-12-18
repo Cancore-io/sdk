@@ -4,6 +4,7 @@ import {
   type CancoreSession,
   type MessageEventLike,
   type PopupLike,
+  type ProviderRpcError,
   type WindowLike,
 } from './types';
 
@@ -66,6 +67,7 @@ interface ConnectResult {
  * popup opened after an await is a popup the browser blocks.
  */
 export function runConnectCeremony(options: CeremonyOptions): Promise<CancoreSession> {
+  if (options.signal?.aborted) return Promise.reject(ceremonyCancelled());
   const origin = new URL(options.host).origin;
   const popup = options.win.open(`${origin}/connect`, 'cancore-connect', POPUP_FEATURES);
   if (!popup) {
@@ -105,20 +107,20 @@ function awaitConsent(
       finish();
     }
 
-    function abandon(code: number, message: string, data?: unknown) {
+    function abandon(error: ProviderRpcError) {
       popup.close();
-      settle(() => reject(rpcError(code, message, data)));
+      settle(() => reject(error));
     }
 
     function onAbort() {
-      abandon(RpcCode.DISCONNECTED, 'The consent ceremony was cancelled');
+      abandon(ceremonyCancelled());
     }
 
     function postHandshake() {
       try {
         popup.postMessage(handshake, origin);
       } catch (cause) {
-        abandon(RpcCode.INTERNAL, 'The consent window could not be reached', String(cause));
+        abandon(rpcError(RpcCode.INTERNAL, 'The consent window could not be reached', String(cause)));
       }
     }
 
@@ -138,10 +140,13 @@ function awaitConsent(
     }
 
     options.win.addEventListener('message', onMessage);
-    if (options.signal?.aborted) return onAbort();
     options.signal?.addEventListener('abort', onAbort);
     postHandshake();
   });
+}
+
+export function ceremonyCancelled() {
+  return rpcError(RpcCode.DISCONNECTED, 'The consent ceremony was cancelled');
 }
 
 /**
