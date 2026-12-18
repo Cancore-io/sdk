@@ -34,7 +34,7 @@ const TRANSFER_FACTORY = 'Splice.Api.Token.TransferInstructionV1:TransferFactory
 export const refuse = (detail: string): never => {
   throw new CantonRefusal('-', detail);
 };
-const seconds = (value: unknown, name: string): bigint => (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? BigInt(value) : refuse(`${name} is not unix seconds`));
+export const seconds = (value: unknown, name: string): bigint => (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) ? BigInt(value) : refuse(`${name} is not unix seconds`));
 /** The holdings the backend chose for this fill: a refusal of them is one of the order, never of the registry (BUG-1528). */
 const refuseStatedInput = (detail: string): never => {
   throw new StatedInputRefusal('-', detail);

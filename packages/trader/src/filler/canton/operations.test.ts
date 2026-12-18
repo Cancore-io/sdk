@@ -42,7 +42,7 @@ const gatewayError = (gateway: TestGatewaySigner, code: string, message: string)
   gateway.frame({ type: 'error', id: `g-${code}`, fillerId: FILLER, code, message } as never);
 
 /** A filler-gateway with the Canton routes; `prepared(body)` and `submitted(body)` shape the answers. */
-function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; submit?: (gateway: TestGatewaySigner) => FakeRoute; registries?: Record<string, readonly CantonTransferFactory[]> }) {
+function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; submit?: (gateway: TestGatewaySigner) => FakeRoute; registries?: Record<string, readonly CantonTransferFactory[]>; participantUid?: string }) {
   const clock = new FakeClock();
   const gateway = createTestGatewaySigner(GATEWAY_KEY, clock);
   const login = createFakeGatewayLogin(gateway, { fillerId: FILLER, clock });
@@ -69,7 +69,7 @@ function harness(answer: { prepared: (request: Body) => Body | Promise<Body>; su
     gatewaySigner: gateway.address,
     messageSigner: createTestTypedDataSigner(MESSAGE_KEY),
     partySigner: signer,
-    participantUid: PARTICIPANT,
+    participantUid: answer.participantUid ?? PARTICIPANT,
     fetch: http.fetch,
     clock,
     logger,
@@ -105,6 +105,12 @@ describe('party.allocate', () => {
 
   test('BUG-1940: hosting stated without the PAR:: prefix names the same participant and passes', async () => {
     const h = harness({ prepared: () => allocated(h.clock, { summary: { ...allocated(h.clock).summary, hosting: { participantUid: PARTICIPANT.slice('PAR::'.length), permission: 'CONFIRMATION', threshold: 1 } } }) });
+    await expect(h.ops.allocateParty()).resolves.toMatchObject({ op: 'party.allocate' });
+    expect(h.submits).toHaveLength(1);
+  });
+
+  test('BUG-1940: a node configured without the PAR:: prefix accepts hosting stated with it', async () => {
+    const h = harness({ prepared: () => allocated(h.clock), participantUid: PARTICIPANT.slice('PAR::'.length) });
     await expect(h.ops.allocateParty()).resolves.toMatchObject({ op: 'party.allocate' });
     expect(h.submits).toHaveLength(1);
   });
