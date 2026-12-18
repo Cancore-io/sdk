@@ -35,7 +35,7 @@
  * - `validUntil` has not passed by the process clock.
  */
 import { encodeCantonAmount, encodeCantonOutputAsset, encodeCantonRecipient, type Hex } from '@cancore/contracts';
-import { canonicalDecimal, checkTransferExercise, fetchesNamedPin, field, isOwnParty, namesFactoryPin, numeric, party, qualified, refuse, pinnedTransferFactory, sameSet, soleRoot, subtree, textOf, cids } from './checks';
+import { canonicalDecimal, checkTransferExercise, fetchesNamedPin, field, isOwnParty, namesFactoryPin, numeric, party, qualified, refuse, pinnedTransferFactory, sameSet, seconds, soleRoot, subtree, textOf, cids } from './checks';
 import { CANTON_TRANSFER_FACTORIES, type CantonTransferFactory } from './factories';
 import type { CantonOpCheck } from './operations';
 import type { CantonTransaction, DamlValue, ExerciseNode } from './transaction';
@@ -85,7 +85,6 @@ const requireValidFrom = (order: DamlValue, floor: bigint): void => {
   if (validFrom?.t !== 'optional' || !validFrom.v) return refuse('the DeliveryOrder has no validFrom: the ledger would take a fill before the source openedAt');
   if (micros(validFrom.v) < floor * 1_000_000n) refuse('the DeliveryOrder opens before the ticket’s validFrom: a fill that early is never repaid');
 };
-const seconds = (value: string, name: string): bigint => (/^(0|[1-9][0-9]*)$/.test(value) ? BigInt(value) : refuse(`${name} is not unix seconds`));
 const units = (amount: string): bigint => {
   try {
     return encodeCantonAmount(canonicalDecimal(amount));

@@ -69,9 +69,13 @@ export function intentSplit(intent: CantonIntent, feeBps: bigint): { payout: big
 }
 
 const lower = (v: unknown): string => String(v).toLowerCase();
-const bytes32 = (v: DamlValue): string => `0x${textOf(field(v, 'hex')).replace(/^0x/, '')}`.toLowerCase();
+const hexOf = (v: DamlValue, shape: RegExp): string => {
+  const hex = textOf(field(v, 'hex')).replace(/^0x/, '');
+  return shape.test(hex) ? hex.toLowerCase() : refuse(`expected hex digits ${shape.source}`);
+};
+const bytes32 = (v: DamlValue): string => `0x${hexOf(v, /^[0-9a-f]{64}$/i)}`;
 const int = (v: DamlValue): string => (v.t === 'int64' ? v.v : refuse('expected an Int'));
-const uint256 = (v: DamlValue): bigint => BigInt(`0x${textOf(field(v, 'hex')).replace(/^0x/, '') || '0'}`);
+const uint256 = (v: DamlValue): bigint => BigInt(`0x${hexOf(v, /^[0-9a-f]{0,64}$/i) || '0'}`);
 
 /** The `FillProof` of the choice against the node's own; the first field that differs is refused. */
 function checkProof(chosen: DamlValue, own: FillProofJson): void {
