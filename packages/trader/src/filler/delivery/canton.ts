@@ -188,7 +188,7 @@ export class CantonDelivery {
     return this.heldElsewhere(fill, await store.now(), again) ?? this.unknown(orderHash, attempt, 'the ticket is no longer receipted after a signed try');
   }
 
-  /** Nothing was submitted: the new owner delivers it, and is looked at again should it die before ending the fill. */
+  /** Nothing was submitted; a pending claim held elsewhere is looked at again once its lease ends. */
   private async claimLost(fill: FillRecord | undefined, orderHash: Hex, attempt: number, again: () => void): Promise<DeliveryResult> {
     this.options.logger.warn('delivery: Canton claim taken over while signing; not submitted', { orderHash, attempt, owner: fill?.owner ?? '-', state: fill?.state ?? '-' });
     if (fill?.state === 'pending' && !this.stopped) this.options.clock.schedule(Math.max((fill.leaseUntilMs ?? 0) - (await this.options.store.now()), 0) + 1, again);

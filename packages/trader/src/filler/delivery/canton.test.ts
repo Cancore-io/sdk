@@ -393,6 +393,8 @@ describe('Canton delivery: a replica that lost its claim while signing (BUG-1969
     expect(h.submits).toHaveLength(1);
     await expect(h.fill()).resolves.toMatchObject({ state: 'confirmed', txRef: 'upd-1' });
     expect(h.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+    await h.advance(120_000);
+    expect(h.calls).toHaveLength(2);
   });
 
   test('TC-SDK-BUG-1969-02: B still holds the claim when A finishes signing → A submits nothing, keeps no sentAtMs of its own, looks again once B\'s lease ends', async () => {

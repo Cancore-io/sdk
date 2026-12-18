@@ -355,10 +355,10 @@ live('component: EVM → Canton against the stand router, filler-gateway played 
     const leaseMs = 500;
     const submitted: string[] = [];
     const updateId = `1220${bytesToHex(keccak_256(utf8ToBytes(`update-b-${orderHash}`)))}`;
-    const replica = (instanceId: string, beforeSign: () => Promise<void>) => {
+    const replica = (instanceId: string, beforeSign: () => Promise<void>, nonceLeaseTtlMs?: number) => {
       const executor = new Executor({
         store, chains: chains(), fillSigners: { [chain]: createTestFillSigner(key('FILLER1')) }, fillerId: FILLER, cantonParty: PARTY,
-        receipted: async (h, a) => store.withOrder(h, (tx) => tx.getTicket(a)), instanceId, clock, logger, events: createRecordingEventSink(), delivery: { pollIntervalMs: 200, nonceLeaseTtlMs: leaseMs },
+        receipted: async (h, a) => store.withOrder(h, (tx) => tx.getTicket(a)), instanceId, clock, logger, events: createRecordingEventSink(), delivery: { pollIntervalMs: 200, ...(nonceLeaseTtlMs ? { nonceLeaseTtlMs } : {}) },
         canton: {
           sendGuardSec: cantonPolicy.sendGuardSec,
           operations: {
@@ -378,7 +378,7 @@ live('component: EVM → Canton against the stand router, filler-gateway played 
     const a = replica('int-1969-a', async () => {
       await new Promise((resolve) => setTimeout(resolve, leaseMs + 100));
       await expect(b.deliver(orderHash, 0)).resolves.toMatchObject({ status: 'sent', txHash: cantonFillRef(updateId) });
-    });
+    }, leaseMs);
     // Not started before the race: a start resumes receipted tickets on its own and would deliver out of this order.
     await expect(a.deliver(orderHash, 0)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
     expect(submitted).toEqual(['int-1969-b']);
