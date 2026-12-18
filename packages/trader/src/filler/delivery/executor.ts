@@ -194,6 +194,8 @@ export class Executor {
   private settleLostListener: SettleLostListener | undefined;
   private started = false;
   private stopped = false;
+  /** Resolves the allowance waits under way, so a stop() ends them at once: a stoppable clock drops their timers. */
+  private readonly wakers = new Set<() => void>();
   private readonly canton: CantonDelivery | undefined;
   private readonly gas: GasReporter;
 
@@ -235,9 +237,7 @@ export class Executor {
     const readers = this.options.chains.get(chain);
     if (!driver && signer && readers) {
       driver = new TransactionDriver({
-        chain,
-        client: readers.client,
-        signer,
+        chain, client: readers.client, signer,
         store: this.options.store,
         owner: this.options.instanceId,
         leaseTtlMs: this.delivery.nonceLeaseTtlMs,
@@ -247,15 +247,8 @@ export class Executor {
           ...(readers.config.maxFeePerGasWei !== undefined ? { maxFeePerGasWei: readers.config.maxFeePerGasWei } : {}),
         },
         logger: this.options.logger,
-        onSuspectNonce: (suspect) =>
-          this.stage('nonce.suspect', undefined, undefined, {
-            chain: suspect.chain,
-            address: suspect.address,
-            pending: suspect.pending.toString(),
-            latest: suspect.latest.toString(),
-            open: suspect.open,
-            used: suspect.used.toString(),
-          }),
+        halted: () => this.stopped,
+        onSuspectNonce: ({ pending, latest, used, ...rest }) => this.stage('nonce.suspect', undefined, undefined, { ...rest, pending: pending.toString(), latest: latest.toString(), used: used.toString() }),
       });
       this.drivers.set(chain, driver);
     }
@@ -283,11 +276,11 @@ export class Executor {
     if (this.started && !this.stopped) return;
     this.started = true;
     this.stopped = false;
+    this.canton?.start();
+    // A sweep still running from before a stop() + start() does not loop again: only the current timer does.
     const sweep = () => {
-      this.sweep = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => {
-        if (this.stopped) return;
-        void this.claim().then(() => this.topUpConfigured()).finally(sweep);
-      });
+      const timer: Cancel = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => void this.claim().then(() => (this.sweep === timer ? this.topUpConfigured() : undefined)).finally(() => this.stopped || this.sweep !== timer || sweep()));
+      this.sweep = timer;
     };
     sweep();
     await this.resume();
@@ -298,6 +291,7 @@ export class Executor {
     this.stopped = true;
     this.canton?.stop();
     this.sweep?.();
+    for (const wake of this.wakers) wake();
     for (const tracker of this.trackers.values()) tracker.cancel?.();
     this.trackers.clear();
   }
@@ -333,6 +327,7 @@ export class Executor {
    */
   private async claim(): Promise<void> {
     for (const chain of Object.keys(this.options.fillSigners) as EvmChainId[]) {
+      if (this.stopped) return;
       const driver = this.driver(chain);
       if (!driver) continue;
       try {
@@ -342,6 +337,11 @@ export class Executor {
         this.options.logger.warn('delivery: nonce sweep failed', { chain, error: reasonOf(error) });
       }
     }
+  }
+
+  private async claimChainUnlessStopped(driver: TransactionDriver): Promise<void> {
+    if (!this.stopped) await this.claimChain(driver);
+    if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
   }
 
   /** Claims the expired leases of `driver`'s key and drives every open nonce this replica holds with a transaction on it. */
@@ -362,6 +362,7 @@ export class Executor {
     const highest = open.filter((r) => r.transactions.length > 0).reduce<bigint>((max, r) => (r.nonce > max ? r.nonce : max), -1n);
     const now = await store.now();
     for (const record of open) {
+      if (this.stopped) return;
       if (record.nonce >= highest || record.transactions.length > 0 || record.owner !== instanceId || record.expiresAtMs <= now) continue;
       try {
         const gap = await driver.withEmptyNonce(record, async (lease) => ({ lease, tx: await driver.sendKeepingRecord(lease, { to: driver.address, data: '0x', value: 0n }, TRANSFER_GAS, await driver.marketFees(), { kind: 'cancel' }, clock.now()) }));
@@ -381,15 +382,14 @@ export class Executor {
    * `TransactionDriver.withNonce`.
    */
   async acquire<T>(driver: TransactionDriver, use: (lease: NonceLease) => Promise<T>): Promise<T> {
-    await this.claimChain(driver);
+    await this.claimChainUnlessStopped(driver);
     return driver.withNonce(use);
   }
 
   /** Recovers an unlinked settle before a new nonce can be allocated, fenced by the current nonce lease. */
   async recoverSettlement(driver: TransactionDriver, orderHash: Hex, attempt: number, call: TransactionCall): Promise<{ lease: NonceLease; tx: InFlightTransaction } | undefined> {
-    const { store } = this.options;
-    await this.claimChain(driver);
-    for (const record of await store.nonces.listOpen(driver.chain, driver.address)) {
+    await this.claimChainUnlessStopped(driver);
+    for (const record of await this.options.store.nonces.listOpen(driver.chain, driver.address)) {
       if (!record.transactions.some((tx) => tx.kind === 'settle' && tx.orderHash === orderHash && tx.attempt === attempt)) continue;
       return driver.withNonceWork(record, () => recoverRecordedSettle(this.options, driver, record, orderHash, attempt, call));
     }
@@ -404,7 +404,7 @@ export class Executor {
    */
   deliver(orderHash: Hex, attempt: number): Promise<DeliveryResult> {
     const k = `${orderHash.toLowerCase()}:${attempt}`;
-    const running = this.busy.get(k);
+    const running = this.stopped ? Promise.resolve<DeliveryResult>({ status: 'waiting', detail: 'delivery stopped' }) : this.busy.get(k);
     if (running) return running;
     const work = this.run(orderHash.toLowerCase() as Hex, attempt)
       .catch((error: unknown): DeliveryResult => {
@@ -579,26 +579,30 @@ export class Executor {
   /**
    * Waits until the router may move `amount` of `token` from the delivery key,
    * approving it when it cannot. `true` when it may; `'retry'` on a failure
-   * that may pass; `'lost'` when `hold` reports the attempt's claim gone; else
+   * that may pass or once stopped; `'lost'` when `hold` reports the attempt's claim gone; else
    * why it never will (a reverted approve, the fee ceiling, the guard). The claim is renewed on every round.
    */
   private async ensureAllowance(driver: TransactionDriver, readers: ChainReaders, token: Hex, amount: bigint, guard: () => boolean, hold: () => Promise<boolean>): Promise<true | 'retry' | 'lost' | string> {
     for (;;) {
+      if (this.stopped) return 'retry';
       if (!(await hold())) return 'lost';
-      let allowance: bigint;
-      try {
-        allowance = await erc20Allowance(readers.client, token, driver.address, readers.router.address);
-      } catch {
-        return 'retry';
-      }
+      if (this.stopped) return 'retry';
+      const allowance = await erc20Allowance(readers.client, token, driver.address, readers.router.address).catch(() => undefined);
+      // A stop during the claim renewal or the read: nothing is decided or sent for the stopped replica.
+      if (allowance === undefined || this.stopped) return 'retry';
       if (allowance >= amount) return true;
       if (guard()) return `allowance ${allowance} < ${amount} and no time left to approve`;
       try {
         await this.approve(driver, readers, token, amount, allowance);
       } catch (error) {
-        return finalApproveFailure(error) ?? 'retry';
+        return this.stopped ? 'retry' : (finalApproveFailure(error) ?? 'retry');
       }
-      await this.sleep(this.delivery.pollIntervalMs);
+      await new Promise<void>((resolve) => {
+        if (this.stopped) return resolve();
+        const wake = () => (this.wakers.delete(wake), cancel(), resolve());
+        this.wakers.add(wake);
+        const cancel = this.options.clock.schedule(this.delivery.pollIntervalMs, wake);
+      });
     }
   }
 
@@ -1052,14 +1056,10 @@ export class Executor {
     const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
     if (recorded) { if (recorded.owner === instanceId) this.track(driver, recorded); return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash }; }
     const at = clock.now() + this.delivery.pollIntervalMs;
-    if (at + readers.config.sendGuardSec * 1000 > validUntilMs) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
+    if (at + readers.config.sendGuardSec * 1000 > validUntilMs && !this.stopped) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
     if (!this.stopped) clock.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));
     this.options.logger.warn('delivery: not sent yet, retrying', { orderHash, attempt, detail });
     return { status: 'waiting', detail };
-  }
-
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => this.options.clock.schedule(ms, resolve));
   }
 
   private stage(stage: FillerStage, orderHash: Hex | undefined, attempt: number | undefined, detail: Readonly<Record<string, string | number | boolean>>): void {

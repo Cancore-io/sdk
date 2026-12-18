@@ -102,10 +102,10 @@ export class UnsupportedVersionError extends GatewayError {
   override readonly name = 'UnsupportedVersionError';
 }
 
-/** `stop()` was called while `start()` was still waiting for the first login. */
+/** `stop()` was called: while `start()` was still waiting for the first login, or before a transaction was signed or sent. */
 export class FillerStoppedError extends Error {
   override readonly name = 'FillerStoppedError';
-  constructor() {
-    super('@cancore/trader/filler: stopped before the first login completed');
+  constructor(detail = 'stopped before the first login completed') {
+    super(`@cancore/trader/filler: ${detail}`);
   }
 }

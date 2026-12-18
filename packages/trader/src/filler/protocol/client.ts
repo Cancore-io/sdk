@@ -142,6 +142,7 @@ export class FillerProtocolClient implements SessionListener {
    */
   start(): Promise<void> {
     const session = this.requireSession();
+    if (this.stopped) return Promise.reject(new FillerStoppedError());
     return new Promise<void>((resolve, reject) => {
       this.started = { resolve, reject };
       session.start();
@@ -185,9 +186,10 @@ export class FillerProtocolClient implements SessionListener {
    * repeated consent or receipt with the same ack (§6).
    */
   async submitTicket(request: TicketAction): Promise<void> {
+    if (this.stopped) throw new Error('filler-gateway: stopped, the ticket action is not sent');
     let ack: VerifiedFrame | undefined;
     try {
-      ack = await this.requireRest().postTicket(request);
+      ack = await this.requireRest().postTicket(request, () => this.stopped);
     } catch (error) {
       if (!heldAlready(request.action, error)) throw error;
       if (error.code === 'TICKET_CLOSED') this.declineMetClosedTicket(request.message as TicketDecline);

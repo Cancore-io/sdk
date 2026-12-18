@@ -6,8 +6,8 @@ import { FillerChains, hashFillProof, hashOrder, type ChainConfig, type OpenDept
 import { decodeParams, encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
 import { ChainReadError } from '../chain/client';
 import { RouterReader } from '../chain/router';
-import { Executor } from '../delivery/executor';
-import { LeaseLostError } from '../delivery/transactions';
+import { DEFAULT_DELIVERY, Executor } from '../delivery/executor';
+import { LeaseLostError, TransactionDriver } from '../delivery/transactions';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { EvmRpcRequest } from '../rpc';
@@ -183,7 +183,7 @@ async function world(options: { refundAfterS?: number; proofWindowS?: bigint; fi
     nextSettler.register();
     return { executor: nextExecutor, settler: nextSettler };
   };
-  return { clock, src, router, store, order, orderHash, proof, digestOf, delivery, events, logger, executor, settler, handlers, ready, pulls, tick, push, settles, stages, settlement, attestation, refundAfter, repayTo, restart, signer };
+  return { clock, src, router, store, order, orderHash, proof, digestOf, delivery, events, logger, chains, executor, settler, handlers, ready, pulls, tick, push, settles, stages, settlement, attestation, refundAfter, repayTo, restart, signer };
 }
 
 const payee = (w: Awaited<ReturnType<typeof world>>) => w.src.token(INPUT).balances.get(`0x${w.repayTo.slice(26)}`) ?? 0n;
@@ -877,7 +877,9 @@ describe('write-ahead settlement recovery (CAN-1856 R2)', () => {
     w.executor.stop();
     const [record] = await w.store.nonces.listOpen(SRC, fillSigner.address);
     const tx = record!.transactions[0]!;
-    const driver = w.executor.driver(SRC)!;
+    // The executor is stopped (its tracker stays out of the way) and refuses to send: the recovery runs on a driver of its own.
+    const { feeBumpPercent, gasLimitMarginPercent, nonceLeaseTtlMs } = DEFAULT_DELIVERY;
+    const driver = new TransactionDriver({ chain: SRC, client: w.chains.get(SRC)!.client, signer: w.signer, store: w.store, owner: 'r1', leaseTtlMs: nonceLeaseTtlMs, fees: { feeBumpPercent, gasLimitMarginPercent }, logger: w.logger });
     const settle = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'settle');
     const [order, proof] = decodeParams(settle.inputs!, `0x${tx.data.slice(10)}`);
     const call = { to: tx.to, value: tx.value, data: encodeFunctionCall(settle, [order, proof, []]) };
@@ -1159,5 +1161,90 @@ describe('CAN-2713: checkSettle — settle checked without sending', () => {
     const w = await world();
     await expect(w.settler.checkSettle(w.orderHash)).rejects.toMatchObject({ reason: 'not-ready' });
     await untouched(w);
+  });
+});
+
+// BUG-1915: a second start() never adds a second sweep loop, and a stop() during a sweep leaves no timer behind.
+describe('BUG-1915: Settler start/stop', () => {
+  test('BUG-1915 start() twice keeps one sweep loop; stop() during a sweep schedules no further one', async () => {
+    const w = await world();
+    const before = w.clock.pending;
+    w.settler.start();
+    const running = w.clock.pending;
+    w.settler.start();
+    expect(w.clock.pending).toBe(running);
+    w.clock.advance(5_000);
+    w.settler.stop();
+    await flush();
+    expect(w.clock.pending).toBe(before);
+  });
+  test('BUG-1915 stop() + start() during a sweep: the old sweep does not loop again, one loop runs', async () => {
+    const w = await world();
+    let releaseSweep!: () => void;
+    const sweeping = new Promise<void>((resolve) => (releaseSweep = resolve));
+    const list = jest.spyOn(w.store, 'listOpenOrders').mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+      await sweeping;
+      return [];
+    });
+    w.settler.start();
+    w.clock.advance(5_000);
+    await flush();
+    expect(list).toHaveBeenCalledTimes(2);
+    w.settler.stop();
+    w.settler.start();
+    const running = w.clock.pending;
+    releaseSweep();
+    await flush();
+    expect(w.clock.pending).toBe(running);
+    w.settler.stop();
+  });
+
+  test('BUG-1915 stop() while the first open order is swept: the next order is not read', async () => {
+    const w = await world();
+    const other = `0x${'ef'.repeat(32)}` as Hex;
+    jest.spyOn(w.store, 'listOpenOrders').mockResolvedValue([w.orderHash, other]);
+    let releaseFirst!: () => void;
+    const first = new Promise<void>((resolve) => (releaseFirst = resolve));
+    const withOrder = w.store.withOrder.bind(w.store);
+    const read: Hex[] = [];
+    jest.spyOn(w.store, 'withOrder').mockImplementation(async (hash, work) => {
+      read.push(hash);
+      if (hash === w.orderHash && read.length === 1) await first;
+      return withOrder(hash, work);
+    });
+    const sweeping = w.settler.sweep();
+    await flush();
+    expect(read).toEqual([w.orderHash]);
+    w.settler.stop();
+    releaseFirst();
+    await sweeping;
+    expect(read).not.toContain(other);
+  });
+  test('BUG-1915 stop() while the settle takes its nonce: nothing is signed, the settlement claim is released, nothing is refused', async () => {
+    const w = await world();
+    let releaseNonce!: () => void;
+    const nonce = new Promise<void>((resolve) => (releaseNonce = resolve));
+    const request = w.src.request.bind(w.src);
+    let held = false;
+    w.src.request = async <T>(r: EvmRpcRequest): Promise<T> => {
+      if (r.method === 'eth_getTransactionCount' && !held) {
+        held = true;
+        await nonce;
+      }
+      return request<T>(r);
+    };
+    const settling = w.handlers.get('settle.attestations')!(w.delivery());
+    await flush();
+    expect(held).toBe(true);
+    w.settler.stop();
+    w.executor.stop();
+    releaseNonce();
+    await settling;
+    await flush();
+    expect(w.signer.signTransaction).not.toHaveBeenCalled();
+    expect(w.settles()).toHaveLength(0);
+    expect(await w.settlement()).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+    expect(w.stages('settle.sent')).toHaveLength(0);
+    expect(w.stages('settle.refused')).toHaveLength(0);
   });
 });

@@ -136,12 +136,12 @@ export class Settler {
 
   /** Sweeps now and then every `pullIntervalMs`. */
   start(): void {
+    if (this.timer && !this.stopped) return;
     this.stopped = false;
+    // A sweep still running from before a stop() + start() does not loop again: only the current timer does.
     const loop = () => {
-      this.timer = this.options.clock.schedule(this.settings.pullIntervalMs, () => {
-        if (this.stopped) return;
-        void this.sweep().finally(loop);
-      });
+      const timer: Cancel = this.options.clock.schedule(this.settings.pullIntervalMs, () => void this.sweep().finally(() => this.stopped || this.timer !== timer || loop()));
+      this.timer = timer;
     };
     void this.sweep();
     loop();
@@ -212,6 +212,7 @@ export class Settler {
     }
     for (const hash of this.refundAfters.keys()) if (!orders.includes(hash)) this.refundAfters.delete(hash);
     for (const orderHash of orders) {
+      if (this.stopped) return;
       try {
         const s = await this.load(orderHash);
         if (!s) continue;
@@ -530,8 +531,7 @@ export class Settler {
       const submitted = await canton.run(
         'intent.settle',
         { orderHash },
-        checkIntentSettle({ publicKey: canton.publicKey, party, intent, feeBps: BigInt(built.order.feeBps as string), proof: expected, entryCid: registered.registry.entryCid, factories: canton.registries }),
-      );
+        checkIntentSettle({ publicKey: canton.publicKey, party, intent, feeBps: BigInt(built.order.feeBps as string), proof: expected, entryCid: registered.registry.entryCid, factories: canton.registries }), { halted: () => this.stopped });
       updateId = submitted.updateId ?? submitted.operationId;
     } catch (error) {
       await this.release(orderHash);

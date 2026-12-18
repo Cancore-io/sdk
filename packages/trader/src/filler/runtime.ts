@@ -32,6 +32,36 @@ export const systemClock: Clock = {
   },
 };
 
+/**
+ * `clock` until `stop()`, which cancels every callback still pending and drops any scheduled after it: no timer of a
+ * stopped filler fires. A promise waiting on a cancelled callback never settles.
+ */
+export function stoppableClock(clock: Clock): Clock & { stop(): void } {
+  const pending = new Set<{ cancel: Cancel }>();
+  let stopped = false;
+  return {
+    now: () => clock.now(),
+    schedule(delayMs, callback) {
+      if (stopped) return () => undefined;
+      const timer: { cancel: Cancel } = { cancel: () => undefined };
+      pending.add(timer);
+      timer.cancel = clock.schedule(delayMs, () => {
+        pending.delete(timer);
+        callback();
+      });
+      return () => {
+        pending.delete(timer);
+        timer.cancel();
+      };
+    },
+    stop() {
+      stopped = true;
+      for (const timer of pending) timer.cancel();
+      pending.clear();
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Logger
 // ---------------------------------------------------------------------------

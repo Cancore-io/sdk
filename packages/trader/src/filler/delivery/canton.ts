@@ -45,7 +45,7 @@ import { keccak_256 } from '@noble/hashes/sha3.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { CantonRefusal, RegistryTransferRefusal } from '../canton/legs';
 import { CantonSubmitUnknown, type CantonOperations } from '../canton/operations';
-import { GatewayError } from '../errors';
+import { FillerStoppedError, GatewayError } from '../errors';
 import type { EventSink, FillerEvent } from '../events';
 import type { Clock, Logger } from '../runtime';
 import type { FillerStore, FillRecord, TicketRecord } from '../store';
@@ -88,6 +88,10 @@ export class CantonDelivery {
   private stopped = false;
 
   constructor(private readonly options: CantonDeliveryOptions) {}
+
+  start(): void {
+    this.stopped = false;
+  }
 
   stop(): void {
     this.stopped = true;
@@ -146,8 +150,10 @@ export class CantonDelivery {
         repayTo: identity.repayTo,
         order: { recipient: offer.order.recipient, outputAsset: offer.order.outputAsset, minReceived: offer.order.minReceived, fillDeadline: offer.order.fillDeadline },
         amountOut: offer.amountOut,
-      }, { onSigned });
+      }, { onSigned, halted: () => this.stopped });
     } catch (error) {
+      // Stopped before the first submit: nothing reached the ledger, the attempt is free for the next start, not signed by this try.
+      if (error instanceof FillerStoppedError) return this.release(orderHash, attempt, signedBefore ? undefined : sentAtMs).then(() => ({ status: 'waiting', detail: 'delivery stopped' }));
       return this.failed(ticket, error, signedNow || signedBefore, validUntilMs, again);
     }
 
@@ -289,11 +295,14 @@ export class CantonDelivery {
     });
   }
 
-  private async release(orderHash: Hex, attempt: number): Promise<void> {
+  /** Frees this replica's claim; `unsentAtMs` is the `sentAtMs` this try wrote but never submitted under, dropped so the next try is not taken as signed. */
+  private async release(orderHash: Hex, attempt: number, unsentAtMs?: number): Promise<void> {
     const { store, instanceId } = this.options;
     await store.withOrder(orderHash, async (tx) => {
       const fill = await tx.getFill(attempt);
-      if (fill?.state === 'pending' && fill.owner === instanceId) await tx.putFill({ ...fill, leaseUntilMs: 0, updatedAtMs: await store.now() });
+      if (fill?.state !== 'pending' || fill.owner !== instanceId) return;
+      const { sentAtMs, ...unsent } = fill;
+      await tx.putFill({ ...(sentAtMs !== undefined && sentAtMs === unsentAtMs ? unsent : fill), leaseUntilMs: 0, updatedAtMs: await store.now() });
     });
   }
 

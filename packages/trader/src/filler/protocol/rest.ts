@@ -48,7 +48,7 @@ import {
   type TicketIntentMessage,
   type TicketReceiptMessage,
 } from '@cancore/contracts';
-import { GatewayError } from '../errors';
+import { FillerStoppedError, GatewayError } from '../errors';
 import type { Cancel, Clock, HttpFetch, Logger } from '../runtime';
 import { signTypedDataChecked, type QuoteSigner } from '../signer';
 import type { Sealer } from './envelope';
@@ -143,10 +143,10 @@ export class GatewayRest {
    * returns the verified `ticket.intent.ack`; a receipt or decline returns
    * nothing (`{}`).
    */
-  async postTicket(request: TicketAction): Promise<VerifiedFrame | undefined> {
+  async postTicket(request: TicketAction, halted?: () => boolean): Promise<VerifiedFrame | undefined> {
     const { orderHash, attempt } = request.message;
     const path = `/v1/filler/tickets/${encodeURIComponent(orderHash)}/${attempt}/${request.action}`;
-    const { text } = await this.authed('POST', path, 'ticket', JSON.stringify(request.message), TICKET_POST_TIMEOUT_MS);
+    const { text } = await this.authed('POST', path, 'ticket', JSON.stringify(request.message), TICKET_POST_TIMEOUT_MS, halted);
     if (request.action !== 'intent') return undefined;
     const check = verifyGatewayObject(parseJson(text, path), utf8(text), this.expect);
     const now = this.options.clock.now();
@@ -226,9 +226,9 @@ export class GatewayRest {
    * the `cantonPrepare` class (an hourly budget), a submit in `canton`: a spent
    * prepare budget never holds back the submit of a prepared operation.
    */
-  async postCanton(action: 'prepare' | 'submit', message: CantonPrepare | CantonSubmit): Promise<VerifiedFrame> {
+  async postCanton(action: 'prepare' | 'submit', message: CantonPrepare | CantonSubmit, halted?: () => boolean): Promise<VerifiedFrame> {
     const path = `/v1/filler/canton/${action}`;
-    const { text } = await this.authed('POST', path, action === 'prepare' ? 'cantonPrepare' : 'canton', JSON.stringify(message));
+    const { text } = await this.authed('POST', path, action === 'prepare' ? 'cantonPrepare' : 'canton', JSON.stringify(message), undefined, halted);
     const expected = action === 'prepare' ? 'canton.prepared' : 'canton.submitted';
     const check = verifyGatewayObject(parseJson(text, path), utf8(text), this.expect);
     if (!check.ok || check.verified.frame.type !== expected) {
@@ -339,17 +339,16 @@ export class GatewayRest {
    * A bearer call of `rateClass`; refused locally while that class is paused.
    * On 401 the token is renewed once and the call repeated. `timeoutMs` bounds
    * the wait for a token and the request each; a timed-out wait sends nothing.
+   * Once `halted`, nothing is sent: checked after the token wait, right before each send, the repeat included.
    */
-  private async authed(method: 'GET' | 'POST', path: string, rateClass: RateClass, body?: string, timeoutMs?: number): Promise<Reply> {
+  private async authed(method: 'GET' | 'POST', path: string, rateClass: RateClass, body?: string, timeoutMs?: number, halted?: () => boolean): Promise<Reply> {
     for (let round = 0; ; round++) {
       this.limits.check(rateClass, `${method} ${path}`);
       const token = timeoutMs === undefined ? await this.validToken() : await this.within(this.validToken(), timeoutMs, `${method} ${path} waiting for a token`);
+      if (halted?.()) throw new FillerStoppedError(`${method} ${path}: stopped, nothing is sent`);
       const response = await this.call(method, path, body, token.token, timeoutMs);
-      if (response.status === 401 && round === 0) {
-        this.dropToken(token.token);
-        continue;
-      }
-      return this.ok(response, path, rateClass);
+      if (response.status !== 401 || round > 0) return this.ok(response, path, rateClass);
+      this.dropToken(token.token);
     }
   }
 

@@ -396,6 +396,33 @@ describe('login: REST first, then the WebSocket with the token (protocol ยง3.5 ย
     expect(h.requests('/v1/filler/auth/challenge')).toHaveLength(2);
   });
 
+  test('BUG-1915 start() after stop() rejects FillerStoppedError at once and opens no socket', async () => {
+    const h = harness();
+    await h.client.stop();
+    await expect(h.client.start()).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.ws.sockets).toHaveLength(0);
+  });
+
+  test.each([
+    ['the first login', 0],
+    ['the login again after a 401', 1],
+  ])('BUG-1915 stop() while the token for a ticket POST is awaited (%s): the ticket action is not posted', async (_name, refusals) => {
+    const h = harness();
+    const path = `/v1/filler/tickets/${ORDER_HASH}/1/decline`;
+    h.http.routes[`POST ${path}`] = () => ({ status: 401, body: h.gateway.frame({ type: 'error', code: 'UNAUTHENTICATED', message: 'expired' }) });
+    const challenge = h.gw.routes['GET /v1/filler/auth/challenge']!;
+    let release: () => void = () => undefined;
+    h.http.routes['GET /v1/filler/auth/challenge'] = (request) =>
+      h.requests('/v1/filler/auth/challenge').length > refusals ? new Promise((resolve) => (release = () => resolve(challenge(request)))) : challenge(request);
+    const decline = await h.client.seal<TicketDecline>({ type: 'ticket.decline', id: 'd-1', orderHash: ORDER_HASH, attempt: 1, reason: 'NO_INVENTORY' });
+    const posted = h.client.submitTicket({ action: 'decline', message: decline });
+    await settle();
+    await h.client.stop();
+    release();
+    await expect(posted).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.requests(path)).toHaveLength(refusals);
+  });
+
   test('stop() before the first login rejects start() with FillerStoppedError', async () => {
     const h = harness();
     const started = h.client.start();

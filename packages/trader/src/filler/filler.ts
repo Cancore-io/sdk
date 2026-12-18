@@ -10,7 +10,7 @@ import { isEvmChainId, type EvmChainId } from './chains';
 import { FillerChains, type ChainConfig } from './chain';
 import { TicketVerifier, type EscrowVerification } from './tickets/checks';
 import { DEFAULT_OFFER_REPLY_MARGIN_MS, TicketDesk, type TicketOfferHook } from './tickets/desk';
-import { FillerConfigError, NotImplementedError } from './errors';
+import { FillerConfigError, FillerStoppedError, NotImplementedError } from './errors';
 import { Executor, type DeliveryOptions } from './delivery/executor';
 import { DEFAULT_SETTLEMENT, Settler, type SettleCheck, type SettlementOptions } from './settlement/settler';
 import { FillerProtocolClient, DEFAULT_REST_POLL_INTERVAL_MS } from './protocol/client';
@@ -39,7 +39,7 @@ import { registriesProblem, type CantonTransferFactory } from './canton/factorie
 import { CantonOperations, type CantonPartySigner } from './canton/operations';
 import type { CantonLedger } from './ledger';
 import type { EvmRpcMap } from './rpc';
-import { silentLogger, systemClock, type Clock, type HttpFetch, type Logger, type WebSocketFactory } from './runtime';
+import { silentLogger, systemClock, stoppableClock, type Clock, type HttpFetch, type Logger, type WebSocketFactory } from './runtime';
 import type { FillSigner, QuoteSigner } from './signer';
 import type { FillerStore } from './store';
 
@@ -579,6 +579,9 @@ export function createFiller(config: FillerConfig): Filler {
   let reconfirmHook: ReconfirmHook | undefined;
   let ticketHook: TicketOfferHook | undefined;
   let starting: Promise<void> | undefined;
+  let stopped = false;
+  // Tickets, delivery and settlement schedule on this clock, so stop() leaves none of their timers behind.
+  const timers = stoppableClock(clock);
   new QuoteDesk({
     cantonEnabled: Boolean(config.canton),
     fillerId: config.fillerId,
@@ -608,7 +611,7 @@ export function createFiller(config: FillerConfig): Filler {
     cantonEnabled: Boolean(config.canton),
     ...(config.canton ? { cantonSendGuardSec: config.canton.destination.sendGuardSec } : {}),
     messageSigner: config.quoteSigner,
-    clock,
+    clock: timers,
     logger,
     events,
     nextId,
@@ -626,7 +629,7 @@ export function createFiller(config: FillerConfig): Filler {
     ...(cantonParty ? { cantonParty } : {}),
     receipted: (orderHash, attempt) => tickets.receipted(orderHash, attempt),
     instanceId,
-    clock,
+    clock: timers,
     logger,
     events,
     ...(config.delivery ? { delivery: config.delivery } : {}),
@@ -643,7 +646,7 @@ export function createFiller(config: FillerConfig): Filler {
     protocol,
     fillerId: config.fillerId,
     instanceId,
-    clock,
+    clock: timers,
     logger,
     events,
     ...(config.settlement ? { settlement: config.settlement } : {}),
@@ -668,14 +671,21 @@ export function createFiller(config: FillerConfig): Filler {
       if (!reconfirmHook) throw new FillerConfigError('onReconfirm', 'register the hook before start()');
       if (!ticketHook) throw new FillerConfigError('onTicketOffer', 'register the hook before start()');
       if (!context.fetch) throw new FillerConfigError('fetch', 'no global fetch; pass an HttpFetch for the REST fallback');
-      await probeFinalityTags(chains);
-      // Delivery does not wait for filler-gateway: receipted attempts and in-flight nonces resume from the store at once.
-      void delivery.start().catch((error: unknown) => logger.error('delivery: resume failed', { error: String(error) }));
-      settler.start();
-      starting ??= protocol.start();
+      if (stopped) throw new FillerStoppedError();
+      starting ??= (async () => {
+        // A failed probe starts nothing, so start() may be called again.
+        await probeFinalityTags(chains).catch((error: unknown) => { starting = undefined; throw error; });
+        if (stopped) throw new FillerStoppedError();
+        // Delivery does not wait for filler-gateway: receipted attempts and in-flight nonces resume from the store at once.
+        void delivery.start().catch((error: unknown) => logger.error('delivery: resume failed', { error: String(error) }));
+        settler.start();
+        await protocol.start();
+      })();
       return starting;
     },
     async stop() {
+      stopped = true;
+      timers.stop();
       settler.stop();
       delivery.stop();
       await protocol.stop();
