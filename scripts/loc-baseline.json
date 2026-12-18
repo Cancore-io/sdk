@@ -1,5 +1,5 @@
 {
-  "packages/botd/src/daemon.ts": 1015,
+  "packages/botd/src/daemon.ts": 815,
   "packages/client/src/dvp-prepared.fixture.ts": 538,
   "packages/client/src/dvp-verify.ts": 1287,
   "packages/client/src/selfcustody.ts": 1691,

@@ -1,6 +1,6 @@
 {
   "packages/botd/src/cli.ts": 32,
-  "packages/botd/src/daemon.ts": 76,
+  "packages/botd/src/daemon.ts": 58,
   "packages/botd/src/engine/index.ts": 15,
   "packages/botd/src/riskgate.ts": 35,
   "packages/botd/src/service/index.ts": 18,
