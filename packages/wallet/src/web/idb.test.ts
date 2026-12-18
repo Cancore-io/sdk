@@ -315,7 +315,7 @@ describe('idb keystore', () => {
       const open = idb.open;
       idb.open = () => {
         const request = open();
-        queueMicrotask(() => request.onblocked?.());
+        void Promise.resolve().then(() => request.onblocked?.());
         return request;
       };
       const reading = getPersistedWallet();
@@ -333,7 +333,7 @@ describe('idb keystore', () => {
       const failure = new Error('open failed');
       const request: { error?: Error; onblocked?: () => void; onerror?: () => void } = {};
       (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
-        queueMicrotask(() => {
+        void Promise.resolve().then(() => {
           request.onblocked?.();
           request.error = failure;
           request.onerror?.();
@@ -354,7 +354,7 @@ describe('idb keystore', () => {
       const db = { close: jest.fn() };
       const request: { result: typeof db; onblocked?: () => void; onsuccess?: () => void } = { result: db };
       (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
-        queueMicrotask(() => request.onblocked?.());
+        void Promise.resolve().then(() => request.onblocked?.());
         return request;
       };
       let settled = false;
