@@ -406,7 +406,7 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     executor.stop();
   });
 
-  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill, an unsigned claim, an EVM fill, attestations or a settlement held, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
+  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill or one sent with its update id, an unsigned claim, an EVM fill, attestations or a settlement held, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
     const attested = (tx: OrderTransaction) => tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: true, receivedAtMs: START });
     const settling = (tx: OrderTransaction) => tx.putSettlement({ orderHash: ORDER_HASH, attempt: 0, state: 'pending', chain: SOURCE, updatedAtMs: START });
     const cases: { ticket: (h: ReturnType<typeof harness>) => TicketRecord; fill: FillRecord; at: number; held?: (tx: OrderTransaction) => Promise<void> }[] = [
@@ -415,6 +415,7 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
       { ticket: (h) => expiredTicket(h, 'FILLED'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => receipted(h), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), state: 'confirmed', txRef: 'upd-1' }, at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), txRef: 'upd-1' }, at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: (({ sentAtMs: _s, ...unsigned }) => unsigned)(dead(START + 10_000)), at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), chain: SOURCE }, at: CANTON_LATE_COMMIT_MS },
       { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS - 1 },
