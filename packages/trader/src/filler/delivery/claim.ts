@@ -65,13 +65,13 @@ export async function releaseClaim({ store, instanceId }: ClaimOptions, orderHas
 export type CloseBy = 'claim' | bigint;
 
 /**
- * Whether a replica may change `fill` by `by`. A claim: a `pending` one that is
- * its own or ran out. A nonce: unless the record names another nonce — a replica
+ * Whether a replica may change `fill` by `by`. A claim: only its own `pending` one, even past its lease —
+ * the replica holding it may only be slow (BUG-1909). A nonce: unless the record names another nonce — a replica
  * that lost the attempt never overwrites the record of the one that took it over.
  */
-export function mayClose(fill: FillRecord, instanceId: string, now: number, by: CloseBy): boolean {
+export function mayClose(fill: FillRecord, instanceId: string, by: CloseBy): boolean {
   if (by !== 'claim') return fill.nonce === undefined || fill.nonce === by.toString();
-  return fill.state === 'pending' && (fill.owner === instanceId || (fill.leaseUntilMs ?? 0) <= now);
+  return fill.state === 'pending' && fill.owner === instanceId;
 }
 
 /**

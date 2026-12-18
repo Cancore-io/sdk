@@ -740,7 +740,7 @@ export class Executor {
       await store.withOrder(orderHash, async (otx) => {
         // No fill record: the replica that sent it died between the nonce journal and the record (N-15).
         const fill = (await otx.getFill(attempt)) ?? this.fillOf(chain, tx, await store.now());
-        if (fill.state === 'confirmed' || fill.state === 'failed' || (receipt.status === 0 && !mayClose(fill, this.options.instanceId, 0, t.lease.nonce))) return;
+        if (fill.state === 'confirmed' || fill.state === 'failed' || (receipt.status === 0 && !mayClose(fill, this.options.instanceId, t.lease.nonce))) return;
         await otx.putFill({
           ...fill,
           txRef: tx.hash,
@@ -1000,7 +1000,7 @@ export class Executor {
   private async setTxRef(orderHash: Hex, attempt: number, txHash: Hex, nonce: bigint): Promise<void> {
     await this.options.store.withOrder(orderHash, async (otx) => {
       const fill = await otx.getFill(attempt);
-      if (fill && (fill.state === 'sent' || fill.state === 'pending') && mayClose(fill, this.options.instanceId, 0, nonce)) await otx.putFill({ ...fill, txRef: txHash, updatedAtMs: await this.options.store.now() });
+      if (fill && (fill.state === 'sent' || fill.state === 'pending') && mayClose(fill, this.options.instanceId, nonce)) await otx.putFill({ ...fill, txRef: txHash, updatedAtMs: await this.options.store.now() });
     });
   }
 
@@ -1016,7 +1016,7 @@ export class Executor {
     return store.withOrder(orderHash, async (otx) => {
       const fill = await otx.getFill(attempt);
       const now = await store.now();
-      if (fill && !mayClose(fill, instanceId, now, by)) return false;
+      if (fill && !mayClose(fill, instanceId, by)) return false;
       if (fill && fill.state !== 'confirmed' && fill.state !== 'failed') await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: now });
       return true;
     });
