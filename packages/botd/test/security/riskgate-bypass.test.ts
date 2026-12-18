@@ -323,11 +323,12 @@ describe('BUG-1927 order.take books its reservation on disk before the take is q
     const load = r.deps.state.load.bind(r.deps.state);
     let loadsAfterGate = -1;
     r.engine.order = async (id) => ((loadsAfterGate = 0), order(id));
-    // Loads after the gate's read of the order: its recentCommands write, the pre-execute pause check, then
-    // execute's own snapshot, which still holds the booking the release drops before the booking write.
+    // Loads after the gate's read of the order: its fresh read after the fetches (BUG-1928), its recentCommands write,
+    // the pre-execute pause check, then execute's own snapshot, which still holds the booking the release drops before
+    // the booking write. Only that last one is outside the state queue: a release fired inside the queue deadlocks.
     r.deps.state.load = async () => {
       const snapshot = await load();
-      if (loadsAfterGate >= 0 && ++loadsAfterGate === 3) {
+      if (loadsAfterGate >= 0 && ++loadsAfterGate === 4) {
         loadsAfterGate = -1;
         r.engine.order = order;
         await r.dispatcher.handle(req('order.release', { orderId: 'again' }), owner);
