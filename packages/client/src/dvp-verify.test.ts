@@ -263,6 +263,16 @@ describe('anything else is refused before the key is touched', () => {
   test('a proposal whose legs differ from the order', async () => {
     await refused(verifyDvpPrepared('dvpCreateProposal', [await create({ ...LEGS, 'leg-main': { ...LEGS['leg-main']!, amount: '0.001' } })], terms(MAKER)), /maker's leg/);
   });
+  test('BUG-1920 a proposal that names one leg twice in its transfer legs: read as an object, the second would hide the first', async () => {
+    const twice = await remade(await create(), (decoded) => {
+      const versioned = decoded.transaction!.nodes.find((n) => n.nodeId === '0')!.versionedNode;
+      if (versioned.oneofKind !== 'v1' || versioned.v1.nodeType.oneofKind !== 'create' || versioned.v1.nodeType.create.argument?.sum.oneofKind !== 'record') throw new Error('node 0 is the proposal');
+      const legs = versioned.v1.nodeType.create.argument.sum.record.fields.find((f) => f.label === 'transferLegs')!.value!.sum;
+      if (legs.oneofKind !== 'textMap') throw new Error('transferLegs is a text map');
+      legs.textMap.entries.unshift({ key: 'leg-main', value: legs.textMap.entries.find((e) => e.key === 'leg-counter')!.value });
+    });
+    await refused(verifyDvpPrepared('dvpCreateProposal', [twice], terms(MAKER)), /transaction 0 carries a record that names a field twice or a text map that names a key twice/);
+  });
   test('a proposal whose expiry lies further ahead than the account allows', async () => {
     const far = await prepared(MAKER, [proposalCreate('0', { venue: VENUE, swapId: 'swap-1', legs: LEGS, approvers: [MAKER], expiresAt: new Date(Date.now() + 365 * 24 * 3_600_000).toISOString() })]);
     await refused(verifyDvpPrepared('dvpCreateProposal', [far], terms(MAKER)), /expiresAt is .* further ahead/);
@@ -1095,6 +1105,25 @@ describe('what a second, hostile reading of these verifiers found (CAN-2249)', (
     await refusedWith(verifySendPrepared([inDisclosed], sendTerms), /leg 0 carries a record that names a field twice/);
   });
 
+  test('BUG-1920 a node id said twice is refused before the tree is read by id: the hash itself will not take it (BUG-1898)', async () => {
+    const twice = await remade(await ccTransfer(), (decoded) => {
+      decoded.transaction!.nodes.push(decoded.transaction!.nodes.find((n) => n.nodeId === '0')!);
+    });
+    await refusedWith(verifySendPrepared([twice], sendTerms), /leg 0 cannot be read \(a node id appears twice\)/);
+  });
+
+  test('BUG-1920 a text map that names a key twice is refused, at any depth: read as an object, the last entry would hide the first', async () => {
+    const doubled = { sum: { oneofKind: 'textMap' as const, textMap: { entries: [{ key: 'leg', value: v.numeric('1000.0000000000') }, { key: 'leg', value: v.numeric('0.5000000000') }] } } };
+    for (const value of [doubled, v.list([doubled]), v.record({ inner: doubled })]) {
+      const inChoice = await remade(await ccTransfer(), (decoded) => {
+        const argument = exerciseIn(decoded, '0').chosenValue!.sum;
+        if (argument.oneofKind !== 'record') throw new Error('the choice argument is a record');
+        argument.record.fields.push({ label: 'extra', value });
+      });
+      await refusedWith(verifySendPrepared([inChoice], sendTerms), /leg 0 carries a record that names a field twice or a text map that names a key twice/);
+    }
+  });
+
   test.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])('a name the transaction supplies — %s — finds no pin and is refused as any unpinned name is', async (name) => {
     // An instrument id and a package name are the API's words: looked up as an own entry of the pins, they are just unknown.
     await refusedWith(verifyAcceptPrepared([await acceptTransferLeg({ party: BOT, sender: OWNER, instrument: { id: name, admin: CBTC.admin }, amount: '0.5' })], acceptTerms), /which is not an admin this SDK pins for it/);
@@ -1279,5 +1308,58 @@ describe('BUG-1899: the signers the ledger holds a node to are the ones the disc
     const fetchOf = (signatories: string[]) => allocation(() => {}, (id) => ({ nodes: [node(id(0), { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: credential.contractId, packageName: credential.packageName, templateId: credential.templateId, signatories, stakeholders: credential.stakeholders, actingParties: [DEV.utilityOperator], byKey: false } })], inputs: [credential] }));
     await expect(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf(credential.signatories)], terms(MAKER))).resolves.toBeUndefined();
     await refused(verifyDvpPrepared('dvpAllocateLeg', [await fetchOf([ISSUER])], terms(MAKER)), /node 10 runs under other signatories, stakeholders or template/);
+  });
+});
+
+describe('BUG-1917: a lock is what leaves the account, so it never pays for a burn as well', () => {
+  const extra = (legId: 'leg-main' | 'leg-counter', nodes: (id: (n: number) => string) => { nodes: DamlTransaction_Node[]; inputs?: Create[] }) =>
+    fund(legId, undefined, VENUE, { extra: nodes });
+  const counter = LEGS['leg-counter']!;
+
+  test('BUG-1917 an allocation of CBTC that locks the leg and burns another holding of the leg’s amount', async () => {
+    const other = holding('77'.repeat(34), MAKER, CBTC, LEGS['leg-main']!.amount);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-main', (id) => ({ nodes: [spend(id(0), other, MAKER)], inputs: [other] }))], terms(MAKER)), /spends more CBTC than the leg locks/);
+  });
+  test('BUG-1917 an allocation of CC that locks the leg and burns another Amulet of the leg’s amount', async () => {
+    const other = holding('77'.repeat(34), TAKER, CC, counter.amount);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-counter', (id) => ({ nodes: [spend(id(0), other, TAKER)], inputs: [other] }))], terms(TAKER)), /spends more Amulet than the leg locks/);
+  });
+  test('BUG-1917 a CC allocation may burn the holding fee its inputs accrued since their round, and not a unit more', async () => {
+    // An input of round 1 at 0.001 CC a round, spent into change of round 11: 0.01 CC accrued (the honest input's 10 units besides).
+    const old = holding('77'.repeat(34), TAKER, CC, '1', { round: 1, rate: '0.001' });
+    const tree = (change: string) => extra('leg-counter', (id) => {
+      const back = holding('78'.repeat(34), TAKER, CC, change, { round: 11 });
+      return { nodes: [spend(id(0), old, TAKER), createNode(id(1), back)], inputs: [old] };
+    });
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.99')], terms(TAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.9899999989')], terms(TAKER)), /spends more Amulet than the leg locks/);
+  });
+  test('BUG-1917 an Amulet look-alike the DSO does not sign, of a far-off round, frees no holding fee', async () => {
+    const old = holding('77'.repeat(34), TAKER, CC, counter.amount, { round: 1, rate: '1' });
+    const fake = { ...holding('78'.repeat(34), TAKER, CC, '0', { round: 1_000_000_000 }), signatories: [TAKER] };
+    await refused(
+      verifyDvpPrepared('dvpAllocateLeg', [await extra('leg-counter', (id) => ({ nodes: [spend(id(0), old, TAKER), createNode(id(1), fake)], inputs: [old] }))], terms(TAKER)),
+      /spends more Amulet than the leg locks/,
+    );
+  });
+  test('BUG-1917 an expired lock unlocked within the allocation is charged its holding fee once, not again on the Amulet it recreates', async () => {
+    // Splice's LockedAmulet_OwnerExpireLock recreates the Amulet with its old round; the transfer then spends that.
+    const expired = holding('77'.repeat(34), TAKER, CC, '1', { round: 1, rate: '0.001', lockedTo: CC.admin });
+    const unlocked = holding('79'.repeat(34), TAKER, CC, '1', { round: 1, rate: '0.001' });
+    const tree = (change: string) => extra('leg-counter', (id) => {
+      const back = holding('78'.repeat(34), TAKER, CC, change, { round: 11 });
+      return { nodes: [spend(id(0), expired, TAKER), createNode(id(1), unlocked), spend(id(2), unlocked, TAKER), createNode(id(3), back)], inputs: [expired] };
+    });
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.99')], terms(TAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tree('0.98')], terms(TAKER)), /spends more Amulet than the leg locks/);
+  });
+  test('BUG-1917 the holding fee an input accrued frees at most that input, however old it is', async () => {
+    // 10 rounds at 1 CC would free 10 CC; the 0.5 CC input caps it at 0.5, so burning it and a fresh 1 CC is refused.
+    const old = holding('77'.repeat(34), TAKER, CC, '0.5', { round: 1, rate: '1' });
+    const fresh = holding('79'.repeat(34), TAKER, CC, '1', { round: 11 });
+    const now = holding('78'.repeat(34), TAKER, CC, '0', { round: 11 });
+    const tree = (spent: Create[]) => extra('leg-counter', (id) => ({ nodes: [...spent.map((c, i) => spend(id(i), c, TAKER)), createNode(id(9), now)], inputs: spent }));
+    await expect(verifyDvpPrepared('dvpAllocateLeg', [await tree([old])], terms(TAKER))).resolves.toBeUndefined();
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [await tree([old, fresh])], terms(TAKER)), /spends more Amulet than the leg locks/);
   });
 });

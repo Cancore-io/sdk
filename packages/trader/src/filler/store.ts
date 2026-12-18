@@ -413,7 +413,7 @@ export interface FillerStore {
    * an `unsent` intent to `checking`, which reopens the order. Closed:
    * `settled`, or `failed` with a `reason` starting `refunded`. A `failed` fill never comes back (a signed Canton
    * claim ends `sent`, not `failed`); any other `failed` settlement is retried,
-   * and a `confirmed` one still waits for `order.settled`. A refunded order
+   * and a `confirmed` one waits for `order.settled`, or for the sweep to read the intent settled (BUG-1681). A refunded order
    * stays open while an attempt of it is a Canton delivery of unknown outcome
    * (`isCantonUnknown`) whose attestations are not verified (none yet, not
    * checked, or failed and replaceable), for `PROOF_AFTER_REFUND_MS` after the refund settlement's

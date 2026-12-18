@@ -23,6 +23,7 @@
 import { decodePreparedTransaction, hashPreparedTransactionV2 } from '@cancore/wallet/canton/proto';
 import type { DamlTransaction_Node, PreparedTransaction, Value } from '@canton-network/core-ledger-proto';
 import { deepFreeze, DEFAULT_HTLC_PACKAGES, instrumentKey } from './dvp-admins';
+import { accruedHoldingFee } from './dvp-holding-fee';
 
 export type DvpOperation = 'dvpCreateProposal' | 'dvpAcceptProposal' | 'dvpAllocateLeg' | 'dvpWithdrawAllocation';
 
@@ -220,11 +221,11 @@ async function readPrepared(tx: PreparedToSign, what: string, party: string, ref
       return type?.oneofKind === 'create' ? [type.create.argument] : type?.oneofKind === 'exercise' ? [type.exercise.chosenValue] : [];
     }),
   ];
-  if (values.some(repeatsLabel)) refuse(`${what} carries a record that names a field twice`);
+  if (values.some(repeatsLabel)) refuse(`${what} carries a record that names a field twice or a text map that names a key twice`);
   return decoded;
 }
 
-/** A record, anywhere inside a Daml value, with one label on two fields. */
+/** A record or a text map, anywhere inside a Daml value, with one label or key on two fields. */
 function repeatsLabel(value: Value | undefined): boolean {
   const sum = value?.sum;
   if (!sum) return false;
@@ -235,7 +236,7 @@ function repeatsLabel(value: Value | undefined): boolean {
   if (sum.oneofKind === 'list') return sum.list.elements.some(repeatsLabel);
   if (sum.oneofKind === 'optional') return repeatsLabel(sum.optional.value);
   if (sum.oneofKind === 'variant') return repeatsLabel(sum.variant.value);
-  if (sum.oneofKind === 'textMap') return sum.textMap.entries.some((e) => repeatsLabel(e.value));
+  if (sum.oneofKind === 'textMap') return new Set(sum.textMap.entries.map((e) => e.key)).size !== sum.textMap.entries.length || sum.textMap.entries.some((e) => repeatsLabel(e.value));
   if (sum.oneofKind === 'genMap') return sum.genMap.entries.some((e) => repeatsLabel(e.key) || repeatsLabel(e.value));
   return false;
 }
@@ -526,7 +527,7 @@ function checkTree(operation: DvpOperation, decoded: PreparedTransaction, nodes:
  *  - every holding created is the signer's: nothing leaves the account;
  *  - what is created locked is at most the leg's amount: no second lock rides along;
  *  - every holding consumed is the signer's, and one the transaction discloses or creates;
- *  - per instrument, what is consumed and not recreated is at most what the leg locks;
+ *  - per instrument, what is consumed and not returned unlocked is at most the leg's amount (CC: + accrued holding fee);
  *  - no party appears in any created contract or any choice argument but the signer, the venue,
  *    the leg's receiver and the registry's own parties (the factory's signatories and
  *    stakeholders): a transfer, lock or instruction for anyone else is refused;
@@ -553,8 +554,7 @@ function checkHoldings(decoded: PreparedTransaction, nodes: Nodes, terms: DvpTer
     const holding = holdingOf(type.create);
     if (!holding) continue;
     if (holding.owner !== party) return `it creates a holding owned by ${holding.owner}`;
-    add(holding.instrument, -holding.amount);
-    if (holding.locked) locked.set(holding.instrument, (locked.get(holding.instrument) ?? 0n) + holding.amount);
+    if (holding.locked) locked.set(holding.instrument, (locked.get(holding.instrument) ?? 0n) + holding.amount); else add(holding.instrument, -holding.amount);
   }
   const legKey = instrumentKey(leg.instrumentId.id);
   for (const [instrument, amount] of locked) {
@@ -564,7 +564,7 @@ function checkHoldings(decoded: PreparedTransaction, nodes: Nodes, terms: DvpTer
   if (typeof spent === 'string') return spent;
   for (const [instrument, amount] of spent) add(instrument, amount);
   for (const [instrument, spent] of net) {
-    const allowance = instrument === legKey ? units(leg.amount) : 0n;
+    const allowance = instrument !== legKey ? 0n : units(leg.amount) + (legKey === AMULET ? accruedHoldingFee(nodes, inputs, created, party, leg.instrumentId.admin) : 0n);
     if (spent > allowance) return `it spends more ${instrument} than the leg locks`;
   }
   return null;
@@ -1038,7 +1038,7 @@ export type Opened = Awaited<ReturnType<typeof openLeg>>;
 
 export const refuser = (operation: TokenOperation): Refuse => (reason) => { throw new UnverifiedTransactionError(operation, reason); };
 
-const AMULET = instrumentKey('Amulet');
+export const AMULET = instrumentKey('Amulet');
 const isAmulet = (instrument: string) => instrumentKey(instrument) === AMULET;
 
 /** The token standard's transfer interfaces, by module and entity: the anchor is the admin-signed contract the choice runs on. */
