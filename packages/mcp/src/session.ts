@@ -7,7 +7,7 @@ import {
   type TransferProposal,
 } from './client';
 import { isWebPage } from './browser';
-import { AGENT_SCOPES, awaitGrant, startAuthorization, type DeviceStart, type PollOutcome } from './device';
+import { AGENT_SCOPES, awaitGrant, startAuthorization, withoutTrailingSlash, type DeviceStart, type PollOutcome } from './device';
 import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
 
 export interface SessionConfig {
@@ -52,7 +52,7 @@ export class CancoreSession {
   #pending: { start: DeviceStart; expiresAt: number } | undefined;
 
   constructor(config: SessionConfig, deps: SessionDeps = {}) {
-    this.#config = config;
+    this.#config = { ...config, apiBaseUrl: withoutTrailingSlash(config.apiBaseUrl) };
     this.#deps = { fetchImpl: deps.fetchImpl ?? globalThis.fetch, ...deps };
     this.#grantPath = config.grantPath ?? defaultGrantPath();
   }
@@ -279,7 +279,7 @@ export class CancoreSession {
       if (err instanceof UnauthorizedError) {
         // The grant itself is refused: keeping it only produces the same failure
         // on every later call.
-        forgetGrant(this.#grantPath, this.#config.apiBaseUrl);
+        forgetGrant(this.#grantPath, this.#config.apiBaseUrl, grant.token);
         return { error: `${err.message} — run cancore_connect_wallet to ask the owner for a new one` };
       }
       if (err instanceof ForbiddenError) {

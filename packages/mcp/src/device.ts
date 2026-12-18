@@ -32,6 +32,11 @@ export const AGENT_SCOPES = ['agent:propose', 'agent:read', 'balances:read'] as 
 
 type Fetch = typeof globalThis.fetch;
 
+/** Grants are keyed by this exact string, the same as the CLI and the Go server write it (BUG-1947). */
+export function withoutTrailingSlash(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, '');
+}
+
 class DeviceHttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
@@ -59,7 +64,7 @@ export async function startAuthorization(
   appName: string,
   scopes: readonly string[] = AGENT_SCOPES,
 ): Promise<DeviceStart> {
-  const out = await postJson<Partial<DeviceStart>>(fetchImpl, `${baseUrl}/auth/device/authorize`, {
+  const out = await postJson<Partial<DeviceStart>>(fetchImpl, `${withoutTrailingSlash(baseUrl)}/auth/device/authorize`, {
     appName,
     scopes,
   });
@@ -87,7 +92,7 @@ export async function pollGrant(
   deviceCode: string,
 ): Promise<PollOutcome> {
   try {
-    return await postJson<PollOutcome>(fetchImpl, `${baseUrl}/auth/device/token`, { deviceCode });
+    return await postJson<PollOutcome>(fetchImpl, `${withoutTrailingSlash(baseUrl)}/auth/device/token`, { deviceCode });
   } catch (error) {
     if (error instanceof DeviceHttpError && error.status === 404) return { status: 'expired' };
     throw error;

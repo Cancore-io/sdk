@@ -42,6 +42,18 @@ test('one stand does not overwrite another', () => {
   expect(loadGrant(path, MAINNET)?.token).toBe('main');
 });
 
+// BUG-1947: a 401 for the old token must not erase the grant a forced reconnect stored meanwhile.
+test('BUG-1947 forgetting a refused token keeps a newer grant for the same stand', () => {
+  const path = tempPath();
+  saveGrant(path, DEV, { token: 'new', scopes: [], appName: 'Claude' });
+
+  forgetGrant(path, DEV, 'old');
+  expect(loadGrant(path, DEV)?.token).toBe('new');
+
+  forgetGrant(path, DEV, 'new');
+  expect(loadGrant(path, DEV)).toBeUndefined();
+});
+
 test('BUG-1635 replaces the file without writing new tokens into the old inode', () => {
   const path = tempPath();
   writeFileSync(path, '{}', { mode: 0o644 });

@@ -32,9 +32,12 @@ export function openBrowser(url: string, platform: NodeJS.Platform = process.pla
   return new Promise((resolve) => {
     try {
       const child = spawn(command, [...args, page.href], { stdio: 'ignore', detached: true, shell: false });
+      // spawn reports ENOENT/EACCES as a later 'error' event, never as a throw (BUG-1947).
       child.on('error', () => resolve(false));
-      child.unref();
-      resolve(true);
+      child.once('spawn', () => {
+        child.unref();
+        resolve(true);
+      });
     } catch {
       resolve(false);
     }

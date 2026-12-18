@@ -79,6 +79,35 @@ test('a refused grant is dropped, so the next call asks for a new one', async ()
   expect(loadGrant(path, API)).toBeUndefined();
 });
 
+// BUG-1947: a forced reconnect stores a new grant and revokes the old one while this call is in flight.
+test('BUG-1947 a 401 for the old grant keeps the grant stored meanwhile', async () => {
+  const path = tempPath();
+  saveGrant(path, API, { token: 'old', scopes: [], appName: 'Claude' });
+  const fetchImpl = (async () => {
+    saveGrant(path, API, { token: 'new', scopes: [], appName: 'Claude' });
+    return new Response(JSON.stringify({ message: 'revoked' }), { status: 401 });
+  }) as unknown as typeof globalThis.fetch;
+
+  const result = await session(path, fetchImpl).listIntents();
+
+  expect(result.error).toMatch(/cancore_connect_wallet/);
+  expect(loadGrant(path, API)?.token).toBe('new');
+});
+
+test('BUG-1947 a trailing slash on the gateway URL finds the grant stored without it', async () => {
+  const path = tempPath();
+  saveGrant(path, API, { token: 'tok', scopes: [], appName: 'Claude' });
+  const { fetchImpl, calls } = recordingFetch({ status: 200, body: [] });
+
+  const slashed = new CancoreSession({ apiBaseUrl: `${API}//`, appBaseUrl: APP, appName: 'Claude', grantPath: path }, { fetchImpl });
+  const result = await slashed.listIntents();
+
+  expect(result.error).toBeUndefined();
+  expect(calls[0]?.url.startsWith(`${API}/`)).toBe(true);
+  expect(calls[0]?.url).not.toContain(`${API}//`);
+  expect(calls[0]?.headers).toMatchObject({ authorization: 'Bearer tok' });
+});
+
 // A live grant that lacks a scope is not a broken grant. Dropping it would make
 // the owner re-approve for something they already approved.
 test('a scope refusal keeps the grant', async () => {

@@ -72,3 +72,17 @@ test.each([404, 503])('BUG-1634 maps only a 404 device poll to expiry (%i)', asy
   if (status === 404) await expect(result).resolves.toEqual({ status: 'expired' });
   else await expect(result).rejects.toMatchObject({ status });
 });
+
+// BUG-1947: `//auth/device/token` is a 404 on a strict router, which reads as an expired request.
+test('BUG-1947 a trailing slash on the gateway URL does not double the slash', async () => {
+  const urls: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    urls.push(url);
+    return new Response(JSON.stringify({ deviceCode: 'dc', userCode: 'u', status: 'pending' }), { status: 200 });
+  }) as unknown as typeof globalThis.fetch;
+
+  await startAuthorization(fetchImpl, `${API}/`, 'Claude');
+  await pollGrant(fetchImpl, `${API}//`, 'dc');
+
+  expect(urls).toEqual([`${API}/auth/device/authorize`, `${API}/auth/device/token`]);
+});

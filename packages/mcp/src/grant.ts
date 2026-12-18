@@ -78,9 +78,14 @@ export function saveGrant(path: string, baseUrl: string, grant: Omit<Grant, 'obt
   writeGrants(path, file);
 }
 
-export function forgetGrant(path: string, baseUrl: string): void {
+/**
+ * Pass the token that was refused: a forced reconnect may have stored a newer
+ * grant meanwhile, and dropping that one orphans a live token (BUG-1947).
+ */
+export function forgetGrant(path: string, baseUrl: string, refusedToken?: string): void {
   const file = readFile(path);
   if (!(baseUrl in file)) return;
+  if (refusedToken !== undefined && file[baseUrl]?.token !== refusedToken) return;
   delete file[baseUrl];
   writeGrants(path, file);
 }
