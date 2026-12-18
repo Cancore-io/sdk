@@ -1197,7 +1197,7 @@ describe('cancore-botd end to end: limits.set that fails after the new limits ap
       const raised = { ...LIMITS, maxOrderAmount: { CC: '200' }, maxOrderNotional: { USDCx: '50' } };
       const answered = call('limits.set', { limits: raised }, true);
       await expect(answered).rejects.toMatchObject({ code: ERROR.INTERNAL, data: { reason: 'applied_not_durable' } });
-      await expect(answered).rejects.toThrow(/limits applied, but not confirmed on disk.*recording this error in the audit log failed \(EIO\)/);
+      await expect(answered).rejects.toThrow('limits applied, but not confirmed on disk (EIO); set them again; recording this error in the audit log failed (EIO)');
       expect(failed).toBe(2);
       failDirSync.mockRestore();
       expect(await call('limits.get', {}, true)).toMatchObject({ result: { limits: { maxOrderAmount: { CC: '200' } } } });

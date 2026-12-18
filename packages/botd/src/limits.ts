@@ -1,7 +1,7 @@
 import { constants } from 'fs';
 import { open } from 'fs/promises';
 import { ReplacedNotDurableError, writeFileAtomic } from './atomic-write';
-import { RpcFault } from './ipc/server';
+import { errorCode, RpcFault } from './ipc/server';
 import { ERROR } from './protocol/index';
 import { z } from 'zod';
 import { dec } from './decimal';
@@ -70,7 +70,7 @@ export async function loadLimits(path: string): Promise<Limits> {
  */
 export function savedLimitsFault(err: unknown): never {
   if (!(err instanceof ReplacedNotDurableError)) throw err;
-  throw new RpcFault(ERROR.INTERNAL, `limits applied, but not confirmed on disk (${String(err.cause)}); set them again`, { reason: 'applied_not_durable' } as never);
+  throw new RpcFault(ERROR.INTERNAL, `limits applied, but not confirmed on disk (${errorCode(err)}); set them again`, { reason: 'applied_not_durable' } as never);
 }
 
 export function fileLimits(path: string) {

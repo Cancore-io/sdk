@@ -40,8 +40,13 @@ export class RpcFault extends Error {
  */
 export function faultDespiteAuditFailure(err: unknown, auditErr: unknown): unknown {
   if (!(err instanceof RpcFault)) return err;
-  const cause = (auditErr as NodeJS.ErrnoException).code ?? 'unknown error';
-  return new RpcFault(err.code, `${err.message}; recording this error in the audit log failed (${cause})`, err.data);
+  return new RpcFault(err.code, `${err.message}; recording this error in the audit log failed (${errorCode(auditErr)})`, err.data);
+}
+
+/** The errno code of a failure or of the failure it wraps; never its message, which may carry paths. */
+export function errorCode(err: unknown): string {
+  const { code, cause } = (err ?? {}) as NodeJS.ErrnoException;
+  return code ?? (cause === undefined ? 'unknown error' : errorCode(cause));
 }
 
 const reply = (socket: Socket, response: RpcResponse) => {
