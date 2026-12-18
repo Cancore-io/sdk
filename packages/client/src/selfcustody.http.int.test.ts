@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { cantonFingerprint, providerFromMnemonic } from '@cancore/wallet';
 import { acceptTransferLeg, DEV, selfSendLeg } from './dvp-prepared.fixture';
 import { refusalBody, wireLeg } from './wire.fixture';
-import { CeremonyError, createSelfCustody, SettleError, UnverifiedTransactionError } from './selfcustody';
+import { CeremonyError, createSelfCustody, ForeignPartyError, SettleError, UnverifiedTransactionError } from './selfcustody';
 
 /**
  * The self-custody client over real HTTP, in the int lane CI runs (CAN-2934 keeps `npm test` out of CI): a gateway on
@@ -221,5 +221,56 @@ describe('CAN-2423: the bot pays its own network fee, so no debt is left behind,
     expect(asked[0]).toMatchObject({ instructionCid: TI_1, withFeeLeg: true });
     // The accept and its fee leg, both signed in one submit: the bot's fee is paid, not left as debt.
     expect(signatures).toBe(2);
+  });
+});
+
+describe('BUG-1922: the fee split and the take sign only for the party of the key, over HTTP', () => {
+  const FEE = '24.8756218905';
+  const OTHER_KEY = `1220${'cd'.repeat(32)}`;
+  const OPEN = {
+    id: 'o1', status: 'open', sourceNetwork: 'canton', sourceTokenAddress: 'CBTC', sourceAmount: '0.01', targetNetwork: 'canton',
+    targetTokenAddress: 'CC', targetAmount: '5000', initiatorUserId: 'maker', opponentUserId: null, opponent: null, swapId: null, dvp: true,
+  };
+  /** A gateway that names `party` as the account's, holds 10 000 CC for it and takes o1 for it. */
+  const naming = (n: number, party: (me: string) => string, prepared: (me: string) => Promise<unknown> = async () => ({ operationId: 'split', meta: {}, legs: [] })) =>
+    account(n, (me) => ({
+      'GET /auth/me': () => ({ id: 'me', partyId: party(me) }),
+      [`GET /tokens/balance/${encodeURIComponent(party(me))}/CC`]: () => ({ balance: '10000', holdingsCount: 1 }),
+      'GET /tokens/transfer/estimate-fee': () => ({ networkFee: 0.125 }),
+      'GET /tokens/fee-debt': () => ({ outstandingCc: '0' }),
+      'POST /wallet/operations/prepare': () => prepared(me),
+      'POST /wallet/operations/submit': () => ({ updateId: 'u1', outcome: 'committed' }),
+      'GET /orders/o1': () => OPEN,
+      'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
+      'POST /orders/o1/accept': () => ({ ...OPEN, status: 'accepted', opponentUserId: 'me' }),
+    }));
+  const foreign = (me: string) => `${me.split('::')[0]}::${OTHER_KEY}`;
+
+  test('@negative BUG-1922.1: a split for a party that is not the key\'s reads no balance and prepares no send, read or blind', async () => {
+    for (const [n, options] of [[1922, undefined], [1923, { allowUnverified: true }]] as const) {
+      const { api, acct } = await naming(n, foreign);
+      const error = await acct.splitForFee('CC', FEE, options).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ForeignPartyError);
+      expect(error).toMatchObject({ when: 'records' });
+      expect(api.hits.filter((r) => r.startsWith('GET /tokens/balance') || r.startsWith('POST /wallet/operations'))).toEqual([]);
+    }
+  });
+
+  test('@negative BUG-1922.2: a take for a party that is not the key\'s does not accept the order', async () => {
+    const { api, acct } = await naming(1924, foreign);
+    await expect(acct.take('o1', { deadlineMs: 3_000 })).rejects.toBeInstanceOf(ForeignPartyError);
+    expect(api.hits).not.toContain('POST /orders/o1/accept');
+    expect(api.submitted()).toBe(0);
+  });
+
+  test.each([
+    ["the string 'false'", 'false', 1925],
+    ['the number 1', 1, 1926],
+  ])('@negative BUG-1922.3: allowUnverified given as %s does not sign a split that came without its bytes', async (_, value, n) => {
+    const { api, acct } = await naming(n, (me) => me, async (me) => ({
+      operationId: 'split', meta: {}, legs: [{ legId: 'l1', hash: (await selfSendLeg({ party: me, kind: 'transfer', receiver: me, input: '10000', ids: 'a', outputs: [{ owner: me, amount: FEE }, { owner: me, amount: '9975.1243781095' }] })).preparedTransactionHash, kind: 'transfer' }],
+    }));
+    await expect(acct.splitForFee('CC', FEE, { allowUnverified: value as unknown as boolean })).rejects.toThrow(/without its transaction bytes, so it cannot be verified/);
+    expect(api.submitted()).toBe(0);
   });
 });
