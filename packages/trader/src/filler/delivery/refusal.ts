@@ -24,8 +24,25 @@ export type FillRefusal =
   /** BUG-1528, a Canton output: its registry factory cannot be pinned, or its transfer fails the node check — for every order of the route. */
   | 'output-unservable';
 
+/** Closes the attempt `failed`; with `claimOf`, not when another replica took the claim over (false then). */
+export async function failAttempt(store: FillerStore, orderHash: Hex, attempt: number, reason: string, claimOf?: string): Promise<boolean> {
+  return store.withOrder(orderHash, async (otx) => {
+    const fill = await otx.getFill(attempt);
+    const takenOver = !!fill && claimOf !== undefined && (fill.state !== 'pending' || fill.owner !== claimOf);
+    if (fill && !takenOver && fill.state !== 'confirmed' && fill.state !== 'failed') await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await store.now() });
+    return !takenOver;
+  });
+}
+
+type Replica = { store: FillerStore; instanceId: string };
+
+/** Closes a refused attempt `failed`: one this replica `claimed`, or one read `unclaimed` before this run claimed it; false when another replica holds it. */
+export function releaseAttempt(replica: Replica, orderHash: Hex, attempt: number, reason: string, release: 'claimed' | 'unclaimed'): Promise<boolean> {
+  return release === 'claimed' ? failAttempt(replica.store, orderHash, attempt, reason, replica.instanceId) : closeUnclaimed(replica, orderHash, attempt, reason);
+}
+
 /** Closes `failed` a `pending` attempt no live claim holds; false when another replica holds it or moved it past `pending` (its fill may be out). */
-export async function closeUnclaimed({ store, instanceId }: { store: FillerStore; instanceId: string }, orderHash: Hex, attempt: number, reason: string): Promise<boolean> {
+export async function closeUnclaimed({ store, instanceId }: Replica, orderHash: Hex, attempt: number, reason: string): Promise<boolean> {
   return store.withOrder(orderHash, async (otx) => {
     const fill = await otx.getFill(attempt);
     if (!fill || fill.state === 'failed') return true;

@@ -11,7 +11,7 @@ import { LeaseLostError } from '../delivery/transactions';
 import type { StageEvent } from '../events';
 import type { Delivery, FillerProtocolClient, FrameHandler } from '../protocol/client';
 import type { EvmRpcRequest } from '../rpc';
-import { type FillRecord, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
+import { type FillRecord, type InFlightTransaction, PROOF_AFTER_REFUND_MS, type SettlementRecord, type TicketRecord } from '../store';
 import { addressOfPublicKey } from '../signer';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, FakeChain, FakeClock, InMemoryFillerStore } from '../testing';
 import { fillProofOf } from './attestations';
@@ -419,6 +419,35 @@ describe('eth_call before sending', () => {
     expect(await w.settlement()).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
     expect(w.stages('settle.alert')[0]!.detail).toMatchObject({ kind: 'refunded' });
     await expect(w.settler.selfSettle(w.orderHash)).rejects.toBeInstanceOf(SettleError);
+  });
+});
+
+describe('BUG-1939: a late failure of an older settle never reopens a closed settlement', () => {
+  /** What the executor reports when the nonce of an older settle of this order went to another transaction. */
+  const olderSettleLost = (w: Awaited<ReturnType<typeof world>>) => w.executor['settleLostListener']!(SRC, { hash: `0x${'5e'.repeat(32)}`, kind: 'settle', orderHash: w.orderHash, attempt: 0 } as InFlightTransaction);
+
+  test('BUG-1939: refunded stays refunded: no settle.reverted, the outcome of the refund is kept', async () => {
+    const w = await world();
+    w.router.intents.get(w.orderHash.toLowerCase())!.status = 3;
+    await w.push(w.delivery());
+    const refunded = await w.settlement();
+    expect(refunded).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    await olderSettleLost(w);
+    expect(await w.settlement()).toEqual(refunded);
+    expect(w.stages('settle.reverted')).toEqual([]);
+  });
+
+  test('BUG-1939: confirmed stays confirmed and still closes settled once the intent reads Settled', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await w.tick(1_000);
+    const confirmed = await w.settlement();
+    expect(confirmed).toMatchObject({ state: 'confirmed' });
+    await olderSettleLost(w);
+    expect(await w.settlement()).toEqual(confirmed);
+    expect(w.stages('settle.reverted')).toEqual([]);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: confirmed!.txHash });
   });
 });
 

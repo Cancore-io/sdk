@@ -596,8 +596,10 @@ live('selfSettle against the stand router (make intent-genesis)', () => {
     const next = d.executorFor('int-1939-next');
     d.settlerFor('int-1939-next', next);
     await next.start();
-    await waitFor(async () => d.stages('settle.reverted').find((e) => e.detail?.lost === true && e.detail?.txHash === stale.hash), 'the stale settle lost');
+    const journaled = async () => (await d.store.nonces.listOpen(chain, d.delivery.address.toLowerCase() as Hex)).some((r) => r.transactions.some((t) => t.hash === stale.hash));
+    await waitFor(async () => ((await journaled()) ? undefined : true), 'the stale settle given up as lost');
     expect(await d.settlement()).toMatchObject({ state: 'confirmed', txHash });
+    expect(d.stages('settle.reverted')).toEqual([]);
     expect(await d.status()).toBe(INTENT_STATUS.Settled);
     next.stop();
   }, 60_000);

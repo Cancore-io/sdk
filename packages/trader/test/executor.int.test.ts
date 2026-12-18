@@ -980,24 +980,22 @@ live('Executor against the stand router (make intent-genesis)', () => {
       const closed = await s.state('failed');
       expect(closed.reason).toMatch(/^send-guard: /);
       expect(s.stages('fill.refused').map((e) => e.detail?.reason)).toEqual(['send-guard']);
-      expect(await s.store.listOpenOrders()).not.toContain(s.orderHash);
+      expect((await s.store.listOpenOrders()).map((h) => h.toLowerCase())).not.toContain(s.orderHash.toLowerCase());
       expect(await pendingNonce()).toBe(nonce);
       expect(await s.filled()).toBe(false);
     });
   }, SLOW);
 
-  test('BUG-1939-INT-02: a pending attempt another replica holds a live claim on is left to it when the send guard refuses here: tracked, not closed', async () => {
-    const s = await scenario({ ttlS: 5, instanceId: 'int-1939-other' });
+  test('BUG-1939-INT-02: a pending attempt whose holder died (its claim ran out) is closed failed when the send guard refuses here: nothing sent on the real router', async () => {
+    const s = await scenario({ ttlS: 5, instanceId: 'int-1939-next' });
     const now = await s.store.now();
-    const held: FillRecord = { orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'pending', owner: 'int-1939-live', leaseUntilMs: now + 60_000, updatedAtMs: now };
-    await s.store.withOrder(s.orderHash, (tx) => tx.putFill(held));
-    expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'tracking' });
-    expect(await s.fill()).toEqual(held);
-    // Its holder died: once its claim runs out, the refusal here closes the attempt.
-    await s.store.withOrder(s.orderHash, (tx) => tx.putFill({ ...held, leaseUntilMs: now - 1 }));
+    await s.store.withOrder(s.orderHash, (tx) => tx.putFill({ orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'pending', owner: 'int-1939-dead', leaseUntilMs: now - 1, updatedAtMs: now }));
+    const nonce = await pendingNonce();
     expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'refused', reason: 'send-guard' });
     expect(await s.fill()).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^send-guard: /) });
-  });
+    expect((await s.store.listOpenOrders()).map((h) => h.toLowerCase())).not.toContain(s.orderHash.toLowerCase());
+    expect(await pendingNonce()).toBe(nonce);
+  }, SLOW);
 
   test('BUG-1939-INT-03: a replacement whose receipt comes from another fork does not hide the original fill the real router mined: it stays included, no false reorg, and confirms', async () => {
     let forked: Hex | undefined;

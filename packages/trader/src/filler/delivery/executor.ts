@@ -59,7 +59,7 @@ import { CantonDelivery, isSignedClaim } from './canton';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { finalApproveFailure, reasonOf, retryableEstimateFailure, revertName } from './reverts';
-import { closeUnclaimed, type FillRefusal } from './refusal';
+import { failAttempt, releaseAttempt, type FillRefusal } from './refusal';
 import { awaitValidFrom } from './validFrom';
 
 // ---------------------------------------------------------------------------
@@ -445,7 +445,7 @@ export class Executor {
     const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
     if (recorded?.owner === instanceId) this.track(driver, recorded);
     if (recorded) return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash };
-    const unclaimed = existing ? 'unclaimed' : false; // a retry released its claim, the attempt is `pending`: a refusal closes it, or it stays open for good
+    const unclaimed = existing ? 'unclaimed' : 'none'; // a retry released its claim, the attempt is `pending`: a refusal closes it, or it stays open for good
 
     const validUntilMs = Number(issued.ticket.validUntil) * 1000;
     const guard = () => clock.now() + readers.config.sendGuardSec * 1000 > validUntilMs;
@@ -486,7 +486,7 @@ export class Executor {
 
     const allowance = await this.ensureAllowance(driver, readers, token, amount, guard, () => this.holdClaim(orderHash, attempt));
     if (allowance === 'lost') return { status: 'tracking', detail: 'another replica took the attempt over' };
-    if (allowance !== true) return allowance === 'retry' ? this.retry(driver, orderHash, attempt, validUntilMs, readers, 'allowance not ready') : this.refuse(orderHash, attempt, 'allowance', allowance, true);
+    if (allowance !== true) return allowance === 'retry' ? this.retry(driver, orderHash, attempt, validUntilMs, readers, 'allowance not ready') : this.refuse(orderHash, attempt, 'allowance', allowance, 'claimed');
 
     const call: TransactionCall = {
       to: readers.router.address,
@@ -499,9 +499,9 @@ export class Executor {
     } catch (error) {
       if (retryableEstimateFailure(error)) return this.retry(driver, orderHash, attempt, validUntilMs, readers, `eth_estimateGas: ${revertName(error)}`);
       const name = revertName(error);
-      return this.refuse(orderHash, attempt, name.startsWith('AlreadyFilled') ? 'already-filled' : 'reverted', name, true);
+      return this.refuse(orderHash, attempt, name.startsWith('AlreadyFilled') ? 'already-filled' : 'reverted', name, 'claimed');
     }
-    if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`, true);
+    if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`, 'claimed');
 
     let lease: NonceLease;
     let tx: InFlightTransaction;
@@ -509,7 +509,7 @@ export class Executor {
       if (!(await this.holdClaim(orderHash, attempt))) return { status: 'tracking', detail: 'another replica took the attempt over' };
       ({ lease, tx } = await this.acquire(driver, async (taken) => ({ lease: taken, tx: await this.sendRecorded(driver, taken, call, gasLimit, await driver.marketFees(), orderHash, attempt) })));
     } catch (error) {
-      if (error instanceof FeeCeilingError) return this.refuse(orderHash, attempt, 'fee-ceiling', error.message, true);
+      if (error instanceof FeeCeilingError) return this.refuse(orderHash, attempt, 'fee-ceiling', error.message, 'claimed');
       // Nothing was recorded on a nonce, or what is on it is another operation's (the lease was taken over): the attempt is tried again (a held empty nonce is reused).
       return this.retry(driver, orderHash, attempt, validUntilMs, readers, reasonOf(error));
     }
@@ -774,7 +774,7 @@ export class Executor {
     if (!(await this.deepEnough(t, receipt, depth))) return false;
     await this.gas.report(t, tx, receipt, txs);
     if (receipt.status === 0) {
-      await this.fail(orderHash, attempt, `reverted in block ${receipt.blockNumber}`);
+      await failAttempt(this.options.store, orderHash, attempt, `reverted in block ${receipt.blockNumber}`);
       this.stage('fill.reverted', orderHash, attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString(), gasUsed: receipt.gasUsed.toString() });
       await store.nonces.complete(t.lease, tx.hash);
       return true;
@@ -833,7 +833,7 @@ export class Executor {
   private async cancelled(chain: EvmChainId, tx: InFlightTransaction, txs: readonly InFlightTransaction[], receipt: TransactionReceipt): Promise<void> {
     const fill = txs.find((x) => x.kind === 'fill' && x.orderHash);
     if (!fill?.orderHash || fill.attempt === undefined) return;
-    await this.fail(fill.orderHash, fill.attempt, 'cancelled: validUntil passed before the fill was included');
+    await failAttempt(this.options.store, fill.orderHash, fill.attempt, 'cancelled: validUntil passed before the fill was included');
     this.stage('fill.cancelled', fill.orderHash, fill.attempt, { chain, txHash: tx.hash, block: receipt.blockNumber.toString() });
   }
 
@@ -875,7 +875,7 @@ export class Executor {
         if (executed !== 'not-filled') return executed;
       }
       logger.error('delivery: the nonce was spent by a transaction this replica did not record', { chain: driver.chain, nonce: t.lease.nonce.toString() });
-      if (fill?.orderHash && fill.attempt !== undefined) await this.fail(fill.orderHash, fill.attempt, 'its nonce was spent by another transaction');
+      if (fill?.orderHash && fill.attempt !== undefined) await failAttempt(this.options.store, fill.orderHash, fill.attempt, 'its nonce was spent by another transaction');
       const settle = txs.find((x) => x.kind === 'settle' && x.orderHash);
       if (settle) await this.settleLostListener?.(driver.chain, settle);
       this.gas.unpriced(driver.chain, t.lease, txs);
@@ -1028,21 +1028,11 @@ export class Executor {
     return raw === undefined ? undefined : BigInt(raw);
   }
 
-  /** Closes the attempt `failed`; with `claimOf`, not when another replica took the claim over (false then). */
-  private async fail(orderHash: Hex, attempt: number, reason: string, claimOf?: string): Promise<boolean> {
-    return this.options.store.withOrder(orderHash, async (otx) => {
-      const fill = await otx.getFill(attempt);
-      const takenOver = !!fill && claimOf !== undefined && (fill.state !== 'pending' || fill.owner !== claimOf);
-      if (fill && !takenOver && fill.state !== 'confirmed' && fill.state !== 'failed') await otx.putFill({ ...fill, state: 'failed', reason, updatedAtMs: await this.options.store.now() });
-      return !takenOver;
-    });
-  }
-
   // -- outcomes -------------------------------------------------------------------------
 
-  /** Not sent. `release`: the attempt was claimed (`true`) or read `pending` before this run claimed it (`'unclaimed'`), and is closed `failed` so no replica sends it later and it does not stay open, unless another replica holds or took the claim over (its fill may be out). */
-  private async refuse(orderHash: Hex, attempt: number, reason: FillRefusal, detail: string, release: boolean | 'unclaimed' = false): Promise<DeliveryResult> {
-    if (release && !(await (release === 'unclaimed' ? closeUnclaimed(this.options, orderHash, attempt, `${reason}: ${detail}`) : this.fail(orderHash, attempt, `${reason}: ${detail}`, this.options.instanceId)))) return { status: 'tracking', detail: 'another replica took the attempt over' };
+  /** Not sent. `release`: the attempt was `claimed` by this run, or read `unclaimed` (`pending`) before it, and is closed `failed` so no replica sends it later and it does not stay open, unless another replica holds or took the claim over (its fill may be out). */
+  private async refuse(orderHash: Hex, attempt: number, reason: FillRefusal, detail: string, release: 'none' | 'claimed' | 'unclaimed' = 'none'): Promise<DeliveryResult> {
+    if (release !== 'none' && !(await releaseAttempt(this.options, orderHash, attempt, `${reason}: ${detail}`, release))) return { status: 'tracking', detail: 'another replica took the attempt over' };
     this.options.logger.warn('delivery: not sent', { orderHash, attempt, reason, detail });
     this.stage('fill.refused', orderHash, attempt, { reason, detail: detail.slice(0, 256) });
     return { status: 'refused', reason, detail };
@@ -1058,7 +1048,7 @@ export class Executor {
     const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
     if (recorded) { if (recorded.owner === instanceId) this.track(driver, recorded); return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash }; }
     const at = clock.now() + this.delivery.pollIntervalMs;
-    if (at + readers.config.sendGuardSec * 1000 > validUntilMs) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, true);
+    if (at + readers.config.sendGuardSec * 1000 > validUntilMs) return this.refuse(orderHash, attempt, 'send-guard', `no time left to try again after: ${detail}`, 'claimed');
     if (!this.stopped) clock.schedule(this.delivery.pollIntervalMs, () => void this.deliver(orderHash, attempt));
     this.options.logger.warn('delivery: not sent yet, retrying', { orderHash, attempt, detail });
     return { status: 'waiting', detail };
