@@ -673,13 +673,8 @@ export function createFiller(config: FillerConfig): Filler {
       if (!context.fetch) throw new FillerConfigError('fetch', 'no global fetch; pass an HttpFetch for the REST fallback');
       if (stopped) throw new FillerStoppedError();
       starting ??= (async () => {
-        try {
-          await probeFinalityTags(chains);
-        } catch (error) {
-          // A failed probe starts nothing, so start() may be called again.
-          starting = undefined;
-          throw error;
-        }
+        // A failed probe starts nothing, so start() may be called again.
+        await probeFinalityTags(chains).catch((error: unknown) => { starting = undefined; throw error; });
         if (stopped) throw new FillerStoppedError();
         // Delivery does not wait for filler-gateway: receipted attempts and in-flight nonces resume from the store at once.
         void delivery.start().catch((error: unknown) => logger.error('delivery: resume failed', { error: String(error) }));
