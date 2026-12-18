@@ -229,11 +229,14 @@ describe('ipc server', () => {
     const handler = jest.fn();
     server = await listen(path, handler, { maxMessageBytes: 1024 });
     const socket = createConnection({ path, allowHalfOpen: true });
+    socket.on('error', () => undefined);
     const gone = new Promise((r) => socket.on('close', r));
     const answered = new Promise<string>((r) => socket.once('data', (d) => r(d.toString())));
-    socket.write(`${'x'.repeat(2048)}\n`);
+    socket.write(`${'x'.repeat(2048)}\n${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'status', params: {} })}\n`);
     expect(JSON.parse(await answered)).toMatchObject({ error: { code: ERROR.INVALID_REQUEST, message: 'message too large' } });
-    socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'status', params: {} })}\n`);
+    // One more byte is a second read: the request left in the buffer must not be parsed and run on it.
+    await new Promise((r) => setTimeout(r, 20));
+    if (!socket.destroyed) socket.write('x');
     await gone;
     expect(handler).not.toHaveBeenCalled();
   });
