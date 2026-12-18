@@ -1,6 +1,7 @@
 import { createSelfCustody, DEFAULT_VENUES, SettleError, networkOf, type DvpNetwork, type ServeHandle, type SessionOptions } from '@cancore/client/selfcustody';
 import { dec, fmt, makerQuoteAmount, SCALE } from '../decimal';
 import { guardSigning } from '../verify';
+import { referencePricesOf, usdPricesOf } from './prices';
 import type { BotSigner, Engine, EngineHooks } from '../types';
 
 // Daemon-layer additions to the core engine types.
@@ -194,43 +195,10 @@ export function createEngine(options: EngineOptions): Engine {
       return Promise.all(instruments.map(async (instrument) => ({ instrument, amount: (await acct.balance(instrument)).balance })));
     },
     async referencePrices() {
-      const prices: Record<string, string> = {};
-      for (const pair of await acct.swap.pairs()) {
-        if (!pair.marketRate) continue;
-        try {
-          const rate = dec(pair.marketRate);
-          if (rate <= 0n) continue;
-          prices[`${pair.sourceToken}/${pair.targetToken}`] = fmt(rate);
-          prices[`${pair.targetToken}/${pair.sourceToken}`] = fmt((SCALE * SCALE) / rate);
-        } catch {
-          // A rate with more than 10 decimals is not one the gate can compare exactly: no reference, so no trade.
-        }
-      }
-      return prices;
+      return referencePricesOf(await acct.swap.pairs());
     },
     async usdPrices() {
-      const prices: Record<string, string> = {};
-      // sourcePriceUsd is the API's USD price of the pair's source token; a token that is only ever a target is
-      // valued through the mid-market rate (USD per source / target per source). Own prices win over derived ones.
-      const derived: Record<string, string> = {};
-      for (const pair of await acct.swap.pairs()) {
-        if (!pair.sourcePriceUsd) continue;
-        try {
-          const usd = dec(pair.sourcePriceUsd);
-          if (usd <= 0n) continue;
-          prices[pair.sourceToken] = fmt(usd);
-          const rate = pair.marketRate ? dec(pair.marketRate) : 0n;
-          if (rate > 0n) {
-            // Conservative for the caps: round up, and of several pairs pricing one token take the highest.
-            const v = (usd * SCALE + rate - 1n) / rate;
-            const prev = derived[pair.targetToken];
-            if (prev === undefined || v > dec(prev)) derived[pair.targetToken] = fmt(v);
-          }
-        } catch {
-          // Not an exact decimal: no USD price, so the gate refuses rather than guesses.
-        }
-      }
-      return { ...derived, ...prices };
+      return usdPricesOf(await acct.swap.pairs());
     },
     async withdraw(to, instrument, amount) {
       await acct.send({ receiverPartyId: to, amount, ...(instrument !== 'CC' && { tokenId: instrument }) });

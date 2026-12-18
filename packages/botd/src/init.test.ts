@@ -115,3 +115,42 @@ describe('cancore-bot register (CAN-2922)', () => {
     expect(JSON.parse(out.join(''))).toEqual({ partyId: 'bot::1220' });
   });
 });
+
+describe('BUG-1952 cancore-bot flags and config errors', () => {
+  const run = async (argv: string[]) => {
+    const err: string[] = [];
+    const out: string[] = [];
+    const write = jest.spyOn(process.stderr, 'write').mockImplementation((s) => (err.push(String(s)), true));
+    const print = jest.spyOn(process.stdout, 'write').mockImplementation((s) => (out.push(String(s)), true));
+    try {
+      return { code: await main(argv), err: err.join(''), out: out.join('') };
+    } finally {
+      write.mockRestore();
+      print.mockRestore();
+    }
+  };
+  const config = () => {
+    const cfg = join(dir, 'config.json');
+    writeFileSync(cfg, JSON.stringify({ stateDir: dir }), { mode: 0o600 });
+    return cfg;
+  };
+
+  it('init --import-key without a file exits 1 and never makes a new phrase', async () => {
+    const { code, err, out } = await run(['init', '--import-key', '--config', config()]);
+    expect(code).toBe(1);
+    expect(err).toBe('cancore-bot: --import-key needs a value\n');
+    expect(out).toBe('');
+    expect(() => readFileSync(join(dir, 'keystore.json'))).toThrow();
+  });
+
+  it('a config that does not load, or --config with no path, exits 1 instead of rejecting', async () => {
+    const bad = join(dir, 'bad.json');
+    writeFileSync(bad, '{', { mode: 0o600 });
+    expect(await run(['status', `--config=${bad}`])).toMatchObject({ code: 1, err: expect.stringMatching(/^cancore-bot: /) });
+    expect(await run(['status', '--config'])).toMatchObject({ code: 1, err: 'cancore-bot: --config needs a value\n' });
+  });
+
+  it('reads --config=<path> like --config <path>', async () => {
+    expect(await run([`--config=${config()}`, 'audit', 'verify'])).toMatchObject({ code: 0, out: expect.stringContaining('"ok": true') });
+  });
+});
