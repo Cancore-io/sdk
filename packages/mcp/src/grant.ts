@@ -34,7 +34,10 @@ type GrantFile = Record<string, Grant>;
 
 /** `https://api/` and `https://api` are one stand: a second key would hide its grant (BUG-1947). */
 export function withoutTrailingSlash(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, '');
+  // A loop, not /\/+$/: that regex backtracks quadratically on a long run of slashes (CodeQL js/polynomial-redos).
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl[end - 1] === '/') end--;
+  return baseUrl.slice(0, end);
 }
 
 export function defaultGrantPath(): string {
