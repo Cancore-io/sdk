@@ -39,8 +39,8 @@ export function receivedOf(receipt: TransactionReceipt, orderHash: Hex): bigint 
  * fill never executed and never will: its number, else undefined.
  */
 export async function provedUnfilledAfter(driver: TransactionDriver, router: ChainReaders['router'], required: bigint | 'safe' | 'finalized', orderHash: Hex, validUntil: bigint): Promise<bigint | undefined> {
-  const final = typeof required === 'bigint' ? (await driver.client.head()) - required + 1n : (await driver.client.block(required)).number;
-  const header = await driver.rawBlock(final);
+  // A tag is read once: a second read by its number may answer another block at that height (EIP-1898).
+  const header = await driver.rawBlock(typeof required === 'bigint' ? (await driver.client.head()) - required + 1n : required);
   if (BigInt(String(header.timestamp)) <= validUntil) return undefined;
-  return (await router.filled(orderHash, { blockHash: header.hash as Hex })) ? undefined : final;
+  return (await router.filled(orderHash, { blockHash: header.hash as Hex })) ? undefined : BigInt(String(header.number));
 }

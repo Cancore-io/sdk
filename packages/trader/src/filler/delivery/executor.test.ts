@@ -677,6 +677,29 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     executor.stop();
   });
 
+  test('BUG-1710-05: with openConfirmations "finalized", the proof reads the finalized block itself, once: failed only once that block is stamped after validUntil', async () => {
+    const w = await world({ ttlS: 60, chain: { maxFeePerGasWei: 2_500_000_000n, openConfirmations: 'finalized' } });
+    w.dst.finalized = w.dst.head;
+    const executor = w.executor();
+    await executor.start();
+    await executor.deliver(w.orderHash, 0);
+    w.dst.baseFeePerGas = 3_000_000_000n;
+    const driver = executor.driver(DST)!;
+    const reads = jest.spyOn(driver, 'rawBlock');
+    await w.tick(62_000);
+    expect(w.dst.timestampOf(w.dst.head)).toBeGreaterThan(w.validUntil);
+    expect(await fillOf(w)).toMatchObject({ state: 'sent' });
+    expect(reads.mock.calls.some(([at]) => at === 'finalized')).toBe(true);
+    expect(reads.mock.calls.some(([at]) => typeof at === 'bigint')).toBe(false);
+
+    w.dst.finalized = w.dst.head;
+    await w.tick(1_000);
+    expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(/^expired: validUntil/) });
+    expect(w.stages('fill.expired')).toHaveLength(1);
+    expect(BigInt(String(w.stages('fill.expired')[0]!.detail!.block))).toBe(w.dst.finalized);
+    executor.stop();
+  });
+
   /** A settle of this replica's on the fake chain, priced at the market now and tracked by the executor. */
   async function trackedSettle(w: Awaited<ReturnType<typeof world>>, executor: Executor) {
     const driver = executor.driver(DST)!;
