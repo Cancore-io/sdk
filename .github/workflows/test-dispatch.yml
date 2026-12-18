@@ -111,7 +111,8 @@ jobs:
       # The same commands as publish.yml, up to its publish step.
       - run: pnpm install --frozen-lockfile
       # Build before test: the bundle-isolation tests read dist (as in publish.yml).
-      - run: npm run build
+      - id: build
+        run: npm run build
       - name: Unit tests matching ${{ steps.target.outputs.grep }}
         if: steps.target.outputs.suite != 'integration'
         env:
@@ -123,15 +124,17 @@ jobs:
           /usr/bin/time -v -o "$RUNNER_TEMP/time.txt" npm test -- -t "$GREP" --maxWorkers=2 --reporters=default --reporters=jest-junit --json --outputFile="$RUNNER_TEMP/unit.json"
       # The int project as ci.yml `check` runs it: suites against a local stand skip themselves without its artifacts.
       - name: Integration tests matching ${{ steps.target.outputs.grep }}
-        if: ${{ !cancelled() && steps.target.outcome == 'success' && steps.target.outputs.suite != 'unit' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.target.outputs.suite != 'unit' }}
         env:
           GREP: ${{ steps.target.outputs.grep }}
           JEST_JUNIT_OUTPUT_FILE: rp-reports-int/sdk-int-dispatch.xml
         run: npm run test:int -- -t "$GREP" --reporters=default --reporters=jest-junit --json --outputFile="$RUNNER_TEMP/int.json"
 
       # jest passes when -t matches nothing: that is no evidence for the ticket.
+      # BUG-1949: `!cancelled()` drops the implicit success(), so these two must name the build: after a failed
+      # install or build they would run in a workspace with no dist and report a secondary error instead.
       - name: Summary
-        if: ${{ !cancelled() && steps.target.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           GREP: ${{ steps.target.outputs.grep }}
           CHOSEN: ${{ steps.target.outputs.suite }}
