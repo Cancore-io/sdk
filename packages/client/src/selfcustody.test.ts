@@ -3208,6 +3208,61 @@ describe('take: onAccepted marks the trade', () => {
   });
 });
 
+describe('BUG-1924 take: an order cancelled before the take is never marked as this account\'s trade', () => {
+  const create = { sourceNetwork: 'canton', sourceTokenAddress: 'CBTC', sourceTokenName: 'CBTC', sourceAmount: '0.01', targetNetwork: 'canton', targetTokenAddress: 'CC', targetTokenName: 'CC', targetAmount: '5000' };
+
+  test('take() of a cancelled order with no opponent rejects without onAccepted and sends no accept', async () => {
+    const api = venue();
+    const { maker, taker } = await tradingPair(api, [86, 87]);
+    await maker.swap.create(create);
+    Object.assign(api.order, { status: 'cancelled', opponentUserId: null, swapId: null });
+    const mine = jest.fn();
+    await expect(taker.take('o1', { deadlineMs: 1_000, onAccepted: mine } as never)).rejects.toThrow('order o1 is cancelled');
+    expect(mine).not.toHaveBeenCalled();
+    expect(api.takes()).toBe(0);
+  });
+
+  test('serve(): the maker cancels between the daemon\'s look and the take\'s own read; mayBeTrade is false and untake succeeds', async () => {
+    const api = venue();
+    let reads = 0;
+    const fetchImpl: typeof api.fetchImpl = async (url, init) => {
+      // The first read is serve.look (still open); the second is takeOnce's own, after the maker cancelled.
+      if (init.method === 'GET' && new URL(url).pathname === '/orders/o1' && ++reads === 2) {
+        Object.assign(api.order, { status: 'cancelled', opponentUserId: null, swapId: null });
+      }
+      return api.fetchImpl(url, init);
+    };
+    const { maker, taker } = await tradingPair(api, [88, 89], {}, { fetchImpl });
+    await maker.swap.create(create);
+    // Read at the error itself: a later reconcile finds the order cancelled and finishes it, which would hide the state.
+    let seen: { mayBeTrade: boolean; untaken: boolean } | undefined;
+    const handle = taker.serve({ reconcileMs: 3_600_000, onEvent: (e) => {
+      if (e.type === 'error' && e.orderId === 'o1') seen ??= { mayBeTrade: handle.mayBeTrade('o1'), untaken: handle.untake('o1') };
+    } });
+    handle.take('o1');
+    await until(() => seen !== undefined);
+    expect(api.takes()).toBe(0);
+    expect(seen).toEqual({ mayBeTrade: false, untaken: true });
+    await handle.stop();
+  });
+
+  test('an accept made in this call marks the trade even when its answer names no taker', async () => {
+    const api = venue();
+    const fetchImpl: typeof api.fetchImpl = async (url, init) => {
+      const res = await api.fetchImpl(url, init);
+      if (init.method !== 'POST' || new URL(url).pathname !== '/orders/o1/accept') return res;
+      return new Response(JSON.stringify({ ...(await res.json()) as object, opponentUserId: null }), { status: res.status, headers: { 'content-type': 'application/json' } });
+    };
+    const { maker, taker } = await tradingPair(api, [90, 91], {}, { fetchImpl });
+    await maker.swap.create(create);
+    const mine = jest.fn();
+    void taker.take('o1', { deadlineMs: 50, onAccepted: mine } as never).catch(() => undefined);
+    await until(() => mine.mock.calls.length > 0);
+    expect(mine).toHaveBeenCalledTimes(1);
+    expect(api.takes()).toBe(1);
+  });
+});
+
 describe('serve(): an untake is honoured up to the accept request itself', () => {
   test('the take preflight GET is held past serve.look, untake lands, and no POST accept is ever sent', async () => {
     const api = venue();
