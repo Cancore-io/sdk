@@ -1,6 +1,6 @@
 import { check, checkTake } from '../../src/riskgate';
 import { parseLimits } from '../../src/limits';
-import { parseRequest } from '../../src/protocol/index';
+import { ERROR, parseRequest } from '../../src/protocol/index';
 import type { BotState, Command } from '../../src/types';
 import { agent, LIMITS, make, outcome, owner, req, rig, type Rig } from './rig';
 
@@ -160,14 +160,14 @@ describe('security: through the dispatcher', () => {
     expect(r.state().openOrders.map((o) => o.orderId)).toEqual(['sent']);
   });
 
-  it('a pause written between the take gate and its booking drops the queued take', async () => {
+  it('a pause written while the take is being queued drops it', async () => {
     r.engine.orders.set('late', { orderId: 'late', status: 'open', dvp: true, source: 'CC', sourceAmount: '10', target: 'USDCx', targetAmount: '1.5' });
     let release!: () => void;
     r.engine.takeHold = new Promise((res) => (release = res));
     const started = new Promise<void>((res) => (r.engine.onTakeStart = res));
     const pending = outcome(r.dispatcher.handle(req('order.take', { orderId: 'late', amount: '10' }), agent));
     await started;
-    // The pause reads a book without this take: only the booking write can still stop it.
+    // The pause reads a book with this take, queued or not yet: its cancel and the check after the take call it off.
     await r.dispatcher.handle(req('pause', { reason: 'owner stop' }), owner);
     release();
     expect(await pending).toBe(-32003);
@@ -209,5 +209,146 @@ describe('security: through the dispatcher', () => {
     expect(await outcome(r.dispatcher.handle(req('order.take', { orderId: 'bad', amount: '1' }), agent))).toBe('no_rule');
     expect(await outcome(r.dispatcher.handle(req('order.take', { orderId: 'long', amount: '1.00000000001' }), agent))).toBe('no_rule');
     expect(r.audit().filter((e) => e.method === 'order.take').map((e) => e.decision)).toEqual(['deny', 'deny']);
+  });
+});
+
+describe('BUG-1927 order.take books its reservation on disk before the take is queued', () => {
+  let r: Rig;
+  const open = (orderId: string) => r.engine.orders.set(orderId, { orderId, status: 'open', dvp: true, source: 'CC', sourceAmount: '10', target: 'USDCx', targetAmount: '1.5' });
+  const take = (orderId: string) => outcome(r.dispatcher.handle(req('order.take', { orderId, amount: '10' }), agent));
+  const bookedIds = () => r.state().openOrders.map((o) => o.orderId);
+  /** Every state write that books `orderId` goes through `onBooking` first. */
+  const onBookingWrite = (orderId: string, onBooking: () => Promise<void>) => {
+    const save = r.deps.state.save.bind(r.deps.state);
+    r.deps.state.save = async (s) => {
+      if (s.openOrders.some((o) => o.orderId === orderId)) await onBooking();
+      return save(s);
+    };
+  };
+  beforeEach(async () => {
+    r = await rig({ ...LIMITS, maxOrderNotional: { USDCx: '100' }, maxDailyVolume: { CC: '10000' } });
+    await r.unlock();
+  });
+  afterEach(() => r.cleanup());
+
+  it('BUG-1927 a take whose booking cannot be written is refused and never reaches the engine', async () => {
+    open('nospace');
+    let queued = false;
+    r.engine.onTakeStart = () => void (queued = true);
+    onBookingWrite('nospace', async () => {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    });
+    expect(await take('nospace')).toBe('ENOSPC');
+    expect(queued).toBe(false);
+    expect(bookedIds()).toEqual([]);
+  });
+
+  it('BUG-1927 the booking is on disk when the take is queued, and a settle before the take returns books the fill once, with no pause', async () => {
+    open('fast');
+    let release!: () => void;
+    r.engine.takeHold = new Promise((res) => (release = res));
+    let onDiskAtQueue: string[] | undefined;
+    const started = new Promise<void>((res) => (r.engine.onTakeStart = () => ((onDiskAtQueue = bookedIds()), res())));
+    const pending = take('fast');
+    await started;
+    expect(onDiskAtQueue).toEqual(['fast']);
+    // The swap settles before the daemon's take call returns; serve has already forgotten the order, as after its finish().
+    r.engine.untake = (id) => (r.engine.untaken.push(id), false);
+    r.engine.mayBeTrade = () => false;
+    r.hooks().onSettled('fast');
+    while (!r.state().fills?.length) await new Promise((res) => setImmediate(res));
+    release();
+    expect(await pending).toBe('ok');
+    expect(r.state()).toMatchObject({ paused: false, openOrders: [] });
+    expect(r.state().fills).toEqual([expect.objectContaining({ instrument: 'CC', amount: '10' })]);
+    expect(r.audit().some((e) => e.reason === 'unbooked_fill')).toBe(false);
+  });
+
+  it('BUG-1927 a pause that lands after the swap settled but before its fill is written keeps the booking: the fill is booked once, with no unbooked_fill', async () => {
+    open('settled');
+    let releaseTake!: () => void;
+    r.engine.takeHold = new Promise((res) => (releaseTake = res));
+    const started = new Promise<void>((res) => (r.engine.onTakeStart = res));
+    const pending = take('settled');
+    await started;
+    // serve has finished the swap and forgotten the order: it can neither dequeue it nor vouch for its accept.
+    r.engine.untake = (id) => (r.engine.untaken.push(id), false);
+    r.engine.mayBeTrade = () => false;
+    let pricesAsked!: () => void;
+    const asked = new Promise<void>((res) => (pricesAsked = res));
+    let releasePrices!: () => void;
+    const prices = new Promise<void>((res) => (releasePrices = res));
+    const usdPrices = r.engine.usdPrices;
+    r.engine.usdPrices = async () => (pricesAsked(), await prices, usdPrices());
+    r.hooks().onSettled('settled');
+    await asked;
+    await r.dispatcher.handle(req('pause', { reason: 'owner stop' }), owner);
+    releaseTake();
+    expect(await pending).toBe('ok');
+    expect(bookedIds()).toEqual(['settled']);
+    releasePrices();
+    while (!r.state().fills?.length) await new Promise((res) => setImmediate(res));
+    expect(r.state()).toMatchObject({ paused: true, pauseReason: 'owner stop', openOrders: [] });
+    expect(r.state().fills).toEqual([expect.objectContaining({ instrument: 'CC', amount: '10' })]);
+    expect(r.audit().some((e) => e.reason === 'unbooked_fill')).toBe(false);
+  });
+
+  it('BUG-1927 a lock that lands while the booking is written undoes it, and nothing is queued', async () => {
+    open('slow');
+    let queued = false;
+    r.engine.onTakeStart = () => void (queued = true);
+    let write!: () => void;
+    const writing = new Promise<void>((res) => (write = res));
+    let resume!: () => void;
+    const resumed = new Promise<void>((res) => (resume = res));
+    onBookingWrite('slow', async () => {
+      write();
+      await resumed;
+    });
+    const pending = take('slow');
+    await writing;
+    const locking = r.dispatcher.lock();
+    for (let i = 0; i < 5; i++) await new Promise((res) => setImmediate(res));
+    resume();
+    expect(await pending).toBe(ERROR.LOCKED);
+    await locking;
+    expect(queued).toBe(false);
+    expect(bookedIds()).toEqual([]);
+  });
+
+  it('BUG-1927 a repeat take whose booking a release dropped after the take read the book is refused and never queued', async () => {
+    open('again');
+    expect(await take('again')).toBe('ok');
+    const order = r.engine.order.bind(r.engine);
+    const load = r.deps.state.load.bind(r.deps.state);
+    let loadsAfterGate = -1;
+    r.engine.order = async (id) => ((loadsAfterGate = 0), order(id));
+    // Loads after the gate's read of the order: its recentCommands write, the pre-execute pause check, then
+    // execute's own snapshot, which still holds the booking the release drops before the booking write.
+    r.deps.state.load = async () => {
+      const snapshot = await load();
+      if (loadsAfterGate >= 0 && ++loadsAfterGate === 3) {
+        loadsAfterGate = -1;
+        r.engine.order = order;
+        await r.dispatcher.handle(req('order.release', { orderId: 'again' }), owner);
+      }
+      return snapshot;
+    };
+    expect(await take('again')).toBe('cancelled');
+    expect(r.engine.taken).toHaveLength(1);
+    expect(bookedIds()).toEqual([]);
+  });
+
+  it('BUG-1927 a take the engine fails to queue is dequeued and its booking, already on disk, is undone', async () => {
+    open('broken');
+    let onDiskAtTake: string[] | undefined;
+    r.engine.take = async () => {
+      onDiskAtTake = bookedIds();
+      throw new Error('settlement loop not running');
+    };
+    expect(await take('broken')).not.toBe('ok');
+    expect(onDiskAtTake).toEqual(['broken']);
+    expect(r.engine.untaken).toEqual(['broken']);
+    expect(bookedIds()).toEqual([]);
   });
 });

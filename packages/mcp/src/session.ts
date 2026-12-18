@@ -6,6 +6,7 @@ import {
   type OrderProposal,
   type TransferProposal,
 } from './client';
+import { isWebPage } from './browser';
 import { AGENT_SCOPES, awaitGrant, startAuthorization, type DeviceStart, type PollOutcome } from './device';
 import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
 
@@ -83,6 +84,14 @@ export class CancoreSession {
     if (!this.#config.appBaseUrl) {
       return {
         error: 'CANCORE_APP_URL is not set — point it at the Cancore wallet (e.g. https://app-dev.cancore.app); the consent link is checked against it',
+      };
+    }
+    // A wallet URL without a web scheme (`localhost:3000`) has the opaque origin 'null', the
+    // same as every `file:` or `smb:` link, so the consent-link check would pass them (BUG-1931).
+    const wallet = URL.parse(this.#config.appBaseUrl);
+    if (!wallet || !isWebPage(wallet)) {
+      return {
+        error: `CANCORE_APP_URL ${this.#config.appBaseUrl} is not an http(s) URL — write it with its scheme (e.g. https://app-dev.cancore.app, or http://localhost:3000 for a local wallet)`,
       };
     }
     const now = this.#deps.now ?? Date.now;
@@ -219,7 +228,9 @@ export class CancoreSession {
   #consentPage(verificationUri: string): string | undefined {
     const { appBaseUrl } = this.#config;
     const page = URL.parse(verificationUri, appBaseUrl);
-    if (!page || page.origin !== URL.parse(appBaseUrl)?.origin || page.username || page.password) return undefined;
+    if (!page || !isWebPage(page) || page.origin !== URL.parse(appBaseUrl)?.origin || page.username || page.password) {
+      return undefined;
+    }
     return page.href;
   }
 

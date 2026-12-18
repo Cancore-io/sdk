@@ -94,14 +94,66 @@ export function settleAttestationsPayloadHash(frame: object): Hex {
 /** Whether `settle` for this payload goes to Daml (`SwapIntent_SettleWithProof`) rather than an EVM router. */
 export const isCantonSource = (sourceChainId: string): boolean => sourceChainId.startsWith('canton:');
 
+type FieldCheck = (value: unknown) => boolean;
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const hexOf = (bytes?: number): FieldCheck => {
+  const pattern = bytes === undefined ? /^0x([0-9a-fA-F]{2})*$/ : new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`);
+  return (value) => typeof value === 'string' && pattern.test(value);
+};
+const uintOf = (bits: number): FieldCheck => (value) => Number.isSafeInteger(value) && (value as number) >= 0 && (value as number) < 2 ** bits;
+const decimalOf = (bits: number): FieldCheck => (value) => typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) < 1n << BigInt(bits);
+const isText: FieldCheck = (value) => typeof value === 'string';
+
+// The uint and bytes widths hashFillProof and the router take (the schema bounds decimals by digit count only): a wider value passes the rules but makes hashFillProof throw.
+const bytes32 = hexOf(32);
+const PAYLOAD_FIELDS: Record<string, FieldCheck> = { orderHash: bytes32, attempt: uintOf(32), sourceChainId: isText, setId: uintOf(32), threshold: uintOf(32), refundAfter: decimalOf(64) };
+const PROOF_FIELDS: Record<string, FieldCheck> = {
+  kind: uintOf(8), orderHash: bytes32, destination: bytes32, fillRef: bytes32, recipient: bytes32, outputAsset: bytes32,
+  amountDelivered: decimalOf(256), filledAt: decimalOf(64), fillerId: bytes32, repayTo: bytes32, attempt: uintOf(32), setId: uintOf(32),
+};
+const EVM_SIGNATURE_FIELDS: Record<string, FieldCheck> = { signer: hexOf(20), signature: hexOf() };
+const CANTON_SIGNATURE_FIELDS: Record<string, FieldCheck> = { ...EVM_SIGNATURE_FIELDS, pubKey: hexOf() };
+
+const fieldErrors = (record: Record<string, unknown>, at: string, fields: Record<string, FieldCheck>): string[] =>
+  Object.entries(fields).filter(([key, ok]) => !ok(record[key])).map(([key]) => `${at}${key} is malformed`);
+
+const signatureErrors = (entry: unknown, at: string, fields: Record<string, FieldCheck>): string[] =>
+  isObject(entry) ? fieldErrors(entry, `${at}.`, fields) : [`${at} is not an object`];
+
+/**
+ * Whether a parsed `settle.attestations` payload holds every field the rules
+ * and `settle` read, in its JSON type and schema width: hex of the field's
+ * bytes, JSON integers and decimal strings in their uint range, a proof
+ * object, a list of signature objects. A frame of another shape makes
+ * `settleAttestationsErrors`, `BigInt`, `toLowerCase` or `hashFillProof` throw.
+ * Returns one message per malformed field, empty when the shape holds.
+ */
+export function settleAttestationsShapeErrors(payload: unknown): string[] {
+  if (!isObject(payload)) return ['payload is not an object'];
+  const errors = fieldErrors(payload, '', PAYLOAD_FIELDS);
+  if (isObject(payload.proof)) errors.push(...fieldErrors(payload.proof, 'proof.', PROOF_FIELDS));
+  else errors.push('proof is not an object');
+  // As the schema, sourceChainId picks the entry form: cantonSigEntries reads pubKey of every Canton entry.
+  const entryFields = typeof payload.sourceChainId === 'string' && isCantonSource(payload.sourceChainId) ? CANTON_SIGNATURE_FIELDS : EVM_SIGNATURE_FIELDS;
+  if (Array.isArray(payload.signatures)) errors.push(...payload.signatures.flatMap((entry, i) => signatureErrors(entry, `signatures[${i}]`, entryFields)));
+  else errors.push('signatures is not a list');
+  return errors;
+}
+
 /**
  * The rules of a schema-valid `settle.attestations` that JSON Schema cannot
  * state: `attempt`, `setId` and `orderHash` equal the proof's, at least
  * `threshold` signatures, signers strictly ascending (no duplicates).
- * Returns one message per broken rule, empty when none is.
+ * Returns one message per broken rule, empty when none is; a payload of
+ * another shape gets the `settleAttestationsShapeErrors` messages instead.
  */
 export function settleAttestationsErrors(payload: SettleAttestationsPayload): string[] {
+  const shape = settleAttestationsShapeErrors(payload);
+  if (shape.length > 0) return shape;
   const errors: string[] = [];
+  // threshold 0 with no signatures passes the count check below: k of a set is at least 1 (schema minimum).
+  if (payload.threshold < 1) errors.push(`threshold ${payload.threshold} is below 1`);
   if (payload.attempt !== payload.proof.attempt) errors.push(`attempt ${payload.attempt} differs from proof.attempt ${payload.proof.attempt}`);
   if (payload.setId !== payload.proof.setId) errors.push(`setId ${payload.setId} differs from proof.setId ${payload.proof.setId}`);
   if (payload.orderHash.toLowerCase() !== payload.proof.orderHash.toLowerCase()) errors.push('orderHash differs from proof.orderHash');

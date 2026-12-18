@@ -150,7 +150,7 @@ export interface TransportOptions {
   reconnect?: Partial<ReconnectPolicy>;
   /** Heartbeat intervals (`auth.ok.heartbeatIntervalMs`) without a frame before reconnecting. Default 3. */
   heartbeatMisses?: number;
-  /** Time from the start of a connect (REST login included) to `auth.ok` before giving up on it. Default 15 s. */
+  /** Time from the start of a connect (REST login included) to `auth.ok` before giving up on it; also bounds every REST login. Default 15 s. */
   loginTimeoutMs?: number;
   /** `GET /v1/filler/tickets` poll interval while disconnected. Default 2 s. */
   restPollIntervalMs?: number;
@@ -246,8 +246,11 @@ export interface Filler {
   verifyEscrow(ticket: TicketIssued): Promise<EscrowVerification>;
   /** The Canton operations of the filler's party, over this filler's own login; undefined without `canton`. */
   readonly canton: CantonOperations | undefined;
-  /** A filler-gateway REST bearer valid for at least `TOKEN_MARGIN_MS` more, from the login the session shares; logs in when the held one is near expiry. */
-  restToken(): Promise<string>;
+  /**
+   * A filler-gateway REST bearer valid for at least `TOKEN_MARGIN_MS` more, from the login the session shares; logs in when the held one is near expiry.
+   * `rejected` is a bearer filler-gateway answered 401 to: it is forgotten if still held, so the call logs in again instead of handing it back until expiry.
+   */
+  restToken(rejected?: string): Promise<string>;
   stats(): Promise<FillerStatsSnapshot>;
 }
 
@@ -509,6 +512,7 @@ export function createFiller(config: FillerConfig): Filler {
   });
   const rest = new GatewayRest({
     maxMessageAgeMs: transport.maxMessageAgeMs ?? DEFAULT_MAX_MESSAGE_AGE_MS,
+    loginTimeoutMs: transport.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS,
     gatewayUrl: config.gatewayUrl,
     fillerId: config.fillerId,
     gatewaySigner: config.gatewaySigner,
@@ -694,7 +698,10 @@ export function createFiller(config: FillerConfig): Filler {
     canton,
     selfSettle: (orderHash) => settler.selfSettle(orderHash),
     checkSettle: (orderHash) => settler.checkSettle(orderHash),
-    restToken: async () => (await rest.validToken()).token,
+    restToken: async (rejected) => {
+      if (rejected !== undefined) rest.dropToken(rejected);
+      return (await rest.validToken()).token;
+    },
     verifyEscrow: async (ticket) => {
       const orderHash = typeof ticket?.orderHash === 'string' ? (ticket.orderHash.toLowerCase() as Hex) : undefined;
       if (!orderHash || !/^0x[0-9a-f]{64}$/.test(orderHash) || !Number.isSafeInteger(ticket.attempt)) {

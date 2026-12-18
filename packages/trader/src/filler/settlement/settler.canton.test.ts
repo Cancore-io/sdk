@@ -148,6 +148,20 @@ describe('Settler on a Canton source: SwapIntent_SettleWithProof by the party (C
     expect(w.stages('settle.alert').map((e) => e.detail?.kind)).toContain('divergent');
   });
 
+  test.each([
+    ['threshold 0 and no signatures', (f: Record<string, unknown>) => ({ ...f, threshold: 0, signatures: [] })],
+    ['proof.filledAt not decimal', (f: Record<string, unknown>) => ({ ...f, proof: { ...(f.proof as object), filledAt: 'soon' } })],
+  ])('BUG-1916: a frame with %s is refused as mismatch with a reason, nothing prepared, and the next valid frame settles', async (_, poison) => {
+    const w = await world();
+    const good = w.delivery();
+    const frame = poison(good.frame as unknown as Record<string, unknown>);
+    await w.push({ ...good, frame: frame as never, raw: utf8ToBytes(JSON.stringify(frame)), id: '0x01' });
+    expect(w.runs).toHaveLength(0);
+    await expect(w.store.withOrder(w.orderHash, (tx) => tx.getAttestations(0))).resolves.toMatchObject({ verified: false, reason: expect.stringContaining('mismatch') });
+    await w.push(good);
+    expect(w.runs).toHaveLength(1);
+  });
+
   test('from refundAfter on nothing is submitted (T-37)', async () => {
     const w = await world({ refundAfterS: 0 });
     await w.push(w.delivery());
@@ -252,6 +266,54 @@ describe('CAN-3131: a Canton-source intent gone before settle — refunded only 
     await w.push(w.delivery());
     await expect(w.settlement()).resolves.toMatchObject({ state: 'settled', orderSettled: settled });
     expect(alerts(w)).toEqual([]);
+  });
+});
+
+describe('BUG-1681: a Canton-source settle confirmed, order.settled lost', () => {
+  test('BUG-1681: the sweep reads the intent closed as settled (INTENT_SETTLED) and closes the settlement, keeping its update id; the order leaves the open orders', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed' });
+
+    w.canton.intent.mockRejectedValue(new GatewayError('INTENT_SETTLED', true, 'closed by SwapIntent_SettleWithProof in update 1220abcd'));
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'settled', updateId: '1220abcd' });
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect(w.runs).toHaveLength(1);
+    expect(w.stages('settle.alert')).toEqual([]);
+  });
+
+  test('BUG-1681: a confirmed settle of an order with neither an EVM nor a Canton source (origin 0) reads no intent and stays confirmed', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    const ticket = (await w.store.withOrder(w.orderHash, (tx) => tx.getTicket(0)))!;
+    await w.store.withOrder(w.orderHash, (tx) => tx.putTicket({ ...ticket, offer: { ...ticket.offer!, order: { ...ticket.offer!.order, originChainId: '0' } } }));
+    w.canton.intent.mockClear();
+    await w.settler.sweep();
+    expect(w.canton.intent).not.toHaveBeenCalled();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed' });
+  });
+
+  test('BUG-1681: an intent read refunded (INTENT_REFUNDED) leaves the confirmed settle as it is, with one settle-contradicted alert', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    w.canton.intent.mockRejectedValue(new GatewayError('INTENT_REFUNDED', true, 'closed by SwapIntent_Cancel in update 1220cafe'));
+    await w.settler.sweep();
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: expect.stringMatching(/^refunded: .*SwapIntent_Cancel in update 1220cafe$/) })]);
+  });
+
+  test('BUG-1681: an intent read that fails leaves the settlement confirmed and the sweep going: one warning, no alert', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    w.canton.intent.mockRejectedValue(new GatewayError('CANTON_UNAVAILABLE', true, 'the closure is not indexed yet'));
+    await w.settler.sweep();
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed' });
+    expect(w.logger.entries.filter((e) => e.level === 'warn')).toEqual([expect.objectContaining({ message: 'settle: sweep of an order failed' })]);
+    expect(w.stages('settle.alert')).toEqual([]);
   });
 });
 

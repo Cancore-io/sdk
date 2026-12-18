@@ -34,21 +34,7 @@
  *   (`checkIntentSettle`) and signed with the party key — strictly before
  *   `refundAfter`. The k-of-n check against the `AttestorRegistry` is Daml's.
  */
-import {
-  CANCORE_ROUTER_ABI,
-  PROOF_KIND_ATTESTATION,
-  fillerIdHash,
-  inclusiveFeeSplit,
-  settleAttestationsErrors,
-  type AttestationEvm,
-  type FillProofJson,
-  type Hex,
-  type OrderJson,
-  type OrderSettled,
-  type SettleAttestationsPayload,
-  type TicketIssued,
-  isCantonSource,
-} from '@cancore/contracts';
+import { CANCORE_ROUTER_ABI, PROOF_KIND_ATTESTATION, fillerIdHash, inclusiveFeeSplit, settleAttestationsErrors, type AttestationEvm, type FillProofJson, type Hex, type OrderJson, type OrderSettled, type SettleAttestationsPayload, type TicketIssued, isCantonSource } from '@cancore/contracts';
 import { CantonRefusal } from '../canton/legs';
 import type { CantonOperations } from '../canton/operations';
 import { checkIntentSettle } from '../canton/settle-check';
@@ -68,6 +54,7 @@ import { cantonFillRef } from '../delivery/canton';
 import { CANTON_ORIGIN_FLOOR, chainsOf, orderOf } from '../tickets/terms';
 import { collectAttestations, fillProofOf } from './attestations';
 import { cantonRefundAfter, closeCantonSettlement } from './canton-refund-after';
+import { confirmedIntentRead, settleConfirmed } from './confirmed-read';
 import { sendSettle } from './send-settle';
 import { type CantonClosed, cantonClosure, isTerminal, payloadFrom, payloadOf, refuseClosed, refuseFinal, revertName, SettleError, type Settleable, type SettleCheck, type SettleRefusal, type VerifyEffects } from './refusals';
 
@@ -230,7 +217,7 @@ export class Settler {
         const s = await this.load(orderHash);
         if (!s) continue;
         if (isTerminal(s.settlement)) {
-          await this.proveAfterRefund(s);
+          await (s.settlement?.state === 'confirmed' ? this.closeConfirmed(s) : this.proveAfterRefund(s));
           continue;
         }
         const source = chainsOf(s.order)?.source;
@@ -456,6 +443,18 @@ export class Settler {
     this.stage('settle.sent', orderHash, attempt, { chain: source, txHash: sent.hash, signers: sigs.map((x) => x.signer).join(','), maxFeePerGas: sent.maxFeePerGas.toString() });
     this.options.logger.info('settle: sent', { orderHash, attempt, chain: source, txHash: sent.hash });
     return sent.hash;
+  }
+
+  /**
+   * `order.settled` may never come (a dropped session, a restart): an intent read settled closes a confirmed settle as that frame would.
+   * A read that contradicts it (a reorg deeper than `fillConfirmations`, a refund reported over it) is not trusted to close it: an alert.
+   */
+  private async closeConfirmed(s: Settleable): Promise<void> {
+    const source = chainsOf(s.order)?.source;
+    const read = await confirmedIntentRead(s.orderHash, source && this.options.chains.get(source), !source && this.isCantonOrigin(s.order) ? this.options.canton : undefined);
+    const { orderHash, fill } = s;
+    const close = async () => { this.rearmAlert(orderHash, 'settle-contradicted'); await this.close(orderHash, fill.attempt, 'settled', 'the intent is settled'); };
+    await settleConfirmed(read, close, (intent) => this.alert(orderHash, fill.attempt, 'settle-contradicted', { intent }));
   }
 
   /** The node's risk accounting counts a refunded delivery as a loss only once its set is proved; `run` refuses `refunded` after the check. */

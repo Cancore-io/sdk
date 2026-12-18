@@ -262,6 +262,29 @@ describe('ipc server', () => {
     client.close();
   });
 
+  it('BUG-1930: a request still waiting its turn does not run once the server is closed', async () => {
+    const path = join(dir, 's.sock');
+    const started: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const handler = async (r: RpcRequest) => {
+      started.push(r.method);
+      await gate;
+      return { jsonrpc: JSONRPC_VERSION, id: r.id, result: {} } as RpcResponse;
+    };
+    server = await listen(path, handler, { maxInFlight: 1 });
+    const client = await connect(path);
+    const calls = [client.call('status', {}), client.call('unlock', { passphrase: 'p' })].map((c) => c.then(() => 'answered', () => 'refused'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(started).toEqual(['status']);
+    await server.close();
+    server = undefined;
+    release();
+    expect(await Promise.all(calls)).toEqual(['refused', 'refused']);
+    await new Promise((r) => setImmediate(r));
+    expect(started).toEqual(['status']);
+  });
+
   it('a garbled response fails the call instead of crashing the client', async () => {
     const path = join(dir, 'g.sock');
     const raw = createServer((s) => s.on('data', () => s.write('not json\n')));

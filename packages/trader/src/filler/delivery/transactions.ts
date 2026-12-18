@@ -467,8 +467,8 @@ export class TransactionDriver {
     return (await this.options.client.request<unknown>('eth_getTransactionByHash', [hash])) !== null;
   }
 
-  /** The latest block's header fields as the RPC returned them (transaction lists dropped). */
-  async rawBlock(at: bigint | 'latest'): Promise<Record<string, unknown>> {
+  /** A block's header fields as the RPC returned them (transaction lists dropped). */
+  async rawBlock(at: bigint | 'latest' | 'safe' | 'finalized'): Promise<Record<string, unknown>> {
     const raw = await this.options.client.request<Record<string, unknown> | null>('eth_getBlockByNumber', [typeof at === 'bigint' ? toQuantity(at) : at, false]);
     if (!raw) throw new ChainReadError(this.chain, 'malformed', `no block ${String(at)}`);
     const { transactions: _t, uncles: _u, withdrawals: _w, ...header } = raw;
