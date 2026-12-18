@@ -27,6 +27,8 @@ npx @cancore/release@0.1.0 version --channel prod --cut --cut-branch dev   # a r
   separator). A DCO sign-off does not remove a separator. GitHub's list is body text because its
   bullets cannot reliably identify individual commits. When the original commits remain
   separate in Git history, the highest override across those commits still wins.
+  A `BREAKING CHANGE:` line inside that list is body text too: a squash that carries one needs
+  `Release-Bump: major` in its final footer.
 - `--cut` runs on the cut branch only and only with `--channel prod`. The cut branch is `main`;
   `--cut-branch <name>` names another (a repo that cuts on `dev` still passes `--channel prod --cut`),
   and then `main` is refused like any other branch. A detached HEAD passes only when `GITHUB_REF` is exactly

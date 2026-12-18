@@ -67,6 +67,17 @@ describe('release version --channel prod --cut (main)', () => {
     expect(r.originTags()).toContain('v2.0.0');
   });
 
+  it('BUG-1948 a BREAKING CHANGE line quoted in a body cuts v1.4.3, never v2.0.0; one in the footer cuts v2.0.0', async () => {
+    const quoted = seeded('v1.4.2');
+    quoted.commit('docs: explain footers\n\nBREAKING CHANGE: none\n\nOnly the docs move.');
+    expect((await run(quoted, ['version', '--channel', 'prod', '--cut'])).stdout.trim()).toBe('1.4.3');
+    expect(quoted.originTags()).toEqual(['v1.4.2', 'v1.4.3']);
+    const footer = seeded('v1.4.2');
+    footer.commit('fix: rename a field\n\nWhy.\n\nBREAKING CHANGE: `memo` is now `note`');
+    expect((await run(footer, ['version', '--channel', 'prod', '--cut'])).stdout.trim()).toBe('2.0.0');
+    expect(footer.originTags()).toEqual(['v1.4.2', 'v2.0.0']);
+  });
+
   it('writes version= and tag= to $GITHUB_OUTPUT', async () => {
     const r = seeded('v1.4.2');
     r.commit('feat: add a field');
