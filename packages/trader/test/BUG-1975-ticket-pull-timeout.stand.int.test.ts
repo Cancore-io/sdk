@@ -12,17 +12,19 @@ import { GATEWAY_KEYS, nativeWebSocket, sleep, standFiller, standSuite, until } 
 
 const TICKETS = '/v1/filler/tickets';
 
-/** The real fetch, except that the first ticket pull's answer is held for good; records every ticket pull answered. */
+/** The real fetch, except that the first ticket pull's answer is held until `release()`; records every ticket pull sent and answered. */
 function holdingFirstPull() {
-  const state = { pulls: 0, answered: [] as number[] };
+  const state = { sent: 0, pulls: 0, answered: [] as number[] };
+  let release: () => void = () => undefined;
   const fetchThrough: HttpFetch = async (url, request) => {
+    if (new URL(url).pathname === TICKETS) state.sent++;
     const answer = await fetch(url, request as RequestInit);
     if (new URL(url).pathname !== TICKETS) return answer;
-    if (state.pulls++ === 0) await new Promise<never>(() => undefined);
+    if (state.pulls++ === 0) await new Promise<void>((resolve) => (release = resolve));
     state.answered.push(answer.status);
     return answer;
   };
-  return { fetch: fetchThrough, state };
+  return { fetch: fetchThrough, state, release: () => release() };
 }
 
 function standOn(fetchThrough: HttpFetch) {
@@ -56,7 +58,7 @@ standSuite('BUG-1975: a ticket pull filler-gateway never answers', GATEWAY_KEYS,
     }
   }, 120_000);
 
-  test('TC-SDK-1975-STAND-02: stop() is not held by it for longer than TICKET_PULL_TIMEOUT_MS', async () => {
+  test('TC-SDK-1975-STAND-02: stop() is not held by it for longer than TICKET_PULL_TIMEOUT_MS, and its answer after stop() sends nothing more', async () => {
     const http = holdingFirstPull();
     const s = standOn(http.fetch);
     let began: number | undefined;
@@ -68,5 +70,10 @@ standSuite('BUG-1975: a ticket pull filler-gateway never answers', GATEWAY_KEYS,
       await s.filler.stop();
     }
     expect(Date.now() - began!).toBeLessThanOrEqual(TICKET_PULL_TIMEOUT_MS + 2_000);
+
+    http.release();
+    await until('the held pull answered', async () => (http.state.answered.length > 0 ? true : undefined), 10_000);
+    await sleep(2_000);
+    expect(http.state.sent).toBe(1);
   }, 120_000);
 });

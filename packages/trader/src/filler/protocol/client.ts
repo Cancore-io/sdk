@@ -101,6 +101,8 @@ export class FillerProtocolClient implements SessionListener {
   private stopped = false;
   private pollTimer: (() => void) | undefined;
   private syncing: Promise<void> | undefined;
+  /** Bumped when a pull is given up: its late answer is then neither handled nor followed by the next request. */
+  private pullGeneration = 0;
   /** The pause end already logged per class: a held-back frame is logged once per pause. */
   private readonly pauseLogged = new Map<RateClass, number>();
 
@@ -224,9 +226,10 @@ export class FillerProtocolClient implements SessionListener {
   /** Pulls `GET /v1/filler/tickets` (both statuses) and handles every item. One pull at a time, given up after `TICKET_PULL_TIMEOUT_MS`. */
   syncTickets(): Promise<void> {
     if (this.syncing) return this.syncing;
-    const pull = this.pullTickets();
+    const pull = this.pullTickets(this.pullGeneration);
     this.syncing = new Promise<void>((resolve) => {
       const cancel = this.options.clock.schedule(TICKET_PULL_TIMEOUT_MS, () => {
+        this.pullGeneration++;
         this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: `not done within ${TICKET_PULL_TIMEOUT_MS} ms` });
         resolve();
       });
@@ -238,10 +241,16 @@ export class FillerProtocolClient implements SessionListener {
     return this.syncing;
   }
 
-  private async pullTickets(): Promise<void> {
+  private async pullTickets(generation: number): Promise<void> {
+    const current = () => !this.stopped && this.pullGeneration === generation;
     try {
       for (const status of ['OFFERED', 'ISSUED'] as const) {
-        for (const item of await this.requireRest().listTickets(status)) await this.ingest(item, 'rest');
+        if (!current()) return;
+        const items = await this.requireRest().listTickets(status);
+        for (const item of items) {
+          if (!current()) return;
+          await this.ingest(item, 'rest');
+        }
       }
     } catch (error) {
       this.options.logger.warn('filler-gateway REST: ticket pull failed', { error: String(error) });

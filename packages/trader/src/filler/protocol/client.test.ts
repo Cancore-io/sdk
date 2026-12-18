@@ -1472,4 +1472,34 @@ describe('BUG-1975 a ticket pull filler-gateway never answers', () => {
     await settle();
     expect(stopped).toBe(true);
   });
+
+  /** The first `GET /v1/filler/tickets?status=OFFERED` is held until `answer()`, then lists one offer; returns the GETs sent. */
+  const holdFirstOffered = (h: ReturnType<typeof harness>) => {
+    const gets: string[] = [];
+    let answer: () => void = () => undefined;
+    h.http.routes['GET /v1/filler/tickets'] = (request) => {
+      const status = new URL(request.url).searchParams.get('status')!;
+      gets.push(status);
+      const listed = { status: 200, body: { items: status === 'OFFERED' ? [h.offer()] : [], nextCursor: null } };
+      return gets.length === 1 ? new Promise((resolve) => (answer = () => resolve(listed))) : listed;
+    };
+    return { gets, answer: () => answer() };
+  };
+
+  test.each(['stop', 'timeout'])('BUG-1975-04: a pull answering after %s is neither handled nor followed by the next GET', async (ending) => {
+    const h = harness();
+    const offers = record(h, 'ticket.offer');
+    const pull = holdFirstOffered(h);
+    void h.client.syncTickets();
+    await settle();
+    if (ending === 'stop') void h.client.stop();
+    else h.clock.advance(TICKET_PULL_TIMEOUT_MS);
+    await settle();
+
+    pull.answer();
+    await settle();
+    expect(pull.gets).toEqual(['OFFERED']);
+    expect(offers).toEqual([]);
+    expect(h.store.journal().filter((e) => e.type === 'ticket.offer')).toEqual([]);
+  });
 });
