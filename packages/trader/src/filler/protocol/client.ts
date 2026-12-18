@@ -246,10 +246,10 @@ export class FillerProtocolClient implements SessionListener {
     try {
       for (const status of ['OFFERED', 'ISSUED'] as const) {
         if (!current()) return;
-        const items = await this.requireRest().listTickets(status);
+        const items = await this.requireRest().listTickets(status, current);
         for (const item of items) {
           if (!current()) return;
-          await this.ingest(item, 'rest');
+          await this.ingest(item, 'rest', current);
         }
       }
     } catch (error) {
@@ -286,11 +286,12 @@ export class FillerProtocolClient implements SessionListener {
 
   // -------------------------------------------------------------------------
 
-  /** Journal, attach acks, dispatch. Never throws: a failure is logged and the frame is lost to this replica. */
-  async ingest(verified: VerifiedFrame, channel: FrameChannel): Promise<void> {
+  /** Journal, attach acks, dispatch unless `stillWanted()` no longer holds after the journal (a REST pull given up or stopped meanwhile). Never throws: a failure is logged and the frame is lost to this replica. */
+  async ingest(verified: VerifiedFrame, channel: FrameChannel, stillWanted: () => boolean = () => true): Promise<void> {
     const { frame } = verified;
     try {
       const firstSeen = await this.journal(verified);
+      if (!stillWanted()) return;
       if (frame.type === 'error') {
         const error = gatewayErrorOf(frame);
         this.options.logger.warn('filler-gateway: error', { code: error.code, re: error.re, message: error.message, retryAfterMs: error.retryAfterMs });

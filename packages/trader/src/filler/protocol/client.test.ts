@@ -1502,4 +1502,49 @@ describe('BUG-1975 a ticket pull filler-gateway never answers', () => {
     expect(offers).toEqual([]);
     expect(h.store.journal().filter((e) => e.type === 'ticket.offer')).toEqual([]);
   });
+
+  test('BUG-1975-05: a late first page with a cursor leads to no next page once stop() has ended', async () => {
+    const h = harness();
+    const offers = record(h, 'ticket.offer');
+    const gets: string[] = [];
+    let answer: () => void = () => undefined;
+    h.http.routes['GET /v1/filler/tickets'] = (request) => {
+      gets.push(new URL(request.url).search);
+      const first = { status: 200, body: { items: [h.offer()], nextCursor: 'page-2' } };
+      return gets.length === 1 ? new Promise((resolve) => (answer = () => resolve(first))) : { status: 200, body: { items: [], nextCursor: null } };
+    };
+    void h.client.syncTickets();
+    await settle();
+    const stopped = h.client.stop();
+    h.clock.advance(TICKET_PULL_TIMEOUT_MS);
+    await stopped;
+
+    answer();
+    await settle();
+    expect(gets).toHaveLength(1);
+    expect(offers).toEqual([]);
+  });
+
+  test('BUG-1975-06: an item whose journal write ends after stop() is not handed to its handler', async () => {
+    const h = harness();
+    const offers = record(h, 'ticket.offer');
+    h.tickets.OFFERED = [h.offer()];
+    const withOrder = h.store.withOrder.bind(h.store);
+    let journalled: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (journalled = resolve));
+    h.store.withOrder = (async (...args: Parameters<typeof withOrder>) => {
+      await gate;
+      return withOrder(...args);
+    }) as typeof h.store.withOrder;
+    void h.client.syncTickets();
+    await settle();
+    const stopped = h.client.stop();
+    h.clock.advance(TICKET_PULL_TIMEOUT_MS);
+    await stopped;
+
+    journalled();
+    await settle();
+    expect(h.store.journal().filter((e) => e.type === 'ticket.offer')).toHaveLength(1);
+    expect(offers).toEqual([]);
+  });
 });

@@ -126,10 +126,10 @@ export class GatewayRest {
     this.expect = { gatewaySigner: options.gatewaySigner, fillerId: options.fillerId };
   }
 
-  /** `GET /v1/filler/tickets?status=` — every page; items that fail verification are dropped and logged. */
-  async listTickets(status?: 'OFFERED' | 'ISSUED'): Promise<VerifiedFrame[]> {
+  /** `GET /v1/filler/tickets?status=` — every page while `more()` holds; items that fail verification are dropped and logged. */
+  async listTickets(status?: 'OFFERED' | 'ISSUED', more?: () => boolean): Promise<VerifiedFrame[]> {
     const out: VerifiedFrame[] = [];
-    await this.pages('/v1/filler/tickets', status ? { status } : {}, (item) => {
+    await this.pages('/v1/filler/tickets', status ? { status } : {}, more, (item) => {
       const verified = this.verifyItem(item, 'ticket');
       if (verified) out.push(verified);
     });
@@ -157,7 +157,7 @@ export class GatewayRest {
   /** `GET /v1/filler/quotes?since=` — every page; an item whose ack fails verification is dropped and logged. */
   async listQuotes(sinceMs: number): Promise<QuoteListItem[]> {
     const out: QuoteListItem[] = [];
-    await this.pages('/v1/filler/quotes', { since: String(Math.max(0, Math.floor(sinceMs))) }, (item) => {
+    await this.pages('/v1/filler/quotes', { since: String(Math.max(0, Math.floor(sinceMs))) }, undefined, (item) => {
       if (!isObject(item) || !isObject(item.quote)) return;
       const ack = this.verifyItem(item.ack, 'quote ack');
       if (!ack || ack.frame.type !== 'quote.ack') return;
@@ -246,14 +246,14 @@ export class GatewayRest {
   /** `GET /v1/filler/canton/holdings`: every page. */
   async listCantonHoldings(): Promise<CantonHolding[]> {
     const out: CantonHolding[] = [];
-    await this.pages('/v1/filler/canton/holdings', {}, (item) => out.push(item as CantonHolding));
+    await this.pages('/v1/filler/canton/holdings', {}, undefined, (item) => out.push(item as CantonHolding));
     return out;
   }
 
   /** `GET /v1/filler/canton/delivery-orders`: every page. */
   async listCantonDeliveryOrders(): Promise<CantonDeliveryOrder[]> {
     const out: CantonDeliveryOrder[] = [];
-    await this.pages('/v1/filler/canton/delivery-orders', {}, (item) => out.push(item as CantonDeliveryOrder));
+    await this.pages('/v1/filler/canton/delivery-orders', {}, undefined, (item) => out.push(item as CantonDeliveryOrder));
     return out;
   }
 
@@ -318,7 +318,7 @@ export class GatewayRest {
     return undefined;
   }
 
-  private async pages(path: string, query: Record<string, string>, each: (item: unknown) => void): Promise<void> {
+  private async pages(path: string, query: Record<string, string>, more: (() => boolean) | undefined, each: (item: unknown) => void): Promise<void> {
     let cursor: string | null = null;
     for (let page = 0; page < MAX_PAGES; page++) {
       const params = new URLSearchParams({ ...query, limit: String(PAGE_LIMIT), ...(cursor ? { cursor } : {}) });
@@ -327,7 +327,7 @@ export class GatewayRest {
       if (!isObject(body) || !Array.isArray(body.items)) throw new GatewayError('BAD_RESPONSE', false, `${path}: expected {items, nextCursor}`);
       body.items.forEach(each);
       cursor = typeof body.nextCursor === 'string' && body.nextCursor.length > 0 ? body.nextCursor : null;
-      if (!cursor) return;
+      if (!cursor || more?.() === false) return;
     }
     throw new GatewayError('BAD_RESPONSE', false, `${path}: more than ${MAX_PAGES} pages`);
   }
