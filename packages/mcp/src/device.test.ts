@@ -91,6 +91,7 @@ describe('BUG-1953 the poll interval has a one-second floor', () => {
   test.each([0, 0.0001, -1, Number.NaN, '0.0001' as unknown as number])('BUG-1953 awaitGrant with interval %p sleeps at least a second', async (interval) => {
     let clock = 0;
     const sleep = jest.fn(async (ms: number) => {
+      if (sleep.mock.calls.length > 5) throw new Error(`spin loop: slept ${ms} ms`);
       clock += ms;
     });
     await awaitGrant(jsonFetch([{ status: 'pending' }]), API, { ...START, interval }, { budgetMs: 3500, sleep, now: () => clock });
