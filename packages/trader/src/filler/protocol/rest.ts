@@ -11,8 +11,8 @@
  * `POST /v1/filler/auth` with the `auth.response` → `{token, expiresAt}`. One
  * token serves REST (`Authorization: Bearer`) and the WebSocket upgrade
  * (`bearer.<token>`); it is reused until shortly before `expiresAt`, one login
- * runs at a time for every caller, and it is renewed once when filler-gateway
- * answers 401. The token is never logged.
+ * runs at a time for every caller (failing after `loginTimeoutMs`), and it is
+ * renewed once when filler-gateway answers 401. The token is never logged.
  *
  * Unsigned refusals: the login routes refuse unsigned as long as they have
  * checked no signature (400, 404, 401 "no live challenge", 429), and every 429
@@ -54,6 +54,7 @@ import { signTypedDataChecked, type QuoteSigner } from '../signer';
 import type { Sealer } from './envelope';
 import { DEFAULT_MAX_MESSAGE_AGE_MS, isCurrentIntentAck, frameBytes, gatewayErrorOf, retryAfterOf, utf8, verifyGatewayObject, type FrameExpectations, type VerifiedFrame } from './frames';
 import { DEFAULT_RETRY_AFTER_MS, parseRetryAfter, RateLimits, type RateClass } from './limits';
+import { DEFAULT_LOGIN_TIMEOUT_MS } from './session';
 
 export interface RestOptions {
   maxMessageAgeMs?: number;
@@ -68,6 +69,7 @@ export interface RestOptions {
   clock: Clock;
   logger: Logger;
   nextId: () => string;
+  loginTimeoutMs?: number;
 }
 
 /** A ticket action and the frame it posts. */
@@ -87,9 +89,9 @@ export interface QuoteListItem {
 /** Renew the token this long before filler-gateway's `expiresAt`, so a reconnect never offers an expired one. */
 export const TOKEN_MARGIN_MS = 30_000;
 /**
- * A ticket POST unanswered this long fails as a transport error and is sent again: well under the shortest `acceptBy`
- * window (`INTENT_TICKET_ACCEPT_TIMEOUT_MS`, 3–10 s), so the attempt's one worker is free to retry in time. The request
- * is not aborted: the published `HttpRequest` cannot carry an `AbortSignal` (no DOM or Node types in the declarations).
+ * A ticket POST unanswered this long fails as a transport error and is sent again, and so does a wait this long for its
+ * token first (`INTENT_TICKET_ACCEPT_TIMEOUT_MS` is 3–10 s: both in a row may outlast only the shortest). The request is
+ * not aborted: the published `HttpRequest` cannot carry an `AbortSignal` (no DOM or Node types in the declarations).
  */
 export const TICKET_POST_TIMEOUT_MS = 2_000;
 const PAGE_LIMIT = 100;
@@ -176,9 +178,10 @@ export class GatewayRest {
     const now = this.options.clock.now();
     if (this.token && this.token.expiresAt - TOKEN_MARGIN_MS > now) return Promise.resolve(this.token);
     if (!this.pendingLogin) {
-      const pending: Promise<AuthToken> = this.login().finally(() => {
-        if (this.pendingLogin === pending) this.pendingLogin = undefined;
-      });
+      const pending: Promise<AuthToken> = this.within(this.login(), this.options.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS, 'filler-gateway login')
+        // An abandoned login finishing late must not replace the token of the login that superseded it.
+        .then((token) => (this.pendingLogin === pending ? (this.token = token) : token))
+        .finally(() => { if (this.pendingLogin === pending) this.pendingLogin = undefined; });
       this.pendingLogin = pending;
     }
     return this.pendingLogin;
@@ -334,12 +337,13 @@ export class GatewayRest {
 
   /**
    * A bearer call of `rateClass`; refused locally while that class is paused.
-   * On 401 the token is renewed once and the call repeated.
+   * On 401 the token is renewed once and the call repeated. `timeoutMs` bounds
+   * the wait for a token and the request each; a timed-out wait sends nothing.
    */
   private async authed(method: 'GET' | 'POST', path: string, rateClass: RateClass, body?: string, timeoutMs?: number): Promise<Reply> {
     for (let round = 0; ; round++) {
       this.limits.check(rateClass, `${method} ${path}`);
-      const token = await this.validToken();
+      const token = timeoutMs === undefined ? await this.validToken() : await this.within(this.validToken(), timeoutMs, `${method} ${path} waiting for a token`);
       const response = await this.call(method, path, body, token.token, timeoutMs);
       if (response.status === 401 && round === 0) {
         this.dropToken(token.token);
@@ -385,18 +389,14 @@ export class GatewayRest {
     if (!isObject(token) || typeof token.token !== 'string' || token.token.length === 0 || typeof token.expiresAt !== 'number' || !Number.isSafeInteger(token.expiresAt)) {
       throw new GatewayError('BAD_RESPONSE', false, `${authPath}: expected {token, expiresAt}`);
     }
-    this.token = { token: token.token, expiresAt: token.expiresAt };
-    return this.token;
+    return { token: token.token, expiresAt: token.expiresAt };
   }
 
   private async call(method: 'GET' | 'POST', path: string, body?: string, token?: string, timeoutMs?: number): Promise<Reply> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (token !== undefined) headers.authorization = `Bearer ${token}`;
-    const exchange = (async (): Promise<Reply> => {
-      const response = await this.options.fetch(`${this.origin}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) });
-      return { status: response.status, text: await response.text(), retryAfter: response.headers?.get('retry-after') ?? null };
-    })();
+    const exchange = this.options.fetch(`${this.origin}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) }).then(async (response): Promise<Reply> => ({ status: response.status, text: await response.text(), retryAfter: response.headers?.get('retry-after') ?? null }));
     return timeoutMs === undefined ? exchange : this.within(exchange, timeoutMs, `${method} ${path}`);
   }
 

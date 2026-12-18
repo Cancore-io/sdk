@@ -1,0 +1,27 @@
+name: pr-gate-test
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/pr-gate*'
+      - '.github/workflows/pr-gate*'
+      - '.github/pull_request_template.md'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-gate-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node26
+      - name: Run pr-gate unit tests
+        run: node --test .github/scripts/pr-gate.test.mjs
