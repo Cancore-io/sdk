@@ -287,12 +287,15 @@ describe('BUG-1927 order.take books its reservation on disk before the take is q
     expect(bookedIds()).toEqual([]);
   });
 
-  it('BUG-1927 a take the engine fails to queue leaves no booking behind', async () => {
+  it('BUG-1927 a take the engine fails to queue is dequeued and its booking, already on disk, is undone', async () => {
     open('broken');
+    let onDiskAtTake: string[] | undefined;
     r.engine.take = async () => {
+      onDiskAtTake = bookedIds();
       throw new Error('settlement loop not running');
     };
     expect(await take('broken')).not.toBe('ok');
+    expect(onDiskAtTake).toEqual(['broken']);
     expect(r.engine.untaken).toEqual(['broken']);
     expect(bookedIds()).toEqual([]);
   });

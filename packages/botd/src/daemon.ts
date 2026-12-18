@@ -686,29 +686,29 @@ export function createDispatcher(deps: Deps): Dispatcher {
         return { order: { orderId, base: params.base, quote: params.quote, side: params.side, amount: params.amount, price: params.price, filled: '0', status: 'open', createdAt: new Date(deps.now()).toISOString() } };
       }
       case 'order.take': {
-        const params = p as Params<'order.take'>;
-        const { orderId } = params;
+        const { orderId } = p as Params<'order.take'>;
         const e = needEngine();
-        const wasBooked = booked(state, orderId);
         const view = taken!;
         const unbook = (s: BotState): BotState => ({ ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId) });
-        // On the book until it settles: it counts against open orders and the worst-case position.
-        // BUG-1927: booked on disk before the take is queued, as make writes its intent first: a failed write or a crash
-        // leaves no accept the book does not hold, and a settle that comes fast finds the order booked.
+        // On the book until it settles (open orders, worst-case position). BUG-1927: booked on disk before the take is queued,
+        // as make writes its intent first: a failed write or a crash leaves no accept off the book, a fast settle finds it.
         let [added, droppedSince] = [false, false];
         await unlessPaused((s) => {
           if (booked(s, orderId)) return s;
           // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): no queued take fills a new slot.
-          if (wasBooked) return (droppedSince = true), s;
+          if (booked(state, orderId)) return (droppedSince = true), s;
           added = true;
           return { ...s, openOrders: [...s.openOrders, { orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
         });
         if (droppedSince) throw takeCalledOff(engine !== e, false);
         // A lock while that write waited: nothing is queued yet.
-        if (engine !== e && added) await mutate(unbook);
-        if (engine !== e) throw takeCalledOff(true, false);
-        takenWith.set(orderId, e);
-        const result = await e.take(params).catch(async (err: unknown) => {
+        if (engine !== e) {
+          if (added) await mutate(unbook);
+          throw takeCalledOff(true, false);
+        }
+        // Only the take that booked it vouches for it: an earlier booking's accept may have gone out through a loop that is gone.
+        if (added) takenWith.set(orderId, e);
+        const result = await e.take(p as Params<'order.take'>).catch(async (err: unknown) => {
           e.untake(orderId);
           if (added && !e.mayBeTrade(orderId)) await mutate(unbook);
           throw err;
