@@ -101,6 +101,35 @@ describe('parseConventionalBump', () => {
   });
 });
 
+describe('BUG-1948 parseConventionalBump: BREAKING CHANGE counts in the footer only', () => {
+  it.each<[string, string]>([
+    ['a footer above a separate co-author paragraph',
+      'fix: rename (#7)\n\nWhy.\n\nBREAKING CHANGE: `memo` is now `note`\n\nCo-authored-by: Dev <dev@example.test>'],
+    ['a footer among other trailers', 'fix: x\n\nWhy.\n\nRefs: #12\nBREAKING CHANGE: gone\nSigned-off-by: Dev <dev@example.test>'],
+    ['a footer whose value runs on over the next lines', 'fix: x\n\nWhy.\n\nBREAKING CHANGE: the memo field\nis now called note.'],
+    ['the final squash footer above the generated co-author footer',
+      'fix: x (#5)\n\n* fix: a\n\n* fix: b\n\nBREAKING CHANGE: gone\n\n---------\n\nCo-authored-by: Dev <dev@example.test>'],
+  ])('%s: major', (_case, message) => {
+    expect(parseConventionalBump(message)).toBe('major');
+  });
+
+  it.each<[string, string, BumpLevel | null]>([
+    ['a quote in a body paragraph', 'docs: explain footers\n\nBREAKING CHANGE: none\n\nOnly the docs move.', 'patch'],
+    ['a quote in the middle of a squash body',
+      'fix: x (#5)\n\n* fix: a\n\nBREAKING CHANGE: example\n\n* fix: b\n\n---------\n\nCo-authored-by: Dev <dev@example.test>', 'patch'],
+    ['an empty value with the text on the next line', 'test: footers\n\nBREAKING CHANGE:\nDetails follow.', 'patch'],
+    ['a footer line after prose in the same paragraph', 'docs: x\n\nThe footer looks like:\nBREAKING CHANGE: desc', 'patch'],
+    ['the subject alone', 'BREAKING CHANGE: not a footer', null],
+    ['a feat with a quoted footer stays minor', 'feat: y\n\nBREAKING CHANGE: none\n\nMore text.', 'minor'],
+  ])('%s: not major', (_case, message, level) => {
+    expect(parseConventionalBump(message)).toBe(level);
+  });
+
+  it('resolveBumpSignal over the range no longer cuts a major from a quoted footer', () => {
+    expect(resolveBumpSignal(['docs: footers\n\nBREAKING CHANGE: none\n\nOnly the docs move.', 'fix: y']).level).toBe('patch');
+  });
+});
+
 describe('bumpVersion', () => {
   it.each([
     ['5.0.0', 'patch', '5.0.1'],

@@ -64,7 +64,7 @@ function onCutBranch(git: Git, env: CliContext['env'], cutBranch: string): boole
   const branch = git('symbolic-ref', '-q', '--short', 'HEAD');
   if (branch.ok) return branch.out === cutBranch;
   if (env.GITHUB_REF !== undefined) return env.GITHUB_REF === `refs/heads/${cutBranch}`;
-  return git('branch', '-r', '--contains', 'HEAD', '--format=%(refname:short)').out.split('\n').includes(`origin/${cutBranch}`);
+  return git('branch', '-r', '--contains', 'HEAD', '--format=%(refname)').out.split('\n').includes(`refs/remotes/origin/${cutBranch}`);
 }
 
 function nextVersion(git: Git, last: string): string {

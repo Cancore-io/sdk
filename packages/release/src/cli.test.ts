@@ -456,6 +456,22 @@ describe('release version --cut --cut-branch dev', () => {
     expect(r.originTags()).toEqual(['v1.4.2']);
   });
 
+  // BUG-1948: a local branch or tag named origin/dev makes %(refname:short) print remotes/origin/dev for the real one.
+  it.each<[string, (r: Repo) => void]>([
+    ['refs/heads/origin/dev', (r) => void r.git('branch', 'origin/dev')],
+    ['refs/tags/origin/dev', (r) => void r.git('tag', 'origin/dev')],
+  ])('BUG-1948 detached, no GITHUB_REF, HEAD on origin/dev beside a local %s: cuts', async (_ref, place) => {
+    const r = seeded('v1.4.2', 'dev');
+    r.commit('feat: x');
+    r.git('push', '-q', '-u', 'origin', 'dev');
+    place(r);
+    r.git('checkout', '-q', '--detach', 'HEAD');
+    expect(r.git('branch', '-r', '--contains', 'HEAD', '--format=%(refname:short)').split('\n')).not.toContain('origin/dev');
+    const out = await run(r, cutOnDev);
+    expect(out.code).toBe(0);
+    expect(r.originTags()).toContain('v1.5.0');
+  });
+
   // A set GITHUB_REF decides on a detached HEAD: origin/dev containing HEAD does not rescue another ref (audit BG-1).
   it.each(['refs/tags/x', 'refs/tags/dev', 'refs/pull/1/merge', 'refs/heads/feature', ''])(
     'detached, HEAD on origin/dev, a run started for %j: refused, nothing tagged',

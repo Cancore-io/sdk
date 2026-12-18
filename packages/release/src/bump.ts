@@ -7,7 +7,7 @@ export type BumpSignal = { level: BumpLevel; rationale: string; defaulted: boole
 const TRAILER_RE = /^(?:release|ring)-bump:\s*(major|minor|patch)\s*$/im;
 const TRAILER_LINE_RE = /^[a-z][\w-]*:[ \t]+\S.*$/i;
 const AUTHOR_TRAILER_RE = /^(?:co-authored-by|signed-off-by):[ \t]+\S/i;
-const BREAKING_FOOTER_RE = /^breaking[ -]change:\s+\S/im;
+const BREAKING_FOOTER_RE = /^breaking[ -]change:[ \t]+\S/i;
 // One deviation from CAEF: a `!` typed inside the scope (`feat(api!):`) is read as breaking too, not as a scope name.
 const CONVENTIONAL_SUBJECT_RE = /^([a-z]+)(!)?(?:\([^)!\r\n]+(!)?\))?(!)?:\s+\S/i;
 const VERSION_RE = /^(\d+)\.(\d+)\.(\d+)$/;
@@ -19,20 +19,10 @@ type Candidate = { level: BumpLevel; rationale: string };
 const normalize = (text: string) => text.replace(/\r\n/g, '\n');
 const subjectOf = (message: string) => (normalize(message).split('\n')[0] ?? '').trim();
 
-function trailingOverride(paragraphs: string[]): BumpLevel | null {
-  for (const paragraph of paragraphs.slice(1).reverse()) {
-    const lines = paragraph.split('\n');
-    if (lines.every((line) => AUTHOR_TRAILER_RE.test(line))) continue;
-    if (!lines.every((line, index) =>
-      TRAILER_RE.test(line) || TRAILER_LINE_RE.test(line) || (index > 0 && /^[ \t]/.test(line)),
-    )) return null;
-    const match = lines.reverse().map((line) => TRAILER_RE.exec(line)).find(Boolean);
-    return match?.[1] ? (match[1].toLowerCase() as BumpLevel) : null;
-  }
-  return null;
-}
+const isTrailerLine = (line: string, index: number) =>
+  TRAILER_RE.test(line) || TRAILER_LINE_RE.test(line) || (index > 0 && /^[ \t]/.test(line));
 
-export function parseBumpLevel(text: string): BumpLevel | null {
+function footerParagraphs(text: string): string[] {
   const paragraphs = normalize(text).trimEnd().split(/\n(?:[ \t]*\n)+/);
   const footer = paragraphs.at(-1);
   // Only the GitHub squash layout permits skipping the generated separator.
@@ -40,7 +30,29 @@ export function parseBumpLevel(text: string): BumpLevel | null {
   const githubSquash = / \(#\d+\)$/.test(paragraphs[0] ?? '') && paragraphs[1]?.startsWith('* ');
   const generatedFooter = githubSquash && paragraphs.at(-2) === '---------' &&
     footer?.split('\n').every((line) => /^co-authored-by:[ \t]+\S/i.test(line));
-  return trailingOverride(generatedFooter ? paragraphs.slice(0, -2) : paragraphs);
+  return generatedFooter ? paragraphs.slice(0, -2) : paragraphs;
+}
+
+// The last paragraph past the subject that is not author trailers alone: the one place a footer is read from.
+function lastFooterLines(text: string): string[] | null {
+  const footer = footerParagraphs(text).slice(1).reverse()
+    .find((paragraph) => !paragraph.split('\n').every((line) => AUTHOR_TRAILER_RE.test(line)));
+  return footer === undefined ? null : footer.split('\n');
+}
+
+export function parseBumpLevel(text: string): BumpLevel | null {
+  const lines = lastFooterLines(text);
+  if (!lines?.every(isTrailerLine)) return null;
+  const match = lines.reverse().map((line) => TRAILER_RE.exec(line)).find(Boolean);
+  return match?.[1] ? (match[1].toLowerCase() as BumpLevel) : null;
+}
+
+// Conventional Commits: a BREAKING CHANGE value may run on over the following lines, so only the lines before it
+// must be trailers.
+function declaresBreakingChange(text: string): boolean {
+  const lines = lastFooterLines(text) ?? [];
+  const at = lines.findIndex((line) => BREAKING_FOOTER_RE.test(line));
+  return at >= 0 && lines.slice(0, at).every(isTrailerLine);
 }
 
 function stripLeadingEmoji(subject: string): string {
@@ -51,7 +63,7 @@ function stripLeadingEmoji(subject: string): string {
 }
 
 export function parseConventionalBump(commitMessage: string): BumpLevel | null {
-  if (BREAKING_FOOTER_RE.test(normalize(commitMessage))) return 'major';
+  if (declaresBreakingChange(commitMessage)) return 'major';
   const m = CONVENTIONAL_SUBJECT_RE.exec(stripLeadingEmoji(subjectOf(commitMessage)));
   if (!m?.[1]) return null;
   if (m[2] || m[3] || m[4]) return 'major';
