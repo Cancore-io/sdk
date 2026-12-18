@@ -583,3 +583,49 @@ describe('the network comes from the API host (CAN-2979)', () => {
     expect(DEFAULTS).not.toHaveProperty('network');
   });
 });
+
+describe('BUG-1928 the gate decides on the state, limits and clock read after its network calls', () => {
+  async function heldAt(method: 'referencePrices' | 'order') {
+    const { deps, getState, audited } = fakeDeps([]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let reached!: () => void;
+    const atFetch = new Promise<void>((r) => (reached = r));
+    const base = deps.createEngine;
+    deps.createEngine = ((...a: Parameters<typeof base>) => {
+      const engine = base(...a);
+      const held = engine[method] as (...args: unknown[]) => Promise<unknown>;
+      return { ...engine, [method]: async (...args: unknown[]) => (reached(), await gate, held(...args)) };
+    }) as never;
+    const d = createDispatcher(deps);
+    await d.handle(req('unlock', { passphrase: 'right' }), { owner: true });
+    return { d, deps, getState, audited, atFetch, release };
+  }
+
+  it('limits and fills that change while prices are fetched reach the risk gate, and the command is counted at the later time', async () => {
+    const { d, deps, getState, atFetch, release } = await heldAt('referencePrices');
+    const sent = d.handle(order('1'), { owner: false });
+    await atFetch;
+    const tightened = { allowedPairs: [], perOrderUsd: '0' } as unknown as Limits;
+    deps.limits.load = async () => tightened;
+    await deps.state.save({ ...getState(), fills: [{ at: 1_000_000, instrument: 'CC', amount: '1', usdValue: '1' }] });
+    deps.now = () => 1_040_000;
+    release();
+    await sent;
+    const [, state, limits, now] = (deps.riskgate as jest.Mock).mock.calls.at(-1);
+    expect(limits).toMatchObject(tightened);
+    expect(state.fills).toHaveLength(1);
+    expect(now).toBe(1_040_000);
+    expect(getState().recentCommands).toContain(1_040_000);
+  });
+
+  it('a take whose pair the owner removes while the order is read is refused', async () => {
+    const { d, deps, audited, atFetch, release } = await heldAt('order');
+    const sent = d.handle(req('order.take', { orderId: 'x', amount: '1' }), { owner: false });
+    await atFetch;
+    deps.limits.load = async () => ({ allowedPairs: [] }) as unknown as Limits;
+    release();
+    await expect(sent).rejects.toMatchObject({ code: ERROR.DENIED, data: { reason: 'no_rule' } });
+    expect(audited.filter((e) => e.method === 'order.take').map((e) => e.decision)).toEqual(['deny']);
+  });
+});
