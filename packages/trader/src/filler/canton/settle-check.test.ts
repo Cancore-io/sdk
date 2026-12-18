@@ -90,6 +90,8 @@ interface Over {
   storedFactory?: DamlValue | null;
   /** The contract the batch exercises. */
   batchFactory?: string;
+  /** Contracts disclosed before the intent and the pin. */
+  decoys?: CantonTransaction['inputContracts'];
   actAs?: string[];
 }
 
@@ -152,7 +154,7 @@ function honest(o: Over = {}): CantonTransaction {
     ...o.root,
   };
   const nodes = [root, ...reads, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
-  return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.noIntent ? [] : [intentContract(o.intentPackage, o.storedFactory)]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
+  return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.decoys ?? []), ...(o.noIntent ? [] : [intentContract(o.intentPackage, o.storedFactory)]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
 }
 
 const summary = { orderHash: ORDER_HASH, intentCid: '00si', asset: { admin: ADMIN, id: 'CNRX' }, amount: PAYOUT, executeBefore: '1790004200', payee: ME, giveAmount: '100.0', fee: { receiver: OPERATOR, amount: FEE } };
@@ -239,6 +241,11 @@ describe('BUG-1960: the batch runs the settlement factory the intent stores, not
     ['TC-BUG-1960-02: the batch runs the rotated pin’s factory, not the one the intent stores', { batchFactory: '00rotated', pin: { settlementFactory: v.some(v.cid('00rotated')) } }, /another settlement factory than the intent stores/],
     ['TC-BUG-1960-03: the disclosed intent stores no settlement factory', { storedFactory: null }, /no field settlementFactoryCid/],
     ['TC-BUG-1960-04: the stored factory is not a contract id', { storedFactory: v.text('00sf') }, /another settlement factory than the intent stores/],
+    [
+      'TC-BUG-1960-05: another disclosed contract, listed first, stores the batch’s factory while the intent stores another',
+      { batchFactory: '00rotated', decoys: [{ ...intentContract(INTENT_PKG, v.cid('00rotated')), contractId: '00decoy' }] },
+      /another settlement factory than the intent stores/,
+    ],
   ])('%s is refused', (_name, over, detail) => refused(() => check(prepared(), [honest(over)]), detail));
 });
 
