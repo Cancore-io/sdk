@@ -131,7 +131,7 @@ jobs:
         run: npm run test:int -- -t "$GREP" --reporters=default --reporters=jest-junit --json --outputFile="$RUNNER_TEMP/int.json"
 
       # jest passes when -t matches nothing: that is no evidence for the ticket.
-      # BUG-1949: `!cancelled()` drops the implicit success(), so these two must name the build: after a failed
+      # BUG-1949: `!cancelled()` drops the implicit success(), so Integration tests and Summary must name the build: after a failed
       # install or build they would run in a workspace with no dist and report a secondary error instead.
       - name: Summary
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
