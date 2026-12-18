@@ -2,7 +2,7 @@ import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { dec } from './decimal';
-import { emptyLimits, loadLimits, parseLimits } from './limits';
+import { emptyLimits, fileLimits, loadLimits, parseLimits } from './limits';
 
 const good = {
   allowedPairs: ['CC/USDCx'],
@@ -68,3 +68,47 @@ describe('loadLimits', () => {
   it('refuses a directory', async () => expect(loadLimits(dir)).rejects.toThrow(/regular file/));
   it('refuses malformed contents', async () => expect(loadLimits(await write(0o600, { extra: 1 }))).rejects.toThrow());
 });
+
+describe('BUG-1945 limits file handling', () => {
+  let dir: string;
+  let file: string;
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'botd-limits-'));
+    file = path.join(dir, 'limits.json');
+  });
+  afterEach(() => fs.rm(dir, { recursive: true, force: true }));
+
+  it('loadLimits refuses a symlink, even to a valid owner-only file', async () => {
+    const real = path.join(dir, 'real.json');
+    await fs.writeFile(real, JSON.stringify(good), { mode: 0o600 });
+    await fs.symlink(real, file);
+    await expect(loadLimits(file)).rejects.toMatchObject({ code: 'ELOOP' });
+    await expect(fileLimits(file).load()).rejects.toMatchObject({ code: 'ELOOP' });
+  });
+
+  it('a missing file still loads as nothing allowed', async () => expect(await fileLimits(file).load()).toEqual(emptyLimits()));
+
+  it('save writes an owner-only file that loads back, even over a world-writable leftover tmp', async () => {
+    await fs.writeFile(`${file}.tmp`, 'stale', { mode: 0o666 });
+    await fs.chmod(`${file}.tmp`, 0o666);
+    await fileLimits(file).save(parseLimits(good));
+    expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    expect(await loadLimits(file)).toEqual(good);
+    await expect(fs.stat(`${file}.tmp`)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('save does not follow a symlink planted at the tmp path', async () => {
+    const target = path.join(dir, 'elsewhere');
+    await fs.writeFile(target, 'untouched');
+    await fs.symlink(target, `${file}.tmp`);
+    await expect(fileLimits(file).save(parseLimits(good))).rejects.toMatchObject({ code: 'ELOOP' });
+    expect(await fs.readFile(target, 'utf8')).toBe('untouched');
+  });
+
+  it('concurrent saves land whole, the last one wins', async () => {
+    const limits = fileLimits(file);
+    await Promise.all([1, 2, 3, 4, 5].map((n) => limits.save(parseLimits({ ...good, maxOpenOrders: n }))));
+    expect((await loadLimits(file)).maxOpenOrders).toBe(5);
+  });
+});
+

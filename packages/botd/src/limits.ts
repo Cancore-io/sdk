@@ -1,4 +1,6 @@
-import { promises as fs, writeFileSync, renameSync } from 'fs';
+import { constants } from 'fs';
+import { open, rename } from 'fs/promises';
+import { dirname } from 'path';
 import { z } from 'zod';
 import { dec } from './decimal';
 import type { Limits } from './types';
@@ -45,15 +47,42 @@ export function emptyLimits(): Limits {
  * The daemon only reads this file.
  */
 export async function loadLimits(path: string): Promise<Limits> {
-  const st = await fs.stat(path);
-  if (!st.isFile()) throw new Error(`${path}: not a regular file`);
-  const uid = process.getuid?.();
-  if (st.uid !== 0 && st.uid !== uid) throw new Error(`${path}: owned by uid ${st.uid}, expected root or ${uid}`);
-  if (st.mode & 0o022) throw new Error(`${path}: writable by group or others (mode ${(st.mode & 0o777).toString(8)})`);
-  return parseLimits(JSON.parse(await fs.readFile(path, 'utf8')));
+  // One descriptor for the checks and the read, and no symlink: the file vetted is the file parsed.
+  const fh = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw new Error(`${path}: not a regular file`);
+    const uid = process.getuid?.();
+    if (st.uid !== 0 && st.uid !== uid) throw new Error(`${path}: owned by uid ${st.uid}, expected root or ${uid}`);
+    if (st.mode & 0o022) throw new Error(`${path}: writable by group or others (mode ${(st.mode & 0o777).toString(8)})`);
+    return parseLimits(JSON.parse(await fh.readFile('utf8')));
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Atomic replace (tmp + rename, file and directory fsynced): a power loss leaves the old or the new limits, never an empty file. */
+async function writeLimits(path: string, limits: Limits): Promise<void> {
+  const tmp = `${path}.tmp`;
+  const fh = await open(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+  try {
+    await fh.chmod(0o600); // a leftover tmp keeps its old mode through O_CREAT
+    await fh.writeFile(JSON.stringify(limits, null, 2));
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+  await rename(tmp, path);
+  const dir = await open(dirname(path), 'r');
+  try {
+    await dir.sync();
+  } finally {
+    await dir.close();
+  }
 }
 
 export function fileLimits(path: string) {
+  let queue: Promise<unknown> = Promise.resolve();
   return {
     async load() {
       try {
@@ -64,9 +93,11 @@ export function fileLimits(path: string) {
         throw err;
       }
     },
-    async save(limits: Limits) {
-      writeFileSync(`${path}.tmp`, JSON.stringify(limits, null, 2), { mode: 0o600 });
-      renameSync(`${path}.tmp`, path);
+    save(limits: Limits) {
+      // Saves share one tmp file: run one at a time so two writers never interleave in it.
+      const saved = queue.then(() => writeLimits(path, limits));
+      queue = saved.catch(() => undefined);
+      return saved;
     },
   };
 }
