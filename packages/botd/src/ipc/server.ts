@@ -116,7 +116,6 @@ export async function listen(socketPath: string, handler: Handler, options: List
     const rejectOversize = () => {
       buffer = Buffer.alloc(0);
       socket.removeAllListeners('data');
-      socket.pause();
       socket.end(TOO_LARGE, () => socket.destroy());
       const flushDeadline = setTimeout(() => socket.destroy(), OVERSIZE_FLUSH_MS).unref();
       socket.once('close', () => clearTimeout(flushDeadline));

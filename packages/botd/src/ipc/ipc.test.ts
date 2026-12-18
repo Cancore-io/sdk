@@ -267,24 +267,27 @@ describe('ipc server', () => {
     expect(started).toEqual([0]);
   });
 
-  it('BUG-1944: a peer that never reads its answers is still dropped after an oversize message', async () => {
+  it('BUG-1944: a peer that never reads its answers runs nothing more and is still dropped after an oversize message', async () => {
     const path = join(dir, 's.sock');
-    server = await listen(path, jest.fn(), { maxMessageBytes: 1024 });
+    const handler = jest.fn();
+    server = await listen(path, handler, { maxMessageBytes: 1024 });
     const socket = createConnection(path);
     socket.on('error', () => undefined);
     socket.pause();
     // Unread PARSE_ERROR answers fill the socket buffers, so the oversize answer cannot flush and only the deadline frees the slot.
     socket.write(`${'x\n'.repeat(40_000)}${'x'.repeat(2048)}\n`);
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 100));
+    socket.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'status', params: {} })}\n`);
     // A paused peer sees no close; a write into the dropped connection is what fails.
-    const dropped = await new Promise((r) => {
-      socket.once('error', () => r(true));
-      socket.write('x');
-      setTimeout(() => r(false), 500);
+    const dropped = await new Promise((resolve) => {
+      const probe = setInterval(() => socket.write('\n'), 200);
+      const giveUp = setTimeout(() => (clearInterval(probe), resolve(false)), 6000);
+      socket.once('error', () => (clearInterval(probe), clearTimeout(giveUp), resolve(true)));
     });
+    expect(handler).not.toHaveBeenCalled();
     expect(dropped).toBe(true);
     socket.destroy();
-  });
+  }, 10_000);
 
   it('BUG-1944: a client that closes with calls still queued leaves none of them to run', async () => {
     const path = join(dir, 's.sock');
