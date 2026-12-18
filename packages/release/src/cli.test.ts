@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main } from './cli';
@@ -491,5 +491,85 @@ describe('release version --cut --cut-branch dev', () => {
     expect(out.code).toBe(2);
     expect(out.stderr).toMatch(reason);
     expect(r.tags()).toEqual(['v1.4.2']);
+  });
+});
+
+// BUG-1935: a git call that fails, or whose output overflows the spawn buffer, refuses the release: an empty or cut
+// output never passes for "no commits" or "no tag on HEAD".
+describe('BUG-1935 release fails closed when git fails', () => {
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+
+  // Puts a `git` first on PATH that fails on any call carrying `failOn` and runs the real git otherwise.
+  async function runWithFailingGit(r: Repo, failOn: string, argv: string[], env: Record<string, string> = {}) {
+    const bin = mkdtempSync(join(tmpdir(), 'cancore-release-bin-'));
+    roots.push(bin);
+    const fake = join(bin, 'git');
+    writeFileSync(fake, `#!/bin/sh\nfor a in "$@"; do [ "$a" = '${failOn}' ] && { echo 'fatal: injected failure' >&2; exit 128; }; done\nexec '${realGit}' "$@"\n`);
+    chmodSync(fake, 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      return await run(r, argv, env);
+    } finally {
+      process.env.PATH = path;
+    }
+  }
+
+  it('git log fails on prod --cut: exit 1, no tag created or pushed', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat(api)!: drop the v1 order endpoint');
+    const out = await runWithFailingGit(r, 'log', ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(1);
+    expect(out.stdout).toBe('');
+    expect(out.stderr).toMatch(/git log .*failed, nothing released: fatal: injected failure/);
+    expect(r.tags()).toEqual(['v1.4.2']);
+    expect(r.originTags()).toEqual(['v1.4.2']);
+  });
+
+  it.each(['dev', 'stage'])('git rev-list fails on %s: exit 1, no "-%s." version printed or written', async (channel) => {
+    const r = seeded('v1.4.2');
+    r.commit('fix: a');
+    const file = join(r.work, '..', 'github-output');
+    writeFileSync(file, '');
+    const out = await runWithFailingGit(r, 'rev-list', ['version', '--channel', channel], { GITHUB_OUTPUT: file });
+    expect(out.code).toBe(1);
+    expect(out.stdout).toBe('');
+    expect(out.stderr).toMatch(/git rev-list .*failed/);
+    expect(readFileSync(file, 'utf8')).toBe('');
+  });
+
+  it('git tag --points-at fails on a released HEAD: exit 1, no second tag on the commit', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat: x');
+    expect((await run(r, ['version', '--channel', 'prod', '--cut'])).code).toBe(0);
+    const out = await runWithFailingGit(r, '--points-at', ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toMatch(/git tag --points-at .*failed/);
+    expect(r.tags()).toEqual(['v1.4.2', 'v1.5.0']);
+    expect(r.originTags()).toEqual(['v1.4.2', 'v1.5.0']);
+  });
+
+  it('git tag --merged fails: exit 1 naming git, not a missing seed tag', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat: x');
+    const out = await runWithFailingGit(r, '--merged', ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toMatch(/git tag --merged .*failed/);
+    expect(out.stderr).not.toMatch(/seed tag/);
+    expect(r.tags()).toEqual(['v1.4.2']);
+  });
+
+  // git log prints the newest commit first, so a cut log loses the oldest one: here the only breaking change.
+  it('a commit log over 1 MiB still finds the oldest breaking change: v2.0.0, not v1.4.3', async () => {
+    const r = seeded('v1.4.2');
+    r.commit('feat(api)!: drop the v1 order endpoint');
+    const body = join(r.work, '..', 'long-message');
+    writeFileSync(body, `fix: a long one\n\n${'x'.repeat(1024 * 1024)}\n`);
+    r.git('commit', '-q', '--allow-empty', '-F', body);
+    r.git('commit', '-q', '--allow-empty', '-F', body);
+    const out = await run(r, ['version', '--channel', 'prod', '--cut']);
+    expect(out.code).toBe(0);
+    expect(out.stdout.trim()).toBe('2.0.0');
+    expect(r.originTags()).toContain('v2.0.0');
   });
 });

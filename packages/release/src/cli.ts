@@ -43,16 +43,26 @@ function resolveCutBranch(cut: boolean, cutBranch: string | undefined): string {
   return cutBranch;
 }
 
+// BUG-1935: the 1 MiB default truncates a long `git log` silently (ENOBUFS), which would cut a major as a patch.
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 // Only the trailing newline is cut: String.prototype.trim would also strip Unicode spaces git allows in ref names (sdk#327 r3 RX-1).
 const gitAt = (cwd: string): Git => (...args) => {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
-  return { ok: r.status === 0, out: (r.stdout ?? '').replace(/\r?\n$/, ''), err: (r.stderr ?? '').trim() };
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER });
+  const err = [r.error?.message, (r.stderr ?? '').trim()].filter(Boolean).join(': ');
+  return { ok: r.status === 0 && !r.error, out: (r.stdout ?? '').replace(/\r?\n$/, ''), err };
 };
+
+// An empty or cut output must never pass for "no tags" or "no commits": the next version is computed from it.
+function mustGit(git: Git, ...args: string[]): string {
+  const r = git(...args);
+  if (!r.ok) throw new Refusal(1, `git ${args.join(' ')} failed, nothing released: ${r.err || 'no error output'}`);
+  return r.out;
+}
 
 const releaseTags = (listing: string) => listing.split('\n').map((t) => t.trim()).filter((t) => RELEASE_TAG_RE.test(t));
 
 function lastReleaseTag(git: Git): string {
-  const tag = releaseTags(git('tag', '--merged', 'HEAD', '--list', 'v*', '--sort=-v:refname').out)[0];
+  const tag = releaseTags(mustGit(git, 'tag', '--merged', 'HEAD', '--list', 'v*', '--sort=-v:refname'))[0];
   if (!tag) throw new Refusal(1, 'no seed tag: no vX.Y.Z tag is merged into HEAD. Push the seed tag by hand (annotated, on the cut branch) first; in CI check out with fetch-depth: 0, a shallow clone sees no tags.');
   return tag;
 }
@@ -68,7 +78,7 @@ function onCutBranch(git: Git, env: CliContext['env'], cutBranch: string): boole
 }
 
 function nextVersion(git: Git, last: string): string {
-  const log = git('log', '--format=%B%x00', `${last}..HEAD`).out;
+  const log = mustGit(git, 'log', '--format=%B%x00', `${last}..HEAD`);
   const messages = log.split('\0').map((m) => m.trim()).filter(Boolean);
   return bumpVersion(last.slice(1), resolveBumpSignal(messages).level);
 }
@@ -86,11 +96,11 @@ function release(git: Git, args: Args, env: CliContext['env']): { version: strin
   if (args.cut && !onCutBranch(git, env, args.cutBranch)) throw new Refusal(1, `--cut refused: a release tag is cut on ${args.cutBranch} only (I1)`);
   const last = lastReleaseTag(git);
   if (args.channel !== 'prod') {
-    const commits = git('rev-list', '--count', `${last}..HEAD`).out;
+    const commits = mustGit(git, 'rev-list', '--count', `${last}..HEAD`);
     return { version: `${nextVersion(git, last)}-${args.channel}.${commits}`, tag: null };
   }
   // I1: once per commit, never moved — a rerun on a released commit reports the tag it already has.
-  const headTag = releaseTags(git('tag', '--points-at', 'HEAD', '--list', 'v*', '--sort=-v:refname').out)[0];
+  const headTag = releaseTags(mustGit(git, 'tag', '--points-at', 'HEAD', '--list', 'v*', '--sort=-v:refname'))[0];
   if (headTag) return { version: headTag.slice(1), tag: headTag };
   const next = nextVersion(git, last);
   if (!args.cut) return { version: next, tag: null };
