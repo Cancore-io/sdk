@@ -110,6 +110,5 @@ export function flag(argv: string[], name: string): string | undefined {
   return value;
 }
 
-/** argv without `--name <v>` and `--name=<v>`. */
 export const withoutFlag = (argv: string[], name: string) =>
   argv.filter((a, i) => a !== `--${name}` && !a.startsWith(`--${name}=`) && argv[i - 1] !== `--${name}`);

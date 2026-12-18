@@ -7,7 +7,6 @@ export interface PricedPair {
   sourcePriceUsd?: string | null;
 }
 
-/** An exact positive decimal in 1e-10 units, or undefined when the text is absent, not exact or not positive. */
 function positive(text: string | null | undefined): bigint | undefined {
   if (!text) return undefined;
   try {
@@ -18,10 +17,11 @@ function positive(text: string | null | undefined): bigint | undefined {
   }
 }
 
-function keepHighest(prices: Record<string, string>, key: string, v: bigint): void {
-  const prev = prices[key];
-  if (prev === undefined || v > dec(prev)) prices[key] = fmt(v);
+function keepHighest(prices: Map<string, bigint>, key: string, v: bigint): void {
+  if (v > (prices.get(key) ?? 0n)) prices.set(key, v);
 }
+
+const formatted = (prices: Map<string, bigint>) => Object.fromEntries([...prices].map(([k, v]) => [k, fmt(v)]));
 
 /** Mid-market rate per `source/target`; a rate with more than 10 decimals is not one the gate can compare exactly: no reference, so no trade. */
 export function referencePricesOf(pairs: readonly PricedPair[]): Record<string, string> {
@@ -44,8 +44,8 @@ export function referencePricesOf(pairs: readonly PricedPair[]): Record<string, 
  * Not an exact decimal: no USD price, so the gate refuses rather than guesses.
  */
 export function usdPricesOf(pairs: readonly PricedPair[]): Record<string, string> {
-  const prices: Record<string, string> = {};
-  const derived: Record<string, string> = {};
+  const prices = new Map<string, bigint>();
+  const derived = new Map<string, bigint>();
   for (const pair of pairs) {
     const usd = positive(pair.sourcePriceUsd);
     if (usd === undefined) continue;
@@ -54,5 +54,5 @@ export function usdPricesOf(pairs: readonly PricedPair[]): Record<string, string
     const rate = positive(pair.marketRate);
     if (rate !== undefined) keepHighest(derived, pair.targetToken, (usd * SCALE + rate - 1n) / rate);
   }
-  return { ...derived, ...prices };
+  return { ...formatted(derived), ...formatted(prices) };
 }

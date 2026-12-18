@@ -305,7 +305,7 @@ describe('ipc server', () => {
 });
 
 describe('BUG-1952 a valid JSON line that is not a response', () => {
-  it.each(['null', '42', '"x"', '[]', '{"jsonrpc":"2.0","id":1,"error":null}', '{"jsonrpc":"2.0","error":null}'])(
+  it.each(['null', '42', '"x"', '[]', '{"jsonrpc":"2.0","id":1,"error":null}', '{"jsonrpc":"2.0","error":null}', '{"jsonrpc":"2.0","id":1,"error":[]}'])(
     '%s fails the call as a malformed response and drops the connection',
     async (line) => {
       const path = join(dir, 'n.sock');

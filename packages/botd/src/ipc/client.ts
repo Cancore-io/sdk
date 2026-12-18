@@ -24,7 +24,7 @@ function parseResponse(line: string): RpcResponse | undefined {
     return undefined;
   }
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return undefined;
-  return !('error' in v) || (typeof v.error === 'object' && v.error !== null) ? (v as RpcResponse) : undefined;
+  return !('error' in v) || (typeof v.error === 'object' && v.error !== null && !Array.isArray(v.error)) ? (v as RpcResponse) : undefined;
 }
 
 export function connect(socketPath: string): Promise<IpcClient> {
