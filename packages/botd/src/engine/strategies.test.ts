@@ -411,6 +411,29 @@ describe('BUG-1946 a DCA order cancelled because a lock landed during its make',
     expect(w.made).toHaveLength(1);
     expect(strategyOf(w)).toMatchObject({ status: 'running', placed: [expect.any(Number)] });
   });
+
+  it('a dropped intent undoes only its own placement, not the others of the same millisecond', async () => {
+    const w = world();
+    await w.unlock();
+    await w.call('strategy.start', grid, false);
+    // One tick places all three levels at one clock; the third make loses its answer.
+    w.crash.atSave = () => {
+      if (w.state().openOrders.length === 2) w.crash.make = true;
+    };
+    await w.tick();
+    w.crash.atSave = undefined;
+    w.crash.make = false;
+    expect(strategyOf(w).placed).toHaveLength(3);
+    expect(w.state().intents).toHaveLength(1);
+    w.advance(61_000);
+    await w.tick();
+    w.advance(61_000);
+    await w.tick();
+    expect(w.state().intents).toEqual([]);
+    // Two kept placements plus the slot placed again.
+    expect(w.state().openOrders).toHaveLength(3);
+    expect(strategyOf(w).placed).toHaveLength(3);
+  });
 });
 
 describe('dca', () => {

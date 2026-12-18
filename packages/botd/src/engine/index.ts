@@ -66,9 +66,9 @@ export const intentTag = (key: string) => `cancore-botd:${key}`;
 const CLOCK_SKEW_MS = 5_000;
 
 /** An API amount `dec` cannot read (`5e-8`, over 10 decimals) is not our order: one such order must not fail the whole lookup (BUG-1946). */
-const sameAmount = (api: string, ours: string) => {
+const sameAmount = (api: string, ours: bigint) => {
   try {
-    return dec(api) === dec(ours);
+    return dec(api) === ours;
   } catch {
     return false;
   }
@@ -145,7 +145,7 @@ export function createEngine(options: EngineOptions): Engine {
         const at = Date.parse(o.createdAt);
         return !o.description?.startsWith(intentTag(''))
           && o.sourceTokenAddress === give && o.targetTokenAddress === get
-          && sameAmount(o.sourceAmount, giveAmount) && sameAmount(o.targetAmount, getAmount)
+          && sameAmount(o.sourceAmount, dec(giveAmount)) && sameAmount(o.targetAmount, dec(getAmount))
           && at >= intent.at - CLOCK_SKEW_MS && at - intent.at <= INTENT_WINDOW_MS;
       });
       return same?.id;
