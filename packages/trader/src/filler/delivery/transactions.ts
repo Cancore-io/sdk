@@ -31,9 +31,12 @@ import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { evmChainNumber, type EvmChainId } from '../chains';
 import { ChainReadError, quantity, toQuantity, type ChainClient } from '../chain/client';
 import { FillerStoppedError } from '../errors';
+import { inclusionDepth, type ReceiptLog, type TransactionReceipt } from './receipt';
 import type { Logger } from '../runtime';
 import type { TransactionSigner } from '../signer';
 import type { FillerStore, InFlightKind, InFlightTransaction, NonceLease, NonceRecord } from '../store';
+
+export { inclusionDepth, type ReceiptLog, type TransactionReceipt };
 
 /** Below this a node refuses a replacement (geth `txpool.pricebump`). */
 export const MIN_FEE_BUMP_PERCENT = 10;
@@ -71,29 +74,6 @@ export interface TransactionPurpose {
   orderHash?: Hex;
   attempt?: number;
 }
-
-/** A log of a receipt, as the ABI decoder takes it. */
-export interface ReceiptLog {
-  address: Hex;
-  topics: readonly Hex[];
-  data: Hex;
-}
-
-export interface TransactionReceipt {
-  hash: Hex;
-  /** 1 success, 0 reverted. */
-  status: 0 | 1;
-  blockNumber: bigint;
-  blockHash: Hex;
-  gasUsed: bigint;
-  effectiveGasPrice: bigint;
-  logs: readonly ReceiptLog[];
-  /** The receipt as the RPC returned it (evidence). */
-  raw: Readonly<Record<string, unknown>>;
-}
-
-/** How deep a receipt's block is at `head`: 1 in the head block itself. */
-export const inclusionDepth = (head: bigint, receipt: Pick<TransactionReceipt, 'blockNumber'>): bigint => head - receipt.blockNumber + 1n;
 
 interface NonceTurn {
   end: () => void;
