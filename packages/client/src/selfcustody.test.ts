@@ -2574,12 +2574,17 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
     expect(accepted.map((t) => t.contractId)).toEqual([hexCid('ti-0')]);
   });
 
-  test('BUG-1923 serve(): a stop() while the incoming accept is being prepared signs nothing, reports nothing, and waits for it', async () => {
-    const { signer, me } = await who(660);
-    const signs = (['signMessage', 'signChallenge', 'signPreparedHash'] as const)
+  /** Every signature the key makes, whichever method makes it. */
+  const countingSigns = (signer: Awaited<ReturnType<typeof who>>['signer']) => {
+    const spies = (['signMessage', 'signChallenge', 'signPreparedHash'] as const)
       .filter((method) => typeof signer[method] === 'function')
       .map((method) => jest.spyOn(signer, method));
-    const signCount = () => signs.reduce((n, spy) => n + spy.mock.calls.length, 0);
+    return () => spies.reduce((n, spy) => n + spy.mock.calls.length, 0);
+  };
+
+  test('BUG-1923 serve(): a stop() while the incoming accept is being prepared signs nothing, reports nothing, and waits for it', async () => {
+    const { signer, me } = await who(660);
+    const signCount = countingSigns(signer);
     let release!: () => void;
     const answered = new Promise<void>((resolve) => (release = resolve));
     let signsAtPrepare: number | undefined;
@@ -2617,11 +2622,14 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
 
   test('BUG-1923 accept() aborted while it is being prepared throws the signal’s reason, and nothing is signed', async () => {
     const { signer, me } = await who(661);
+    const signCount = countingSigns(signer);
+    let signsAtPrepare: number | undefined;
     const controller = new AbortController();
     const api = stub({
       'GET /auth/me': () => ({ id: 'me', partyId: me }),
       'POST /wallet/operations/prepare': async (body) => {
         const { instructionCid } = body.params as { instructionCid: string };
+        signsAtPrepare = signCount();
         controller.abort(new Error('stopped'));
         return { operationId: instructionCid, legs: await acceptLegs(me, instructionCid), meta: null };
       },
@@ -2632,6 +2640,7 @@ describe('the network fee: one ceiling for a send, one budget for an inbox (CAN-
     const error = await acct.accept(transfer, { signal: controller.signal }).catch((e: unknown) => e);
 
     expect(error).toBe(controller.signal.reason);
+    expect(signCount()).toBe(signsAtPrepare);
     expect(api.hits).not.toContain('POST /wallet/operations/submit');
   });
 
