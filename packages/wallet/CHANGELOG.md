@@ -1,5 +1,17 @@
 # Changelog — `@cancore/wallet`
 
+## 0.4.20
+
+### Fixed — a node id is a Canton NodeId, never a key of `Object.prototype` (BUG-1936)
+
+- `transactionView` (and so `readPreparedTransaction` and the trader's transaction legs) throws on a node id that is
+  not a decimal int32, as the V2 hash already did: a node `__proto__` replaced the prototype of `nodes` instead of being
+  stored, so it escaped the duplicate check and `Object.keys`.
+- `CantonTransaction.nodes` from `transactionView` has no prototype: `nodes.hasOwnProperty(...)` is not there, use
+  `Object.hasOwn(nodes, id)`.
+- `checkIntentTransaction` reads a child node only as an own property: a child named `toString` or `constructor` is
+  refused as missing (`IntentTransactionRefusedError`), no longer a raw `TypeError`.
+
 ## 0.4.19
 
 ### Fixed — two disclosed contracts under one contract id are refused (BUG-1958)

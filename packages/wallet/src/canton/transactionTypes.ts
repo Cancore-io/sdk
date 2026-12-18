@@ -66,6 +66,7 @@ export interface CantonTransaction {
   commandId: string;
   actAs: string[];
   roots: string[];
+  /** By Canton NodeId; from `transactionView` without a prototype, so read a node with `Object.hasOwn` first. */
   nodes: Readonly<Record<string, TransactionNode>>;
   /** Contracts the transaction reads, as disclosed with it. */
   inputContracts: Array<Omit<CreateNode, 'nodeId' | 'kind'> & { argument: DamlValue }>;
