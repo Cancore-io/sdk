@@ -149,6 +149,13 @@ describe('mnemonic (BIP39 self-custody recovery phrase)', () => {
       expect(() => slip10DeriveEd25519(TV1_SEED, "m/44'/6767'/0/0/0")).toThrow(/hardened/i);
     });
 
+    it.each(["m/44'/6767'/'/0'/0'", "m/0x10'", "m/1e2'", "m/ 1'", "m/01'", "m/1.0'", "m/-0'"])(
+      'BUG-1950 rejects the malformed segment in %s instead of reading it as a number',
+      (path) => {
+        expect(() => slip10DeriveEd25519(TV1_SEED, path)).toThrow(/Invalid path segment/);
+      },
+    );
+
     it("uses the registered Canton coin type in the standard path", () => {
       expect(CANTON_DERIVATION_PATH).toBe("m/44'/6767'/0'/0'/0'");
     });

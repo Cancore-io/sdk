@@ -8,17 +8,25 @@
 // scripts so ABI and schema provenance share one source. Nothing is edited by hand.
 //
 //   EVM_CONTRACTS_DIR=../evm-contracts npm run sync
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanCheckoutCommit } from './checkout.mjs';
 import render from './render.cjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = resolve(here, '..');
-const src = resolve(process.env.EVM_CONTRACTS_DIR ?? resolve(pkg, '../../../evm-contracts'), 'abi', 'typed-data');
+const checkout = resolve(process.env.EVM_CONTRACTS_DIR ?? resolve(pkg, '../../../evm-contracts'));
+cleanCheckoutCommit(checkout);
+const src = join(checkout, 'abi', 'typed-data');
+const spec = join(pkg, 'spec', 'typed-data');
 
-const files = readdirSync(src).filter((f) => f.endsWith('.json')).sort();
+const files = existsSync(src) ? readdirSync(src).filter((f) => f.endsWith('.json')).sort() : [];
 if (files.length === 0) throw new Error(`no typed-data schemas under ${src}`);
+// Copying deletes nothing: a schema that left the source would keep its snapshot
+// under spec/ and fail generated.test.ts later. Removing one is a decision.
+const orphans = existsSync(spec) ? readdirSync(spec).filter((f) => f.endsWith('.json') && !files.includes(f)) : [];
+if (orphans.length > 0) throw new Error(`spec/typed-data has snapshots the source no longer has: ${orphans.join(', ')}`);
 mkdirSync(join(pkg, 'spec', 'typed-data'), { recursive: true });
 
 const entries = [];

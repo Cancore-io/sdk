@@ -124,8 +124,11 @@ export function jcs(value: unknown): string {
     if (!Number.isSafeInteger(value)) throw new TypeError(`jcs: ${value} is not a safe integer`);
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map(jcs).join(',')}]`;
+  // Array.from visits holes as undefined, which is refused like an explicit undefined.
+  if (Array.isArray(value)) return `[${Array.from(value, jcs).join(',')}]`;
   if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) throw new TypeError('jcs: only a plain object has a canonical form');
     const obj = value as Record<string, unknown>;
     return `{${Object.keys(obj).filter((k) => obj[k] !== undefined).sort().map((k) => `${jcs(k)}:${jcs(obj[k])}`).join(',')}}`;
   }

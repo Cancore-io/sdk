@@ -207,8 +207,9 @@ function parseHardenedPath(path: string): number[] {
     if (!segment.endsWith("'")) {
       throw new Error(`Non-hardened segment "${segment}" — ed25519 derivation is hardened-only`);
     }
-    const index = Number(segment.slice(0, -1));
-    if (!Number.isInteger(index) || index < 0 || index >= HARDENED_OFFSET) {
+    const digits = segment.slice(0, -1);
+    const index = Number(digits);
+    if (!/^(0|[1-9][0-9]*)$/.test(digits) || !Number.isInteger(index) || index < 0 || index >= HARDENED_OFFSET) {
       throw new Error(`Invalid path segment "${segment}" in ${path}`);
     }
     return index;

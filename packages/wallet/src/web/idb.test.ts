@@ -307,6 +307,29 @@ describe('idb keystore', () => {
     await expect(getPersistedWallet()).rejects.toThrow('db blocked');
   });
 
+  it('BUG-1950 rejects when another tab blocks the upgrade, and closes the connection if it opens later', async () => {
+    const db = { close: jest.fn() };
+    const request: { result: typeof db; onblocked?: () => void; onsuccess?: () => void } = { result: db };
+    (global as unknown as { indexedDB: { open: () => typeof request } }).indexedDB.open = () => {
+      setTimeout(() => request.onblocked?.(), 0);
+      return request;
+    };
+    await expect(getPersistedWallet()).rejects.toThrow('IndexedDB upgrade blocked');
+
+    request.onsuccess?.();
+    expect(db.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('BUG-1950 an open connection yields to a newer version opened in another tab', async () => {
+    const db = setupMockIndexedDB() as ReturnType<typeof setupMockIndexedDB> & { onversionchange?: () => void };
+    await getPersistedWallet();
+    db.close.mockClear();
+
+    expect(db.onversionchange).toBeInstanceOf(Function);
+    db.onversionchange?.();
+    expect(db.close).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects with a generic message when open() errors without an Error object', async () => {
     (global as unknown as { indexedDB: { open: () => { onerror?: () => void; error?: unknown } } }).indexedDB.open =
       () => {

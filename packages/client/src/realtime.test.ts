@@ -118,6 +118,37 @@ describe('waitForOrder', () => {
     expect(socket.listeners(ORDER_UPDATED_EVENT)).toBe(0);
   });
 
+  test('BUG-1950 a null or non-object payload is skipped, the wait goes on', async () => {
+    const socket = fakeSocket();
+    const waiting = waitForOrder(socket, 'o1');
+
+    for (const junk of [null, undefined, 'o1', 42]) socket.push(ORDER_UPDATED_EVENT, junk);
+    socket.push(ORDER_UPDATED_EVENT, order('o1', 'completed'));
+
+    await expect(waiting).resolves.toEqual({ id: 'o1', status: 'completed' });
+    expect(socket.listeners(ORDER_UPDATED_EVENT)).toBe(0);
+  });
+
+  test('BUG-1950 an isTerminal that throws rejects the wait and leaves no listener or timer', async () => {
+    jest.useFakeTimers();
+    try {
+      const socket = fakeSocket();
+      const waiting = waitForOrder(socket, 'o1', {
+        isTerminal: () => {
+          throw new Error('bad predicate');
+        },
+      });
+
+      socket.push(ORDER_UPDATED_EVENT, order('o1', 'open'));
+
+      await expect(waiting).rejects.toThrow('bad predicate');
+      expect(socket.listeners(ORDER_UPDATED_EVENT)).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test('a signal already aborted never subscribes for long', async () => {
     const socket = fakeSocket();
     const waiting = waitForOrder(socket, 'o1', { signal: AbortSignal.abort(new Error('too late')) });

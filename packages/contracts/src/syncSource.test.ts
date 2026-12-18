@@ -39,3 +39,36 @@ test('a checkout with uncommitted changes is refused', () => {
   expect(run.status).not.toBe(0);
   expect(run.stderr).toContain('has uncommitted changes');
 });
+
+describe('BUG-1950 sync-typed-data.mjs refuses what sync.mjs refuses', () => {
+  const typedScript = join(__dirname, '..', 'scripts', 'sync-typed-data.mjs');
+  const syncTyped = (dir: string) =>
+    spawnSync(process.execPath, [typedScript], { env: { ...process.env, EVM_CONTRACTS_DIR: dir }, encoding: 'utf8' });
+  const git = (...args: string[]) =>
+    expect(spawnSync('git', ['-C', scratch, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args]).status).toBe(0);
+
+  test('a directory that is not a git checkout', () => {
+    const run = syncTyped(scratch);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('is not the root of a git checkout');
+  });
+
+  test('a checkout with uncommitted changes', () => {
+    git('init', '-q');
+    writeFileSync(join(scratch, 'version.json'), '{}');
+    const run = syncTyped(scratch);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('has uncommitted changes');
+  });
+
+  test('a source that dropped a schema this package still has a snapshot of', () => {
+    git('init', '-q');
+    mkdirSync(join(scratch, 'abi', 'typed-data'), { recursive: true });
+    writeFileSync(join(scratch, 'abi', 'typed-data', 'Order.json'), '{}');
+    git('add', '.');
+    git('commit', '-qm', 'only Order');
+    const run = syncTyped(scratch);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('spec/typed-data has snapshots the source no longer has: FillProof.json, FillTicket.json, Quote.json');
+  });
+});

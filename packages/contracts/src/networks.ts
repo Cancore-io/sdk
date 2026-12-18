@@ -76,8 +76,12 @@ export const NETWORKS: Readonly<Record<string, Network>> = {
 /** `eth` is an older alias of `ethereum` still seen in order payloads. */
 export const NETWORK_ALIASES: Readonly<Record<string, string>> = { eth: 'ethereum' };
 
+export function canonicalNetworkId(id: string): string {
+  return (Object.hasOwn(NETWORK_ALIASES, id) ? NETWORK_ALIASES[id] : undefined) ?? id;
+}
+
 export function networkOf(id: string): Network | undefined {
-  return NETWORKS[NETWORK_ALIASES[id] ?? id];
+  return NETWORKS[canonicalNetworkId(id)];
 }
 
 export function networkKindOf(id: string): NetworkKind | undefined {
