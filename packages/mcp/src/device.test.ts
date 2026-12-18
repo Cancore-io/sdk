@@ -76,7 +76,9 @@ test.each([404, 503])('BUG-1634 maps only a 404 device poll to expiry (%i)', asy
 describe('BUG-1953 the poll interval has a one-second floor', () => {
   test.each([
     [0.0001, 1],
-    ['0.0001', 5],
+    ['0.0001', 1],
+    ['10', 10],
+    ['', 5],
     [-3, 5],
     [Number.NaN, 5],
     [undefined, 5],

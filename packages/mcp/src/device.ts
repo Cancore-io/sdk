@@ -107,7 +107,7 @@ const MIN_POLL_SECONDS = 1;
 
 /** A gateway (or a caller) naming 0, NaN, a string or a sub-second interval must not turn polling into a spin loop (BUG-1953). */
 function pollIntervalSeconds(raw: unknown): number {
-  const seconds = typeof raw === 'number' ? raw : Number.NaN;
+  const seconds = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : Number.NaN;
   if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_POLL_SECONDS;
   return Math.max(MIN_POLL_SECONDS, seconds);
 }

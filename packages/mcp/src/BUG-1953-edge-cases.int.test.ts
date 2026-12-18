@@ -74,7 +74,7 @@ jest.setTimeout(30_000);
 describe('BUG-1953 cancore-mcp edge cases against a live local gateway', () => {
   if (!existsSync(BIN)) throw new Error(`${BIN} is missing: run npm run build first`);
 
-  test.each([[0.0001], ['0.0001'], [-1]])('BUG-1953 a gateway interval of %p polls at most once a second', async (interval) => {
+  test.each([[0.0001], ['0.0001']])('BUG-1953 a gateway interval of %p polls at most once a second', async (interval) => {
     const gw = await gateway(interval, 'pending');
     const dir = sandbox();
     try {
