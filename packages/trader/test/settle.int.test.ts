@@ -579,5 +579,28 @@ live('selfSettle against the stand router (make intent-genesis)', () => {
     expect(await d.status()).toBe(INTENT_STATUS.Settled);
     d.executor.stop();
   }, 60_000);
-});
 
+  test('BUG-1939-INT-04: a settle confirmed on anvil stays confirmed when an older settle of the order loses its nonce afterwards: the late failure does not reopen it', async () => {
+    const d = await delivered();
+    const { settler, serve } = d.settlerFor();
+    serve(await d.frameOf(d.signed(attestorKeys())));
+    const { txHash } = await settler.selfSettle(d.orderHash);
+    await waitFor(async () => ((await d.settlement())?.state === 'confirmed' ? true : undefined), 'the settle confirmed');
+    d.executor.stop();
+
+    const stale = await recordedByDeadReplica(d, 'int-1939-dead', 1_000);
+    const taker = await d.delivery.signTransaction({ chainId: BigInt(stand.chainId), nonce: stale.nonce, to: d.delivery.address.toLowerCase() as Hex, data: '0x', value: 0n, gasLimit: 21_000n, maxFeePerGas: 60_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n });
+    await rpc.request({ method: 'eth_sendRawTransaction', params: [taker] });
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+
+    const next = d.executorFor('int-1939-next');
+    d.settlerFor('int-1939-next', next);
+    await next.start();
+    const journaled = async () => (await d.store.nonces.listOpen(chain, d.delivery.address.toLowerCase() as Hex)).some((r) => r.transactions.some((t) => t.hash === stale.hash));
+    await waitFor(async () => ((await journaled()) ? undefined : true), 'the stale settle given up as lost');
+    expect(await d.settlement()).toMatchObject({ state: 'confirmed', txHash });
+    expect(d.stages('settle.reverted').map((e) => e.detail?.txHash)).toEqual([stale.hash]);
+    expect(await d.status()).toBe(INTENT_STATUS.Settled);
+    next.stop();
+  }, 60_000);
+});

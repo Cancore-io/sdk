@@ -439,10 +439,15 @@ export class Executor {
     const existing = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
     if (existing && existing.state !== 'pending') return { status: 'tracking', ...(existing.txRef ? { txHash: existing.txRef as Hex } : {}) };
     if (existing && existing.owner !== instanceId && (existing.leaseUntilMs ?? 0) > (await store.now())) return { status: 'tracking', detail: 'another replica is sending it' };
+    // A fill recorded on a nonce but not yet in the fill record (a crash, a store error) is driven, not sent again.
+    const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
+    if (recorded?.owner === instanceId) this.track(driver, recorded);
+    if (recorded) return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash };
+    const releaseOnRefusal = !!existing; // a retry released its claim, the attempt is `pending`: a refusal closes it, or it stays open for good
 
     const validUntilMs = Number(issued.ticket.validUntil) * 1000;
     const guard = () => clock.now() + readers.config.sendGuardSec * 1000 > validUntilMs;
-    if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`);
+    if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`, releaseOnRefusal);
     const notYetValid = await awaitValidFrom({
       clock,
       driver,
@@ -457,17 +462,12 @@ export class Executor {
 
     const minReceived = BigInt(offer.order.minReceived);
     const amount = await this.amountFor({ orderHash, attempt, chain, order: offer.order, amountOut: BigInt(offer.amountOut) });
-    if (amount < minReceived) return this.refuse(orderHash, attempt, 'below-min-received', `${amount} < minReceived ${minReceived}`);
+    if (amount < minReceived) return this.refuse(orderHash, attempt, 'below-min-received', `${amount} < minReceived ${minReceived}`, releaseOnRefusal);
     const token = tokenOf(String(offer.order.outputAsset));
-    if (!token) return this.refuse(orderHash, attempt, 'not-deliverable', 'the output asset is not an EVM token');
-
-    // A fill recorded on a nonce but not yet in the fill record (a crash, a store error) is driven, not sent again.
-    const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
-    if (recorded?.owner === instanceId) this.track(driver, recorded);
-    if (recorded) return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash };
+    if (!token) return this.refuse(orderHash, attempt, 'not-deliverable', 'the output asset is not an EVM token', releaseOnRefusal);
 
     try {
-      if (await readers.router.filled(orderHash)) return this.refuse(orderHash, attempt, 'already-filled', 'the destination router has a fill for this order');
+      if (await readers.router.filled(orderHash)) return this.refuse(orderHash, attempt, 'already-filled', 'the destination router has a fill for this order', releaseOnRefusal);
     } catch (error) {
       return this.retry(driver, orderHash, attempt, validUntilMs, readers, `filled(orderHash) unreadable: ${reasonOf(error)}`);
     }
@@ -713,7 +713,7 @@ export class Executor {
     for (const tx of [...txs].reverse()) {
       const receipt = await t.driver.receipt(tx.hash);
       if (!receipt) continue;
-      if (!(await t.driver.isCanonical(receipt))) break; // a reorg is under way: look again next tick
+      if (!(await t.driver.isCanonical(receipt))) continue; // off the canonical chain: an earlier transaction of the nonce may be the one included
       const depth = inclusionDepth(await t.driver.client.head(), receipt);
       return this.included(t, tx, receipt, depth, txs);
     }
@@ -756,7 +756,8 @@ export class Executor {
       await store.withOrder(orderHash, async (otx) => {
         // No fill record: the replica that sent it died between the nonce journal and the record (N-15).
         const fill = (await otx.getFill(attempt)) ?? fillRecordOf(chain, tx, await store.now());
-        if (fill.state === 'confirmed' || fill.state === 'failed') return;
+        // A `failed` with no inclusion was closed by a refusal while an older claim holder still put this fill on a nonce: the chain wins.
+        if (fill.state === 'confirmed' || (fill.state === 'failed' && fill.inclusion)) return;
         await otx.putFill({
           ...fill,
           txRef: tx.hash,
@@ -1034,7 +1035,7 @@ export class Executor {
 
   // -- outcomes -------------------------------------------------------------------------
 
-  /** Not sent. `release`: the attempt was claimed, and is closed `failed` so no replica sends it later, unless another replica took the claim over (its fill may be out). */
+  /** Not sent. `release`: this replica's claim on the `pending` attempt (taken by this run, or released by its retry) is closed `failed` so it does not stay open, unless another replica claimed it since (its fill may be out). */
   private async refuse(orderHash: Hex, attempt: number, reason: FillRefusal, detail: string, release = false): Promise<DeliveryResult> {
     if (release && !(await this.fail(orderHash, attempt, `${reason}: ${detail}`, this.options.instanceId))) return { status: 'tracking', detail: 'another replica took the attempt over' };
     this.options.logger.warn('delivery: not sent', { orderHash, attempt, reason, detail });

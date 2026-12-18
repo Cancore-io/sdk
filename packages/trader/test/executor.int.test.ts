@@ -1005,4 +1005,98 @@ live('Executor against the stand router (make intent-genesis)', () => {
       expect(await s.filled()).toBe(false);
     });
   }, SLOW);
+
+  test('BUG-1939-INT-01: an attempt a retry left pending is closed failed when the send guard refuses its next try: nothing is sent on the real router and the order leaves the open list', async () => {
+    await withNoAllowance(async () => {
+      const flaky = failingOnce((method, params) => method === 'eth_estimateGas' && String((params[0] as { to?: string }).to).toLowerCase() === token);
+      const offset = Number(await chainTime()) * 1000 - Date.now();
+      let aheadMs = 0;
+      const s = await scenario({ rpc: flaky.rpc, instanceId: 'int-1939-guard', clockAt: () => Date.now() + offset + aheadMs, delivery: { pollIntervalMs: 1_000, approvals: { [chain]: { [token]: APPROVE_LIMIT } } } });
+      const nonce = await pendingNonce();
+      expect(await s.executor.deliver(s.orderHash, 0)).toEqual({ status: 'waiting', detail: 'allowance not ready' });
+      expect(await s.fill()).toMatchObject({ state: 'pending', owner: 'int-1939-guard', leaseUntilMs: 0 });
+      // Past validUntil before the retry runs: its guard refuses the attempt.
+      aheadMs = 600_000;
+      const closed = await s.state('failed');
+      expect(closed.reason).toMatch(/^send-guard: /);
+      expect(s.stages('fill.refused').map((e) => e.detail?.reason)).toEqual(['send-guard']);
+      expect((await s.store.listOpenOrders()).map((h) => h.toLowerCase())).not.toContain(s.orderHash.toLowerCase());
+      expect(await pendingNonce()).toBe(nonce);
+      expect(await s.filled()).toBe(false);
+    });
+  }, SLOW);
+
+  test('BUG-1939-INT-02: a pending attempt another replica claimed, its claim expired, is left to it when the send guard refuses here: tracked, not closed, nothing sent on the real router', async () => {
+    const s = await scenario({ ttlS: 5, instanceId: 'int-1939-next' });
+    const now = await s.store.now();
+    const held: FillRecord = { orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'pending', owner: 'int-1939-slow', leaseUntilMs: now - 1, updatedAtMs: now };
+    await s.store.withOrder(s.orderHash, (tx) => tx.putFill(held));
+    const nonce = await pendingNonce();
+    expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'tracking' });
+    // Its holder may still record the fill on a nonce under that claim: closing it here could fail a fill that went out.
+    expect(await s.fill()).toEqual(held);
+    expect(s.stages('fill.refused')).toEqual([]);
+    expect(await pendingNonce()).toBe(nonce);
+  }, SLOW);
+
+  test('BUG-1939-INT-05: the successor closes the attempt failed while the old claim holder still puts its fill on a nonce and dies: the chain wins, the fill is recorded with its block and received, confirmed, filled and handed to settlement, on the real router', async () => {
+    const settled: Hex[] = [];
+    const s = await scenario({ instanceId: 'int-1939-old' });
+    const now = await s.store.now();
+    await s.store.withOrder(s.orderHash, (tx) => tx.putFill({ orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'failed', reason: 'send-guard: no time left to try again', owner: 'int-1939-next', leaseUntilMs: 0, updatedAtMs: now }));
+    const old = new TransactionDriver({ chain, client: s.chains.get(chain)!.client, signer: delivery, store: s.store, owner: 'int-1939-old', leaseTtlMs: 1_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger });
+    const lease = await old.acquire();
+    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), s.ticket, s.ticketSig]);
+    const call = { to: router, data, value: 0n, gasLimit: 400_000n, maxFeePerGas: 50_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n };
+    const raw = await delivery.signTransaction({ chainId: BigInt(stand.chainId), nonce: lease.nonce, ...call });
+    const { hash } = decodeSignedTransaction(raw);
+    expect(await s.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: s.orderHash, attempt: 0, ...call, sentAtMs: s.clock.now() })).toBe(true);
+
+    const next = s.executorFor('int-1939-next', { onFilled: (orderHash) => void settled.push(orderHash) });
+    await next.start();
+    await s.state('included');
+    await mine(2);
+    const fill = await s.state('confirmed');
+    expect(fill).toMatchObject({ txRef: hash, received: s.order.minReceived });
+    expect(fill.inclusion).toMatchObject({ receipt: { transactionHash: hash } });
+    expect(await s.store.withOrder(s.orderHash, (tx) => tx.getTicket(0))).toMatchObject({ state: 'filled' });
+    expect(settled).toEqual([s.orderHash]);
+    expect(await s.filled()).toBe(true);
+    next.stop();
+  }, SLOW);
+
+  test('BUG-1939-INT-03: a replacement whose receipt comes from another fork does not hide the original fill the real router mined: it stays included, no false reorg, and confirms', async () => {
+    let forked: Hex | undefined;
+    let fill1 = '0x' as Hex;
+    const forkedNode: EvmRpc = {
+      label: 'forked',
+      async request<T>(req: { method: string; params?: readonly unknown[] }): Promise<T> {
+        if (forked && req.method === 'eth_getTransactionReceipt' && String(req.params?.[0]).toLowerCase() === forked) {
+          const original = await rpc.request<Record<string, unknown>>({ method: 'eth_getTransactionReceipt', params: [fill1] });
+          return { ...original, transactionHash: forked, blockHash: `0x${'ab'.repeat(32)}` } as T;
+        }
+        return rpc.request<T>(req);
+      },
+    };
+    await rpc.request({ method: 'evm_setAutomine', params: [false] });
+    const s = await scenario({ rpc: forkedNode, instanceId: 'int-1939-fork', delivery: { replaceAfterMs: 600_000 } });
+    await s.executor.start();
+    const sent = await s.executor.deliver(s.orderHash, 0);
+    expect(sent).toMatchObject({ status: 'sent' });
+    fill1 = sent.txHash!;
+    await mine(1);
+    await s.state('included');
+    const [record] = await s.store.nonces.listOpen(chain, delivery.address.toLowerCase() as Hex);
+    expect(record?.transactions.map((t) => t.hash)).toEqual([fill1]);
+    const replacement = await journal(s, record!, transferToSelf(record!.nonce, 100n * GWEI), { kind: 'fill', orderHash: s.orderHash, attempt: 0 });
+    forked = replacement.hash.toLowerCase() as Hex;
+    await quiet();
+    expect(s.stages('fill.reorged')).toEqual([]);
+    expect(await s.fill()).toMatchObject({ state: 'included', txRef: fill1 });
+    await mine(2);
+    expect(await s.state('confirmed')).toMatchObject({ txRef: fill1 });
+    expect(await s.filled()).toBe(true);
+    expect(s.stages('fill.reorged')).toEqual([]);
+    s.executor.stop();
+  }, SLOW);
 });

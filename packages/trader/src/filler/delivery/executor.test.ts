@@ -245,6 +245,39 @@ describe('Executor — nothing is sent', () => {
     expect(sendCalls(w)).toHaveLength(0);
   });
 
+  type World = Awaited<ReturnType<typeof world>>;
+  const nonEvmOutput = (w: World) =>
+    w.store.withOrder(w.orderHash, async (tx) => {
+      const t = (await tx.getTicket(0))!;
+      await tx.putTicket({ ...t, offer: { ...t.offer!, order: { ...t.offer!.order, outputAsset: `0x${'11'.repeat(32)}` } } });
+    });
+  test.each<[string, WorldOptions, (w: World) => unknown]>([
+    ['below-min-received', { amountOut: 98n }, () => undefined],
+    ['not-deliverable', {}, nonEvmOutput],
+    ['already-filled', {}, (w) => w.dst.router(DST_ROUTER).filled.set(w.orderHash.toLowerCase(), 50n)],
+  ])('BUG-1939: an attempt a retry left pending is closed failed when its next try is refused %s; nothing is sent', async (reason, options, setup) => {
+    const w = await world(options);
+    const now = await w.store.now();
+    await w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '99', state: 'pending', owner: 'r1', leaseUntilMs: 0, updatedAtMs: now }));
+    await setup(w);
+    expect(await w.executor().deliver(w.orderHash, 0)).toMatchObject({ status: 'refused', reason });
+    expect(await fillOf(w)).toMatchObject({ state: 'failed', reason: expect.stringMatching(new RegExp(`^${reason}: `)) });
+    expect(sendCalls(w)).toHaveLength(0);
+  });
+
+  test('BUG-1939: a pending attempt of this replica whose fill is already on a nonce (it died before the fill record) is tracked, never closed, by a refusal', async () => {
+    const w = await world({ amountOut: 98n });
+    const now = await w.store.now();
+    await w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '99', state: 'pending', owner: 'r1', leaseUntilMs: 0, updatedAtMs: now }));
+    const lease = await w.store.nonces.allocate({ chain: DST, address: fillSigner.address.toLowerCase() as Hex, owner: 'r0', ttlMs: 60_000, chainNonce: 0n });
+    const hash: Hex = `0x${'f1'.repeat(32)}`;
+    const journaled = { hash, raw: '0x02' as Hex, kind: 'fill' as const, orderHash: w.orderHash.toLowerCase() as Hex, attempt: 0, to: DST_ROUTER, data: '0x' as Hex, value: 0n, gasLimit: 100_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, sentAtMs: now };
+    expect(await w.store.nonces.recordTransaction(lease, journaled)).toBe(true);
+    expect(await w.executor().deliver(w.orderHash, 0)).toEqual({ status: 'tracking', txHash: hash });
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r1' });
+    expect(w.stages('fill.refused')).toEqual([]);
+  });
+
   test('eth_estimateGas reverts: the custom error is named, the attempt closed failed', async () => {
     const w = await world();
     w.dst.token(TOKEN).setBalance(fillSigner.address, 1n);
