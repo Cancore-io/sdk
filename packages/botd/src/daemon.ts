@@ -687,24 +687,38 @@ export function createDispatcher(deps: Deps): Dispatcher {
       }
       case 'order.take': {
         const params = p as Params<'order.take'>;
+        const { orderId } = params;
         const e = needEngine();
-        const wasBooked = booked(state, params.orderId);
-        const result = await e.take(params);
-        // On the book until it settles: it counts against open orders and the worst-case position.
-        // Booked in the same write that re-checks pause: a pause that landed since the gate drops the
-        // queued take (as make's adoptOrCancel does); one already in flight is a trade and is booked.
+        const wasBooked = booked(state, orderId);
         const view = taken!;
-        let dropped: { paused: boolean } | undefined;
-        await mutate((s) => {
-          if ((s.paused || engine !== e) && e.untake(params.orderId)) return (dropped = { paused: s.paused }), s;
-          if (booked(s, params.orderId)) return s;
-          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): booking it again would hold
-          // a slot no queued take fills, unless its accept is already out.
-          if (wasBooked && (e.untake(params.orderId) || !e.mayBeTrade(params.orderId))) return (dropped = { paused: s.paused }), s;
-          takenWith.set(params.orderId, e);
-          return { ...s, openOrders: [...s.openOrders, { orderId: params.orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
+        const unbook = (s: BotState): BotState => ({ ...s, openOrders: s.openOrders.filter((o) => o.orderId !== orderId) });
+        // On the book until it settles: it counts against open orders and the worst-case position.
+        // BUG-1927: booked on disk before the take is queued, as make writes its intent first: a failed write or a crash
+        // leaves no accept the book does not hold, and a settle that comes fast finds the order booked.
+        let [added, droppedSince] = [false, false];
+        await unlessPaused((s) => {
+          if (booked(s, orderId)) return s;
+          // BUG-1637: booked before this take and unbooked since (pause, cancelAll, release): no queued take fills a new slot.
+          if (wasBooked) return (droppedSince = true), s;
+          added = true;
+          return { ...s, openOrders: [...s.openOrders, { orderId, pair: `${view.base}/${view.quote}`, side: view.side, amount: view.amount, price: view.price, taken: true }] };
         });
-        if (dropped) throw takeCalledOff(engine !== e, dropped.paused);
+        if (droppedSince) throw takeCalledOff(engine !== e, false);
+        // A lock while that write waited: nothing is queued yet.
+        if (engine !== e && added) await mutate(unbook);
+        if (engine !== e) throw takeCalledOff(true, false);
+        takenWith.set(orderId, e);
+        const result = await e.take(params).catch(async (err: unknown) => {
+          e.untake(orderId);
+          if (added && !e.mayBeTrade(orderId)) await mutate(unbook);
+          throw err;
+        });
+        // Called off by a pause or lock that landed while it was queued, or by a pause or release that unbooked it; never
+        // once its accept is out (a trade stays booked), and one a settle already unbooked is not booked again.
+        const calledOffIn = (s: BotState) => (s.paused || engine !== e || !booked(s, orderId)) && (e.untake(orderId) || !e.mayBeTrade(orderId));
+        let calledOff: { paused: boolean } | undefined;
+        await mutate((s) => (calledOffIn(s) ? ((calledOff = { paused: s.paused }), added ? unbook(s) : s) : s));
+        if (calledOff) throw takeCalledOff(engine !== e, calledOff.paused);
         return result;
       }
       case 'strategy.start': {
