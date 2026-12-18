@@ -89,6 +89,8 @@ function checkProof(chosen: DamlValue, own: FillProofJson): void {
  * The settlement factory the batch runs is the one the intent stores, as the transaction discloses the intent (BUG-1960):
  * cancore-intent 0.6 (CAN-3340) and 0.4.2 exercise `settlementFactoryCid`, so a rotated pin the owner has not renewed
  * into the intent leaves the batch on the old factory. Whether it is the pinned registry's is checked on the batch itself.
+ * A 0.5.x intent ran the pin's factory: after a rotation its settle is refused and the owner withdraws after `refundAfter`;
+ * the wallet opens only 0.6.2 and 0.6.3 intents.
  */
 function checkSettleFactory(tx: CantonTransaction, root: ExerciseNode, batchFactory: string): void {
   const stored = field(tx.inputContracts.find((c) => c.contractId === root.contractId)?.argument, 'settlementFactoryCid');

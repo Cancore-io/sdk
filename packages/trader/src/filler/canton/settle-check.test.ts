@@ -239,7 +239,6 @@ describe('BUG-1960: the batch runs the settlement factory the intent stores, not
     ['TC-BUG-1960-02: the batch runs the rotated pin’s factory, not the one the intent stores', { batchFactory: '00rotated', pin: { settlementFactory: v.some(v.cid('00rotated')) } }, /another settlement factory than the intent stores/],
     ['TC-BUG-1960-03: the disclosed intent stores no settlement factory', { storedFactory: null }, /no field settlementFactoryCid/],
     ['TC-BUG-1960-04: the stored factory is not a contract id', { storedFactory: v.text('00sf') }, /another settlement factory than the intent stores/],
-    ['TC-BUG-1960-05: the stored factory is of an unpinned registry', { batchTemplate: `${'98'.repeat(32)}:Evil:Rules` }, /not of a pinned registry/],
   ])('%s is refused', (_name, over, detail) => refused(() => check(prepared(), [honest(over)]), detail));
 });
 
