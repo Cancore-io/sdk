@@ -68,10 +68,12 @@ function filesUnder(dir: string): string[] {
 const SHIPPED_SOURCE = /\.tsx?$/;
 const TEST_ONLY_SOURCE = /\.test\.tsx?$|fixtures?\.ts$/;
 const RUNTIME_IMPORT = /^\s*(?:import|export)\s+(?!type\b)(?:[^'";]*?\bfrom\s*)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]/gm;
+// A dependency a published declaration names only as a type still has to be installed.
+const ANY_IMPORT = /^\s*(?:import|export)\s+(?:[^'";]*?\bfrom\s*)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]/gm;
 
 const packageOf = (specifier: string): string => specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
 
-function runtimeImports(dir: string): Set<string> {
+function importsOf(dir: string, pattern: RegExp): Set<string> {
   const files = filesUnder(path.join(PACKAGES, dir, 'src')).filter((file) => SHIPPED_SOURCE.test(file) && !TEST_ONLY_SOURCE.test(file));
   // A daemon's bins build in the shared HTTP/1.1 installer (CAN-3344): its imports are that package's runtime imports.
   const tsupConfig = path.join(PACKAGES, dir, 'tsup.config.ts');
@@ -79,7 +81,7 @@ function runtimeImports(dir: string): Set<string> {
     files.push(path.join(ROOT, 'scripts', 'http1-dispatcher.ts'));
   }
   return new Set(files.flatMap((file) =>
-    [...fs.readFileSync(file, 'utf8').matchAll(RUNTIME_IMPORT)].map((match) => packageOf(match[1] ?? match[2]))));
+    [...fs.readFileSync(file, 'utf8').matchAll(pattern)].map((match) => packageOf(match[1] ?? match[2]))));
 }
 
 describe('BUG-1934 published manifests', () => {
@@ -94,9 +96,10 @@ describe('BUG-1934 published manifests', () => {
   const published = manifests.filter(({ manifest }) => !manifest.private);
   test.each(published.map(({ dir, manifest }) => [manifest.name, dir]))('%s declares exactly what its shipped source imports at runtime', (name, dir) => {
     const { manifest } = manifests.find((entry) => entry.dir === dir)!;
-    const imported = [...runtimeImports(dir)].filter((pkg) => !pkg.startsWith('.') && !pkg.startsWith('node:') && !builtinModules.includes(pkg));
+    const imported = [...importsOf(dir, RUNTIME_IMPORT)].filter((pkg) => !pkg.startsWith('.') && !pkg.startsWith('node:') && !builtinModules.includes(pkg));
     const declared = { ...manifest.dependencies, ...manifest.peerDependencies, ...manifest.optionalDependencies };
-    expect(Object.keys(manifest.dependencies ?? {}).filter((dependency) => !imported.includes(dependency))).toEqual([]);
+    const named = importsOf(dir, ANY_IMPORT);
+    expect(Object.keys(manifest.dependencies ?? {}).filter((dependency) => !named.has(dependency))).toEqual([]);
     expect(imported.filter((pkg) => pkg !== name && !(pkg in declared))).toEqual([]);
   });
 });
