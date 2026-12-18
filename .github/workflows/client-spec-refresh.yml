@@ -13,9 +13,10 @@ name: Client spec refresh
 # (the generated sdk-error-codes.ts, then `npm run build` and `npm test`) with a
 # read-only token, no credentials in .git/config and no pnpm cache of its own.
 # `pr` holds the write token and runs no code of the repository: it takes the
-# refreshed files as an artifact, commits them and opens the PR. A runner step has sudo, so code that
-# ran in `refresh` could still reach the Actions cache publish.yml restores:
-# what keeps the document from becoming code is refresh-spec.mjs's name check.
+# refreshed files as an artifact, commits them and opens the PR. A runner step
+# has sudo, so code that ran in `refresh` could still reach the Actions cache
+# publish.yml restores: what keeps the document from becoming code is
+# refresh-spec.mjs's name check.
 on:
   schedule:
     - cron: '17 6 * * *'
@@ -149,7 +150,7 @@ jobs:
             echo
             echo "This PR was opened with \`GITHUB_TOKEN\`, so the CI workflow does not run on it by itself. The result above comes from the refresh run. Any commit pushed to this branch by a person runs CI as usual."
             echo
-            echo '<details><summary>npm run build && npm test output (tail)</summary>'
+            echo '<details><summary>build and test output (tail)</summary>'
             echo
             echo '```text'
             tail -n 150 "$RUNNER_TEMP/refresh/test.log" | tail -c 40000
