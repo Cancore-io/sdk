@@ -4,12 +4,13 @@ import { createRequire } from 'node:module';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { openBrowser } from './browser';
 import { createServer } from './server';
+import { withoutTrailingSlash } from './grant';
 import { CancoreSession } from './session';
 
 const version = (createRequire(import.meta.url)('../package.json') as { version: string }).version;
 
-const apiBaseUrl = (process.env.CANCORE_API_URL ?? '').replace(/\/+$/, '');
-const appBaseUrl = (process.env.CANCORE_APP_URL ?? '').replace(/\/+$/, '');
+const apiBaseUrl = withoutTrailingSlash(process.env.CANCORE_API_URL ?? '');
+const appBaseUrl = withoutTrailingSlash(process.env.CANCORE_APP_URL ?? '');
 
 // stderr, never stdout: stdout is the protocol channel, and one stray line on it
 // makes the client drop the connection with a parse error that names nothing.

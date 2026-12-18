@@ -7,8 +7,8 @@ import {
   type TransferProposal,
 } from './client';
 import { isWebPage } from './browser';
-import { AGENT_SCOPES, awaitGrant, startAuthorization, withoutTrailingSlash, type DeviceStart, type PollOutcome } from './device';
-import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
+import { AGENT_SCOPES, awaitGrant, startAuthorization, type DeviceStart, type PollOutcome } from './device';
+import { defaultGrantPath, forgetGrant, loadGrant, saveGrant, withoutTrailingSlash } from './grant';
 
 export interface SessionConfig {
   /** Gateway root, e.g. https://api-dev.cancore.app */

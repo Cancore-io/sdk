@@ -12,6 +12,8 @@
  * attacker-reachable, the server is not.
  */
 
+import { withoutTrailingSlash } from './grant';
+
 /** The grant is no longer accepted — reconnecting is the fix. */
 export class UnauthorizedError extends Error {}
 
@@ -90,7 +92,7 @@ export class AgentQueueClient {
   readonly #fetch: Fetch;
 
   constructor({ baseUrl, token, fetchImpl = globalThis.fetch }: ClientOptions) {
-    this.#baseUrl = baseUrl.replace(/\/+$/, '');
+    this.#baseUrl = withoutTrailingSlash(baseUrl);
     this.#token = token;
     this.#fetch = fetchImpl;
   }

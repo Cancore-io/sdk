@@ -54,6 +54,15 @@ test('BUG-1947 forgetting a refused token keeps a newer grant for the same stand
   expect(loadGrant(path, DEV)).toBeUndefined();
 });
 
+test('BUG-1947 a trailing slash names the same stand in the grant file', () => {
+  const path = tempPath();
+  saveGrant(path, `${DEV}/`, { token: 'tok', scopes: [], appName: 'Claude' });
+
+  expect(loadGrant(path, DEV)?.token).toBe('tok');
+  forgetGrant(path, `${DEV}//`, 'tok');
+  expect(loadGrant(path, DEV)).toBeUndefined();
+});
+
 test('BUG-1635 replaces the file without writing new tokens into the old inode', () => {
   const path = tempPath();
   writeFileSync(path, '{}', { mode: 0o644 });

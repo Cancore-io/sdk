@@ -32,6 +32,11 @@ export interface Grant {
 /** Keyed by API base URL: a dev grant must never overwrite a mainnet one. */
 type GrantFile = Record<string, Grant>;
 
+/** `https://api/` and `https://api` are one stand: a second key would hide its grant (BUG-1947). */
+export function withoutTrailingSlash(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, '');
+}
+
 export function defaultGrantPath(): string {
   const home = homedir();
   if (!home) throw new Error('No home directory for the MCP grant file');
@@ -49,7 +54,7 @@ function readFile(path: string): GrantFile {
 
 /** An expired grant is no grant: the server would refuse it on every call. */
 export function loadGrant(path: string, baseUrl: string, nowSeconds = Math.floor(Date.now() / 1000)): Grant | undefined {
-  const grant = readFile(path)[baseUrl];
+  const grant = readFile(path)[withoutTrailingSlash(baseUrl)];
   if (!grant?.token) return undefined;
   if (grant.expiresAt !== undefined && grant.expiresAt <= nowSeconds) return undefined;
   return grant;
@@ -74,7 +79,7 @@ function writeGrants(path: string, file: GrantFile): void {
 export function saveGrant(path: string, baseUrl: string, grant: Omit<Grant, 'obtainedAt'>): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const file = readFile(path);
-  file[baseUrl] = { ...grant, obtainedAt: Math.floor(Date.now() / 1000) };
+  file[withoutTrailingSlash(baseUrl)] = { ...grant, obtainedAt: Math.floor(Date.now() / 1000) };
   writeGrants(path, file);
 }
 
@@ -84,8 +89,9 @@ export function saveGrant(path: string, baseUrl: string, grant: Omit<Grant, 'obt
  */
 export function forgetGrant(path: string, baseUrl: string, refusedToken?: string): void {
   const file = readFile(path);
-  if (!(baseUrl in file)) return;
-  if (refusedToken !== undefined && file[baseUrl]?.token !== refusedToken) return;
-  delete file[baseUrl];
+  const key = withoutTrailingSlash(baseUrl);
+  if (!(key in file)) return;
+  if (refusedToken !== undefined && file[key]?.token !== refusedToken) return;
+  delete file[key];
   writeGrants(path, file);
 }

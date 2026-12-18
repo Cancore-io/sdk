@@ -30,12 +30,9 @@ export interface PollOutcome {
 /** Scopes this server asks for: queue a request, read the queue, read the owner's balances. Never sign. */
 export const AGENT_SCOPES = ['agent:propose', 'agent:read', 'balances:read'] as const;
 
-type Fetch = typeof globalThis.fetch;
+import { withoutTrailingSlash } from './grant';
 
-/** Grants are keyed by this exact string, the same as the CLI and the Go server write it (BUG-1947). */
-export function withoutTrailingSlash(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, '');
-}
+type Fetch = typeof globalThis.fetch;
 
 class DeviceHttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
