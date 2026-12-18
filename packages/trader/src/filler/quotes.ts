@@ -26,11 +26,11 @@
  * the firm price until its `validUntil` (T-4).
  */
 import {
-  CANTON_ORIGIN_ID,
   FILLER_PROTOCOL_DOMAIN,
   FILLER_QUOTE_TYPES,
   hashTypedData,
   fillerIdHash,
+  isCantonOriginId,
   requestIdHash,
   type DecString,
   type Hex,
@@ -174,8 +174,7 @@ function wellFormedRequestId(value: unknown): value is string {
 }
 
 const isRouteChain = (chain: string): boolean => isEvmChainId(chain) || isCantonChainId(chain);
-const CANTON_ORIGINS: readonly bigint[] = Object.values(CANTON_ORIGIN_ID);
-const isOrderOrigin = (origin: bigint): boolean => (origin > 0n && origin < CANTON_ORIGIN_FLOOR) || CANTON_ORIGINS.includes(origin);
+const isOrderOrigin = (origin: bigint): boolean => (origin > 0n && origin < CANTON_ORIGIN_FLOOR) || isCantonOriginId(origin);
 
 function uintOf(value: unknown, bound: bigint): bigint | undefined {
   const n = typeof value === 'bigint' ? value : decimal(value);
@@ -188,7 +187,7 @@ function reconfirmTerms(order: OrderJson): { minReceived: bigint; total: bigint;
   const total = uintOf(order.inputAmount, UINT256);
   const feeBps = uintOf(order.feeBps, 65536n);
   const chains = chainsOf(order);
-  if (!minReceived || total === undefined || feeBps === undefined || !chains || !isOrderOrigin(chains.origin)) return undefined;
+  if (minReceived === undefined || minReceived === 0n || total === undefined || feeBps === undefined || !chains || !isOrderOrigin(chains.origin)) return undefined;
   return chains.canton || chains.destination ? { minReceived, total, feeBps, chains } : undefined;
 }
 
