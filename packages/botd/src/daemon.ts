@@ -13,7 +13,7 @@ import { gridNext, gridRefill, gridSlots } from './engine/grid';
 import { createEngine, NoAccountError, pinnedVenue, type EngineOptions } from './engine/index';
 import { assertNever, makeFailure, tradingNetwork } from './network';
 import { dec, fmt, SCALE } from './decimal';
-import { listen, RpcFault, type IpcServer } from './ipc/server';
+import { faultDespiteAuditFailure, listen, RpcFault, type IpcServer } from './ipc/server';
 import { flag, loadConfig, paths, type BotConfig } from './config';
 import { booked, bookedOnOtherTerms, takeCalledOff, type Taken } from './booking';
 import { ERROR, INTENT_ORDER_PREFIX, JSONRPC_VERSION, RISK_CLASS, type Method, type RiskClass, type Params, type Result, type RpcRequest, type RpcResponse } from './protocol/index';
@@ -926,7 +926,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
       if (entry.riskClass === 'trade') await unlessPaused();
       return { jsonrpc: JSONRPC_VERSION, id: request.id, result: await execute(request.method, request.params, taken, tag) };
     } catch (err) {
-      await append({ ...entry, decision: 'error', reason: err instanceof RpcFault ? err.message : 'internal error' });
+      await append({ ...entry, decision: 'error', reason: err instanceof RpcFault ? err.message : 'internal error' }).catch((auditErr: unknown) => { throw faultDespiteAuditFailure(err, auditErr); });
       throw err;
     }
   }

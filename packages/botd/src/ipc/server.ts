@@ -34,6 +34,16 @@ export class RpcFault extends Error {
   }
 }
 
+/**
+ * The fault a handler's failure still answers with when recording that failure in the audit log failed as well:
+ * the client keeps the outcome it would have got (code, data), and the message names the audit failure.
+ */
+export function faultDespiteAuditFailure(err: unknown, auditErr: unknown): unknown {
+  if (!(err instanceof RpcFault)) return err;
+  const cause = (auditErr as NodeJS.ErrnoException).code ?? 'unknown error';
+  return new RpcFault(err.code, `${err.message}; recording this error in the audit log failed (${cause})`, err.data);
+}
+
 const reply = (socket: Socket, response: RpcResponse) => {
   if (socket.writable) socket.write(`${JSON.stringify(response)}\n`);
 };

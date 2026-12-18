@@ -1177,7 +1177,7 @@ describe('cancore-botd end to end: limits.set that fails after the new limits ap
   beforeAll(async () => ({ dir, config } = await botDir('botd-e2e-1945b-', LIMITS)));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('BUG-1945: a directory fsync failure after the rename answers applied_not_durable, and the risk gate trades on the new limits', async () => {
+  it('BUG-1945: directory fsyncs failing after the rename, the error audit\'s state write included, still answer applied_not_durable, and the risk gate trades on the new limits', async () => {
     const api = fakeApi();
     const { deps, call } = await dispatcherOver(config, api);
     const order = { base: 'CC', quote: 'USDCx', side: 'buy', amount: '150', price: '0.15' };
@@ -1186,17 +1186,20 @@ describe('cancore-botd end to end: limits.set that fails after the new limits ap
     const proto = Object.getPrototypeOf(probe) as FileHandle;
     const sync = proto.sync;
     let failed = 0;
-    // Fails only the directory fsync that follows the rename of the raised limits, once.
+    // Every directory fsync fails once the raised limits are renamed in: the limits save, and the state write that records its error in the audit log.
     const failDirSync = jest.spyOn(proto, 'sync').mockImplementation(async function (this: FileHandle) {
-      if (failed > 0 || !(await this.stat()).isDirectory() || !readFileSync(paths(config).limits, 'utf8').includes('"200"')) return sync.call(this);
+      if (!(await this.stat()).isDirectory() || !readFileSync(paths(config).limits, 'utf8').includes('"200"')) return sync.call(this);
       failed += 1;
       throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
     });
     try {
       await expect(call('order.make', order, false)).rejects.toMatchObject({ code: ERROR.DENIED, data: { reason: 'order_size_exceeded' } });
       const raised = { ...LIMITS, maxOrderAmount: { CC: '200' }, maxOrderNotional: { USDCx: '50' } };
-      await expect(call('limits.set', { limits: raised }, true)).rejects.toMatchObject({ code: ERROR.INTERNAL, data: { reason: 'applied_not_durable' } });
-      expect(failed).toBe(1);
+      const answered = call('limits.set', { limits: raised }, true);
+      await expect(answered).rejects.toMatchObject({ code: ERROR.INTERNAL, data: { reason: 'applied_not_durable' } });
+      await expect(answered).rejects.toThrow(/limits applied, but not confirmed on disk.*recording this error in the audit log failed \(EIO\)/);
+      expect(failed).toBe(2);
+      failDirSync.mockRestore();
       expect(await call('limits.get', {}, true)).toMatchObject({ result: { limits: { maxOrderAmount: { CC: '200' } } } });
       await call('order.make', order, false);
       expect(api.created).toEqual([expect.objectContaining({ targetTokenAddress: 'CC', targetAmount: '150' })]);
