@@ -210,6 +210,11 @@ describe('anything else is refused before the key is touched', () => {
   });
 
   const rollback = (nodeId: string, children: string[]): DamlTransaction_Node => ({ nodeId, versionedNode: { oneofKind: 'v1', v1: { nodeType: { oneofKind: 'rollback', rollback: { children } } } } });
+  // A leaf the V2 hash accepts: a rollback needs a child, a create or an exercise a seed (BUG-1903).
+  const fetchLeaf = (nodeId: string): DamlTransaction_Node => ({
+    nodeId,
+    versionedNode: { oneofKind: 'v1', v1: { nodeType: { oneofKind: 'fetch', fetch: { lfVersion: '2.1', contractId: '00'.repeat(34), packageName: 'p', templateId: { packageId: 'ab'.repeat(32), moduleName: 'M', entityName: 'E' }, signatories: [], stakeholders: [], actingParties: [], byKey: false } } } },
+  });
   const unhashable = (roots: string[], nodes: DamlTransaction_Node[]) => {
     const message = PreparedTransaction.create({
       transaction: { version: '2.1', roots, nodes, nodeSeeds: [] },
@@ -219,10 +224,10 @@ describe('anything else is refused before the key is touched', () => {
   };
   test('a diamond of 30 levels (2^30 paths through 60 nodes) is refused at once, before its hash is compared (BUG-1617)', async () => {
     const depth = 30;
-    const level = (i: number) => (i + 1 < depth ? [`${i + 1}a`, `${i + 1}b`] : []);
-    const diamond = unhashable(['0a'], Array.from({ length: depth }, (_, i) => [rollback(`${i}a`, level(i)), rollback(`${i}b`, level(i))]).flat());
+    const level = (i: number) => [`${2 * i + 2}`, `${2 * i + 3}`];
+    const diamond = unhashable(['0'], Array.from({ length: depth }, (_, i) => [2 * i, 2 * i + 1].map((id) => (i + 1 < depth ? rollback(`${id}`, level(i)) : fetchLeaf(`${id}`)))).flat());
     const startedAt = performance.now();
-    await refused(verifyDvpPrepared('dvpAllocateLeg', [diamond], terms(MAKER)), /transaction 0 cannot be read \(node 29a is reached twice\)/);
+    await refused(verifyDvpPrepared('dvpAllocateLeg', [diamond], terms(MAKER)), /transaction 0 cannot be read \(node 58 is reached twice\)/);
     expect(performance.now() - startedAt).toBeLessThan(500);
   });
   test('a cycle is refused at once as unreadable (BUG-1617)', async () => {
@@ -927,7 +932,7 @@ describe('the preapproval step of onboard() is signed only as a proposal of the 
   test('anything more than the one create', async () => {
     await refused([await proposal({ signatories: [BOT, MALLORY] })], /the proposal is not signed by this account alone/);
     await refused([await proposal({ extraField: { controller: { sum: { oneofKind: 'party', party: MALLORY } } } })], /the proposal is not of the shape this SDK knows/);
-    await refused([await proposal({ extraNode: createNode('1', holding('e0'.repeat(34), BOT, CC, '1')) })], /carries nodes outside its command/);
+    await refused([await proposal({ extraNode: createNode('1', holding('e0'.repeat(34), BOT, CC, '1')) })], /is not reachable from any root/);
     await refused([await proposal(), await proposal()], /expected the one transaction that proposes the preapproval/);
     await refused([await proposal({ kind: 'transfer' })], /expected the one transaction that proposes the preapproval/);
     await refused([await proposal({ actAs: MALLORY })], /acts as mallory::1220ff/);
@@ -1156,13 +1161,13 @@ describe('every node of an honest DvP transaction, not only the ones the cases a
         for (const [i, original] of (await nodesOf(leg)).entries()) {
           const stray = await remade(leg, (d) => {
             const copy = structuredClone(original);
-            copy.nodeId = `stray-${i}`;
+            copy.nodeId = String(900 + i);
             // A create keeps no id of its own twice: that is refused before the tree is walked.
             const run = copy.versionedNode.oneofKind === 'v1' ? copy.versionedNode.v1.nodeType : undefined;
             if (run?.oneofKind === 'create') run.create.contractId = `5e${String(i).padStart(66, '0')}`;
             d.transaction!.nodes.push(copy);
           });
-          await refused(verifyDvpPrepared(operation, legs.map((l, j) => (j === at ? stray : l)), t), /carries nodes outside its command/);
+          await refused(verifyDvpPrepared(operation, legs.map((l, j) => (j === at ? stray : l)), t), /is not reachable from any root/);
           strays++;
         }
       }

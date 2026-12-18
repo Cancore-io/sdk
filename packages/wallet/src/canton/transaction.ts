@@ -125,16 +125,19 @@ export function transactionView(prepared: PreparedTransaction): CantonTransactio
     if (Object.hasOwn(nodes, n.nodeId)) throw new TypeError(`node ${n.nodeId} appears twice`);
     nodes[n.nodeId] = node(n);
   }
+  const inputContracts = m.inputContracts.map((c) => {
+    if (c.contract.oneofKind !== 'v1') throw new TypeError('unsupported input contract version');
+    const v1 = c.contract.v1;
+    return { contractId: v1.contractId, packageName: v1.packageName, templateId: id(v1.templateId), argument: damlValue(v1.argument), signatories: [...v1.signatories], stakeholders: [...v1.stakeholders] };
+  });
+  // One contract id, one contract: the checks read a disclosed contract by its id, and Canton keeps the last of two under one id.
+  if (new Set(inputContracts.map((c) => c.contractId)).size !== inputContracts.length) throw new TypeError('two disclosed contracts under one contract id');
   return {
     commandId: m.submitterInfo?.commandId ?? '',
     actAs: [...(m.submitterInfo?.actAs ?? [])],
     roots: [...t.roots],
     nodes,
-    inputContracts: m.inputContracts.map((c) => {
-      if (c.contract.oneofKind !== 'v1') throw new TypeError('unsupported input contract version');
-      const v1 = c.contract.v1;
-      return { contractId: v1.contractId, packageName: v1.packageName, templateId: id(v1.templateId), argument: damlValue(v1.argument), signatories: [...v1.signatories], stakeholders: [...v1.stakeholders] };
-    }),
+    inputContracts,
     synchronizerId: m.synchronizerId,
     preparationTime: String(m.preparationTime),
     ...(m.minLedgerEffectiveTime !== undefined ? { minLedgerEffectiveTime: String(m.minLedgerEffectiveTime) } : {}),

@@ -656,7 +656,7 @@ live('Canton → EVM on the intent stand: V-C1…V-C7 (CAN-1863) and SwapIntent_
     (MIN_PROOF_WINDOW_S + 15 * 60) * 1000,
   );
 
-  test('TC-SDK-1863-INT-07 TC-SDK-2321-INT-01: ticketed, checked V-C1…V-C7, filled on anvil, paid by SwapIntent_SettleWithProof', async () => {
+  test('TC-SDK-1863-INT-07 TC-SDK-2321-INT-01 (BUG-1906): ticketed, checked V-C1…V-C7, filled on anvil, paid by SwapIntent_SettleWithProof that passes the payee-authority check', async () => {
     const before = await freeCnrx(E.STAND_FILLER_CANTON_PARTY);
     const opened = await openAsUser(`0x${'b0'.repeat(20)}`);
     expect(opened.amountOut).toBe(QUOTED_OUT.toString());

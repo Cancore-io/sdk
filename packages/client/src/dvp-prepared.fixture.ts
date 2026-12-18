@@ -3,7 +3,8 @@ import { hashPreparedTransactionV2 } from '@cancore/wallet/canton/proto';
 import { PreparedTransaction, type Create, type DamlTransaction_Node, type Value } from '@canton-network/core-ledger-proto';
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { ALLOCATION_FACTORY_INTERFACE, DEFAULT_TRUSTED_PACKAGES } from './dvp-verify';
-const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(() => Buffer.from(hashPreparedTransactionV2(msg)).toString('base64'));
+// A transaction both hashings refuse (a node no root reaches, BUG-1903) gets a hash of zeros: the verifier refuses it on reading.
+const hashTx = (b64: string, msg: PreparedTransaction): Promise<string> => hashPreparedTransaction(b64, 'base64').catch(async () => Buffer.from(hashPreparedTransactionV2(msg)).toString('base64')).catch(() => Buffer.alloc(32).toString('base64'));
 
 /**
  * The ids the dev stand actually runs, read from its own records (dev DB `swap_legs.details`
