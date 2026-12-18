@@ -728,12 +728,23 @@ export function createDispatcher(deps: Deps): Dispatcher {
         // Runs inside the key queue (see run): a concurrent unlock sees the engine, a lock waits and then wins.
         // Already unlocked: a second engine would run beside the first with a destroyed signer.
         if (engine) return { locked: false };
-        signer = await deps.keystore.unlock((p as Params<'unlock'>).passphrase).catch(() => {
+        const nextSigner = await deps.keystore.unlock((p as Params<'unlock'>).passphrase).catch(() => {
           throw new RpcFault(ERROR.LOCKED, 'unlock failed');
         });
-        engine = deps.createEngine(signer, hooks);
+        let nextEngine: Engine;
+        let partyKnown = false;
+        try {
+          nextEngine = deps.createEngine(nextSigner, hooks);
+          await mutate((s) => ((partyKnown = Boolean(s.partyId)), { ...s, locked: false }));
+        } catch (err) {
+          // Nothing started yet: a failed unlock must not leave the decrypted key in memory or an engine that gates would trade through.
+          nextSigner.destroy();
+          deps.keystore.lock();
+          throw err;
+        }
+        signer = nextSigner;
+        engine = nextEngine;
         unlocks++;
-        await mutate((s) => ({ ...s, locked: false }));
         engine.start();
         // In the background: a slow API must not time the unlock out after the key is already loaded.
         const unlocked = engine;
@@ -742,7 +753,7 @@ export function createDispatcher(deps: Deps): Dispatcher {
         later(() => reconcile(unlocked));
         // First unlock of an account registered elsewhere (the web app): onboard it and learn its party.
         // A key with no account (none made in My bots) fails here quietly and is logged; `register` says why.
-        if (!(await deps.state.load()).partyId) {
+        if (!partyKnown) {
           const e = engine;
           later(async () => {
             const partyId = await e.onboard().catch(() => undefined);
