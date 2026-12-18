@@ -108,14 +108,14 @@ export interface TicketRecord {
  * - `sent` — broadcast; `txRef` is the latest transaction on its nonce;
  * - `included` — in a block (`inclusion`), not yet `fillConfirmations` deep;
  * - `confirmed` — deep enough: the delivery is done;
- * - `failed` — reverted, or its nonce went to another transaction (`reason`).
+ * - `failed` — reverted, its nonce went to another transaction, or proved unfilled past `validUntil` (`reason`).
  */
 export type FillState = 'pending' | 'sent' | 'included' | 'confirmed' | 'failed';
 
 /**
  * Proof that a fill was included (fillers.md T-30, R-3): the block header and
  * the receipt as the RPC returned them. Kept once seen, so a fill reorged out
- * after `validUntil` stays provable — not a no-show.
+ * after `validUntil` stays provable even once it is closed `failed`.
  */
 export interface InclusionProof {
   blockNumber: DecString;
