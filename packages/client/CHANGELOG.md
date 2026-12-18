@@ -12,6 +12,13 @@
   upper bound. A `minTimeout` beyond what a `Date` holds is named by its millisecond count in the refusal instead of
   throwing a raw `RangeError`; a ledger timestamp out of Daml's range was already refused when the transaction is read
   (BUG-1919).
+- The self-custody session cancels the body of a 401 before it sends the request again, so an HTTP/1.1 pool is not
+  left waiting on a socket held until GC; a refresh that started before a direct `login()` or `register()` no longer
+  puts the older tokens back, and does not sign in once more when it fails. The device-flow `wait()` honours a 429's
+  `Retry-After` header (capped at the grant's expiry, never under the poll interval), and a custom `sleep` that rejects
+  leaves no abort listener behind. The bridge sends `evmTxHash` lowercase from `mint`, `prepareInteractive`,
+  `buildLoopCommand` and `reportLoopResult` as `registerDeposit` does, so the API's exact match finds the deposit's
+  PENDING row; `executeLoop` reports and returns the lowercase hash (BUG-1943).
 
 ## 0.13.4
 

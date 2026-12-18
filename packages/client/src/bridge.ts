@@ -280,20 +280,27 @@ export interface BridgeClient {
   executeLoop(input: LoopCommandInput, submit: LoopSubmitter, checks?: LoopSubmitChecks): Promise<LoopResult>;
 }
 
+const withLowercaseHash = <T extends { evmTxHash?: string | null }>(input: T): T =>
+  typeof input.evmTxHash === 'string' ? { ...input, evmTxHash: input.evmTxHash.toLowerCase() } : input;
+
 export function createBridgeClient(http: Http): BridgeClient {
   const prepareInteractive = ({ operation, ...params }: PrepareInteractiveInput) =>
-    http.post<PreparedInteractive>('/canton-wallet/bridge/prepare-interactive', { operationType: OPERATION_TYPE[operation], params });
+    http.post<PreparedInteractive>('/canton-wallet/bridge/prepare-interactive', {
+      operationType: OPERATION_TYPE[operation],
+      params: withLowercaseHash(params),
+    });
   const submitInteractive = (input: { submissionKey: string; signature: string }) =>
     http.post<unknown>('/canton-wallet/bridge/submit-interactive', input);
-  const buildLoopCommand = (input: LoopCommandInput) => http.post<LoopCommand>('/canton-wallet/bridge/loop-command', input);
-  const reportLoopResult = (result: LoopResult) => http.post<void>('/canton-wallet/bridge/loop-result', result);
+  const buildLoopCommand = (input: LoopCommandInput) =>
+    http.post<LoopCommand>('/canton-wallet/bridge/loop-command', { ...input, params: withLowercaseHash(input.params) });
+  const reportLoopResult = (result: LoopResult) => http.post<void>('/canton-wallet/bridge/loop-result', withLowercaseHash(result));
 
   return {
     limits: () => http.get('/canton-wallet/bridge/limits'),
     history: (query) => http.get('/canton-wallet/bridge/history', query),
     checkOnboarding: () => http.post('/canton-wallet/bridge/check-onboarding'),
     estimateCost: (input) => http.post('/canton-wallet/bridge/estimate-cost', input),
-    mint: (input) => http.post('/canton-wallet/bridge/mint', input),
+    mint: (input) => http.post('/canton-wallet/bridge/mint', withLowercaseHash(input)),
     burn: (input) => http.post('/canton-wallet/bridge/burn', input),
     prepareInteractive,
     submitInteractive,
@@ -303,12 +310,12 @@ export function createBridgeClient(http: Http): BridgeClient {
       return submitInteractive({ submissionKey: prepared.submissionKey, signature });
     },
     // The chain recorder stores the node's lowercase hash, and both sides dedup by the exact string.
-    registerDeposit: (input) =>
-      http.post('/canton-wallet/bridge/history/pending-deposit', { ...input, evmTxHash: input.evmTxHash.toLowerCase() }),
+    registerDeposit: (input) => http.post('/canton-wallet/bridge/history/pending-deposit', withLowercaseHash(input)),
     depositAttestation: (query = {}) => http.post('/canton-wallet/bridge/deposit-attestation', query),
     buildLoopCommand,
     reportLoopResult,
-    async executeLoop(input, submit, checks = {}) {
+    async executeLoop(asGiven, submit, checks = {}) {
+      const input = { ...asGiven, params: withLowercaseHash(asGiven.params) };
       const command = await buildLoopCommand(input);
       const reported = Object.fromEntries(
         REPORTED_FIELDS.filter((k) => input.params[k] != null).map((k) => [k, input.params[k]]),
