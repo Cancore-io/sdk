@@ -122,22 +122,38 @@ async function firstBlockAt(driver: Pick<TransactionDriver, 'rawBlock'>, time: b
 
 const blockHashOf = async (driver: Pick<TransactionDriver, 'rawBlock'>, block: bigint) => String((await driver.rawBlock(block)).hash);
 
+/** Whether `fillFrom` is the first block at or after `validFrom` and `fillUntil` the last at or before `validUntil`, as the chain reads now. */
+async function boundsHold(driver: Pick<TransactionDriver, 'rawBlock'>, ticket: TicketWindow, fillFrom: bigint, fillUntil: bigint | undefined): Promise<boolean> {
+  if (fillFrom > 0n && (await timestampOf(driver, fillFrom - 1n)) >= ticket.validFrom) return false;
+  if ((await timestampOf(driver, fillFrom)) < ticket.validFrom) return false;
+  return fillUntil === undefined || ((await timestampOf(driver, fillUntil)) <= ticket.validUntil && (await timestampOf(driver, fillUntil + 1n)) > ticket.validUntil);
+}
+
+/**
+ * The bounds of the ticket window up to `to`, with the hash of the highest block they were found from; none while the
+ * window is not open. The searches read blocks by number, so a reorg during them may mix two chains: the bounds are
+ * returned only when they hold again between two equal reads of that hash, else none, to be found on a later read.
+ */
+async function foundWindow(driver: Pick<TransactionDriver, 'rawBlock'>, ticket: TicketWindow, to: bigint): Promise<FillTrack> {
+  const fillFrom = await firstBlockAt(driver, ticket.validFrom, to);
+  if (fillFrom > to) return {};
+  const fillUntil = (await timestampOf(driver, to)) > ticket.validUntil ? (await firstBlockAt(driver, ticket.validUntil + 1n, to)) - 1n : undefined;
+  const edge = fillUntil === undefined ? fillFrom : fillUntil + 1n;
+  const hash = await blockHashOf(driver, edge);
+  if (!(await boundsHold(driver, ticket, fillFrom, fillUntil)) || (await blockHashOf(driver, edge)) !== hash) return {};
+  return { fillFrom, fillUntil, windowEdge: { block: edge, hash } };
+}
+
 /**
  * The blocks of the ticket window up to `to`, kept on `track` once found. A block hash commits to every block below it,
  * so while the highest block they were found from is still canonical, so are the kept bounds; once a reorg replaced it
- * they are found again before the logs are read.
+ * they are found again before the logs are read. No block while the bounds are not found.
  */
 async function windowBlocks(driver: Located, ticket: TicketWindow, to: bigint, track: FillTrack): Promise<{ from: bigint; to: bigint }> {
   if (track.windowEdge && (track.windowEdge.block > to || (await blockHashOf(driver, track.windowEdge.block)) !== track.windowEdge.hash)) track.fillFrom = track.fillUntil = track.windowEdge = undefined;
-  const from = track.fillFrom ?? (await firstBlockAt(driver, ticket.validFrom, to));
-  if (from > to) return { from, to };
-  if (track.fillFrom === undefined) track.windowEdge = { block: from, hash: await blockHashOf(driver, from) };
-  track.fillFrom = from;
-  if (track.fillUntil === undefined && (await timestampOf(driver, to)) > ticket.validUntil) {
-    track.fillUntil = (await firstBlockAt(driver, ticket.validUntil + 1n, to)) - 1n;
-    track.windowEdge = { block: track.fillUntil + 1n, hash: await blockHashOf(driver, track.fillUntil + 1n) };
-  }
-  return { from, to: track.fillUntil !== undefined && track.fillUntil < to ? track.fillUntil : to };
+  if (track.fillFrom === undefined || (track.fillUntil === undefined && (await timestampOf(driver, to)) > ticket.validUntil)) Object.assign(track, await foundWindow(driver, ticket, to));
+  if (track.fillFrom === undefined) return { from: to + 1n, to };
+  return { from: track.fillFrom, to: track.fillUntil !== undefined && track.fillUntil < to ? track.fillUntil : to };
 }
 
 /** Whether no `Filled` of `own` can show any more: the window closed `FILLED_LOOKBACK` blocks ago and the node knows no transaction of the nonce. */

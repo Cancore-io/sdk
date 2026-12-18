@@ -44,14 +44,14 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
   /** Block n is mined at unix second n. */
   const TICKET = { validFrom: 5_000n, validUntil: 9_500n };
   const receiptOf = (txHash: Hex, status: 0 | 1): TransactionReceipt => ({ hash: txHash, status, blockNumber: 9_000n, blockHash: `0x${'01'.repeat(32)}`, gasUsed: 1n, effectiveGasPrice: 1n, logs: [] }) as unknown as TransactionReceipt;
-  /** A node whose head and block `at` are `to`, block n at second `stamp(n)` (n by default), answering `logs` to every range (or only to one holding `logBlock`), `receipt` for any hash, and knowing the `known` transactions; the ranges asked are kept as `from-to`. */
-  function node(to: bigint, options: { logs?: Record<string, unknown>[]; logBlock?: bigint; stamp?: (n: bigint) => bigint; receipt?: TransactionReceipt; canonical?: boolean; known?: Hex[] } = {}) {
+  /** A node whose head and block `at` are `to`, block n at second `stamp(n)` (n by default) after `onBlock(n)`, answering `logs` to every range (or only to one holding `logBlock`), `receipt` for any hash, and knowing the `known` transactions; the ranges asked are kept as `from-to`. */
+  function node(to: bigint, options: { logs?: Record<string, unknown>[]; logBlock?: bigint; stamp?: (n: bigint) => bigint; onBlock?: (n: bigint) => void; receipt?: TransactionReceipt; canonical?: boolean; known?: Hex[] } = {}) {
     const ranges: string[] = [];
     const driver = {
       client: { resolve: async () => to, head: async () => to, logs: async (_filter: unknown, from: bigint, upTo: bigint) => (ranges.push(`${from}-${upTo}`), { logs: options.logBlock === undefined || (from <= options.logBlock && options.logBlock <= upTo) ? (options.logs ?? []) : [], header: {} }) },
       receipt: async () => options.receipt,
       isCanonical: async () => options.canonical ?? true,
-      rawBlock: async (n: bigint) => ({ timestamp: `0x${(options.stamp?.(n) ?? n).toString(16)}`, hash: `${n}@${options.stamp?.(n) ?? n}` }),
+      rawBlock: async (n: bigint) => (options.onBlock?.(n), { timestamp: `0x${(options.stamp?.(n) ?? n).toString(16)}`, hash: `${n}@${options.stamp?.(n) ?? n}` }),
       known: async (hash: Hex) => (options.known ?? []).includes(hash),
     } as unknown as Parameters<typeof locateFill>[0];
     return { driver, ranges };
@@ -107,5 +107,28 @@ describe('BUG-1908: locateFill reads the Filled logs over the blocks of the tick
     expect(await locate(reorged, track)).toMatchObject({ kind: 'own', txHash: tx(2) });
     expect(track).toMatchObject({ fillUntil: 9_500n, windowEdge: { block: 9_501n }, ownFill: tx(2) });
     expect(reorged.ranges).toContain('9000-9500');
+  });
+
+  test('BUG-1908-19: bounds found while a reorg replaced the blocks they were searched over are not kept: the next read finds them on the new chain and its own Filled in them', async () => {
+    let moved = false;
+    const options = { stamp: (n: bigint) => (!moved && n === 5_000n ? 4_999n : n), onBlock: (n: bigint) => void (n === 10_000n && (moved = true)), logs: [filled(tx(2))], logBlock: 5_000n, receipt: receiptOf(tx(2), 1) };
+    const track: FillTrack = {};
+    const reorging = node(10_000n, options);
+    expect(await locate(reorging, track)).toMatchObject({ kind: 'unseen' });
+    expect(track).toEqual({});
+    expect(reorging.ranges).toEqual([]);
+    expect(await locate(node(10_000n, options), track)).toMatchObject({ kind: 'own', txHash: tx(2) });
+    expect(track).toMatchObject({ fillFrom: 5_000n, fillUntil: 9_500n, windowEdge: { block: 9_501n, hash: '9501@9501' } });
+  });
+});
+
+describe('BUG-1908: provenOwnFill takes a stored fill for ours only by its canonical receipt', () => {
+  const ROUTER: Hex = `0x${'0e'.repeat(20)}`;
+  test('BUG-1908-AUD-01: a receipt holding its own Filled is proof only while canonical', async () => {
+    const log = filled(tx(1));
+    const receipt = { hash: tx(1), status: 1, blockNumber: 1n, logs: [{ address: ROUTER, topics: log.topics, data: log.data }] } as unknown as TransactionReceipt;
+    const driver = (canonical: boolean) => ({ receipt: async () => receipt, isCanonical: async () => canonical });
+    expect(await provenOwnFill(driver(true), ROUTER, own, tx(1))).toBe(true);
+    expect(await provenOwnFill(driver(false), ROUTER, own, tx(1))).toBe(false);
   });
 });
