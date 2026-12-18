@@ -133,7 +133,8 @@ export function soleRoot(transactions: readonly CantonTransaction[]): { tx: Cant
   if (transactions.length !== 1) refuse(`expected one transaction, got ${transactions.length}`);
   const tx = transactions[0] as CantonTransaction;
   if (tx.roots.length !== 1) refuse(`expected one root, got ${tx.roots.length}`);
-  const root = tx.nodes[tx.roots[0] as string];
+  const rootId = tx.roots[0] as string;
+  const root = Object.hasOwn(tx.nodes, rootId) ? tx.nodes[rootId] : undefined;
   if (root?.kind !== 'exercise') return refuse('the root is not an exercise');
   return { tx, root };
 }
@@ -144,7 +145,7 @@ export function subtree(tx: CantonTransaction, rootId: string): TransactionNode[
   const stack = [rootId];
   while (stack.length > 0) {
     const id = stack.pop() as string;
-    const node = tx.nodes[id];
+    const node = Object.hasOwn(tx.nodes, id) ? tx.nodes[id] : undefined;
     if (!node) return refuse(`node ${id} is not in the transaction`);
     out.push(node);
     if (node.kind === 'exercise' || node.kind === 'rollback') stack.push(...node.children);

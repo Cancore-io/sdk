@@ -2,8 +2,8 @@ import { type DamlTransaction_Node, type Metadata_InputContract, PreparedTransac
 import { hashPreparedTransaction } from '@canton-network/core-tx-visualizer';
 import { describe, expect, jest, test } from '@jest/globals';
 import { createWalletOperations, signLegs, signPreparedHashBase64, signPreparedTransaction, UnexpectedLegError, type HashSigner, type OperationLeg, type WalletRequest } from '../operations';
-import { INTENT_PACKAGE_IDS, IntentTransactionRefusedError, type IntentRoot, type IntentSigningPolicy } from './intentPolicy';
-import { verifyPreparedTransaction } from './prepared';
+import { checkIntentTransaction, INTENT_PACKAGE_IDS, IntentTransactionRefusedError, type IntentRoot, type IntentSigningPolicy } from './intentPolicy';
+import { readPreparedTransaction, verifyPreparedTransaction } from './prepared';
 import { isRegistryFactory, REGISTRY_GUARDIANS, REGISTRY_PACKAGES, registryGuardiansOf, registryPackagesOf } from './registry';
 import { CANTON_TRANSFER_FACTORIES } from './factories';
 
@@ -664,5 +664,32 @@ describe('BUG-1905: a given intent signing policy is never dropped', () => {
     expect(request).toHaveBeenCalledTimes(1);
     expect(confirm).not.toHaveBeenCalled();
     expect(key.signPreparedHash).not.toHaveBeenCalled();
+  });
+});
+
+describe('BUG-1936: a node id named after an Object.prototype key is a missing node, refused as such', () => {
+  const PROTOTYPE_KEYS = ['toString', '__proto__', 'constructor', 'hasOwnProperty'];
+  const honestView = async () => readPreparedTransaction((await prepared(honest('open', AMULET))).tx).transaction;
+  const refusedAs = (run: () => unknown, detail: RegExp) => {
+    expect(run).toThrow(IntentTransactionRefusedError);
+    expect(run).toThrow(detail);
+  };
+
+  test.each(PROTOTYPE_KEYS)('a root %s is refused as not an intent root', async (id) => {
+    const tx = await honestView();
+    refusedAs(() => checkIntentTransaction({ ...tx, roots: [id] }, policy(AMULET)), /the root is not a choice/);
+  });
+
+  test.each(PROTOTYPE_KEYS)('a child %s is refused as not in the transaction', async (id) => {
+    const tx = await honestView();
+    const root = tx.nodes[tx.roots[0]!]!;
+    const nodes = Object.assign(Object.create(null), tx.nodes, { [root.nodeId]: root.kind === 'exercise' ? { ...root, children: [...root.children, id] } : root });
+    refusedAs(() => checkIntentTransaction({ ...tx, nodes }, policy(AMULET)), new RegExp(`node ${id} is not in the transaction`));
+  });
+
+  test('the honest view keeps its nodes off Object.prototype', async () => {
+    const tx = await honestView();
+    expect(Object.getPrototypeOf(tx.nodes)).toBeNull();
+    expect(checkIntentTransaction(tx, policy(AMULET))).toBe('open');
   });
 });

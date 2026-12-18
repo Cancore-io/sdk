@@ -8,6 +8,11 @@ import type { CantonTransaction, DamlValue, TransactionNode } from './transactio
 
 export type { CantonTransaction, CreateNode, DamlValue, ExerciseNode, FetchNode, RollbackNode, TransactionNode } from './transactionTypes';
 
+const MAX_NODE_ID = 2 ** 31 - 1;
+
+/** Canton's `NodeId`: a non-negative Int32 in decimal, so no node id can be `__proto__` or another key of `Object.prototype`. */
+export const isNodeId = (nodeId: string): boolean => /^(0|[1-9][0-9]{0,9})$/.test(nodeId) && Number(nodeId) <= MAX_NODE_ID;
+
 const id = (identifier: Identifier | undefined): string => `${identifier?.packageId ?? ''}:${identifier?.moduleName ?? ''}:${identifier?.entityName ?? ''}`;
 
 export function damlValue(value: Value | undefined): DamlValue {
@@ -120,8 +125,9 @@ export function transactionView(prepared: PreparedTransaction): CantonTransactio
   const t = prepared.transaction;
   const m = prepared.metadata;
   if (!t || !m) throw new TypeError('a prepared transaction without its transaction or metadata');
-  const nodes: Record<string, TransactionNode> = {};
+  const nodes: Record<string, TransactionNode> = Object.create(null);
   for (const n of t.nodes) {
+    if (!isNodeId(n.nodeId)) throw new TypeError(`${JSON.stringify(n.nodeId.slice(0, 20))} is not a node id`);
     if (Object.hasOwn(nodes, n.nodeId)) throw new TypeError(`node ${n.nodeId} appears twice`);
     nodes[n.nodeId] = node(n);
   }

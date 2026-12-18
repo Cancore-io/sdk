@@ -112,7 +112,8 @@ function isIntentCode(node: Pick<CreateNode, 'packageName' | 'templateId'>, poli
 
 function rootOf(tx: CantonTransaction, policy: IntentSigningPolicy): { node: ExerciseNode; root: IntentRoot } {
   if (tx.roots.length !== 1) refuse(`expected one root action, got ${tx.roots.length}`);
-  const node = tx.nodes[tx.roots[0] ?? ''];
+  const rootId = tx.roots[0] ?? '';
+  const node = Object.hasOwn(tx.nodes, rootId) ? tx.nodes[rootId] : undefined;
   if (node?.kind !== 'exercise' || !isIntentCode(node, policy)) refuse('the root is not a choice of an allowed cancore-intent package');
   const exercise = node;
   const allowed = policy.roots ?? (Object.keys(INTENT_ROOTS) as IntentRoot[]);
@@ -227,7 +228,7 @@ export function checkIntentTransaction(tx: CantonTransaction, policy: IntentSign
     const id = pending.pop() as string;
     if (seen.has(id)) refuse(`node ${id} is reached twice`);
     seen.add(id);
-    const child = tx.nodes[id];
+    const child = Object.hasOwn(tx.nodes, id) ? tx.nodes[id] : undefined;
     if (!child) refuse(`node ${id} is not in the transaction`);
     pending.push(...childrenToCheck(child, policy, reach));
   }
