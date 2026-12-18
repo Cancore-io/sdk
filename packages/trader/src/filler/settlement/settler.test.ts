@@ -252,6 +252,57 @@ describe('settle from settle.attestations (T-33, T-34)', () => {
     expect(w.events.events.filter((e) => e.type === 'settled')).toEqual([{ type: 'settled', orderHash: w.orderHash, payout: '100', penaltyWithheld: '0', txRef: frame.txRef }]);
     expect(await w.settlement()).toMatchObject({ state: 'settled' });
   });
+
+  test('BUG-1681: order.settled lost — the sweep reads the intent settled and closes the confirmed settle; the order leaves the open orders; a late frame still lands', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await w.tick(1_000);
+    const [tx] = w.settles();
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed', txHash: tx!.hash });
+    expect(await w.store.listOpenOrders()).toEqual([w.orderHash.toLowerCase()]);
+
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: tx!.hash, reason: 'the intent is settled' });
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect(w.settles()).toHaveLength(1);
+    expect(w.events.events.filter((e) => e.type === 'settled')).toEqual([]);
+
+    const frame = { type: 'order.settled', orderHash: w.orderHash, payout: '100', fee: '5', penaltyWithheld: '0', txRef: tx!.hash };
+    await w.handlers.get('order.settled')!({ frame: frame as never, raw: new Uint8Array(), id: '0x01', channel: 'ws', firstSeen: true });
+    expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: tx!.hash, orderSettled: frame });
+    expect(w.events.events.filter((e) => e.type === 'settled')).toHaveLength(1);
+  });
+
+  test.each([
+    ['Opened (our settle reorged away)', 1],
+    ['Refunded', 3],
+  ])('BUG-1681: a confirmed settle whose intent reads %s fillConfirmations deep is left confirmed, with one settle-contradicted alert', async (_, status) => {
+    const w = await world();
+    await w.push(w.delivery());
+    await w.tick(1_000);
+    w.router.intents.get(w.orderHash.toLowerCase())!.status = status;
+    await w.settler.sweep();
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed' });
+    expect(await w.store.listOpenOrders()).toEqual([w.orderHash.toLowerCase()]);
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: `status ${status}` })]);
+  });
+
+  test('BUG-1681: a settle reorged and mined again reads Settled at the head alone: not closed, settle-contradicted; fillConfirmations deep it closes and the alert is re-armed', async () => {
+    const w = await world({ fillConfirmations: 3 });
+    await w.push(w.delivery());
+    await w.tick(10_000);
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed' });
+    w.router.intents.get(w.orderHash.toLowerCase())!.statusAtBlock = w.src.head;
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'confirmed' });
+    expect(w.stages('settle.alert').map((e) => e.detail)).toEqual([expect.objectContaining({ kind: 'settle-contradicted', intent: 'status 1' })]);
+    w.src.mine(2n);
+    await w.settler.sweep();
+    expect(await w.settlement()).toMatchObject({ state: 'settled', reason: 'the intent is settled' });
+    expect(await w.store.listOpenOrders()).toEqual([]);
+    expect((w.settler as unknown as { alerted: Set<string> }).alerted.has(`${w.orderHash.toLowerCase()}:settle-contradicted`)).toBe(false);
+  });
 });
 
 describe('signatures: only what settle accepts goes out', () => {

@@ -321,7 +321,12 @@ The filler settles its own fills; Cancore does not (fillers.md §4.7, T-33, T-34
   fill (R-4); `refund-near` — unsettled `settlement.alertBeforeRefundMs` (1 h) before `refundAfter`; `refunded`,
   `settle-reverted`, `divergent`, `insufficient-signatures`, `set-not-active`, `mismatch`; `escrow-gone` — the source
   router no longer has the escrow of a delivered order (its open reorged out): the filler's advance is at risk. The
-  order is read again every sweep and settles as before if a reorg brings the escrow back.
+  order is read again every sweep and settles as before if a reorg brings the escrow back. `settle-contradicted` —
+  a confirmed `settle` whose intent reads other than settled `fillConfirmations` deep, or a Canton intent reported
+  refunded over it: the settlement is left confirmed.
+- **A lost `order.settled`.** A confirmed `settle` closes on `order.settled`, or once the sweep reads its intent
+  settled (`fillConfirmations` deep; a Canton intent filler-gateway reports `INTENT_SETTLED`). Closed by the read,
+  it emits no `settled`: payout and penalty come only with the frame, which still lands if it comes later.
 - **Reorgs.** A refund or a settlement read at the head alone leaves the settlement pending; it closes once it
   reads `fillConfirmations` deep on the source chain.
 - **Events.** `attested` once a set passes; stages `attestations.received`, `settle.sent`, `settle.confirmed`,

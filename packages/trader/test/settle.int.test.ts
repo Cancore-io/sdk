@@ -305,6 +305,26 @@ live('selfSettle against the stand router (make intent-genesis)', () => {
     d.executor.stop();
   }, 60_000);
 
+  test('BUG-1681-INT-01: settle confirmed on anvil, order.settled never delivered — one sweep reads the intent Settled, closes the settlement and drops the order from the open orders', async () => {
+    const d = await delivered();
+    try {
+      const { settler, serve } = d.settlerFor();
+      serve(await d.frameOf(d.signed(attestorKeys())));
+      const { txHash } = await settler.selfSettle(d.orderHash);
+      await waitFor(async () => ((await d.settlement())?.state === 'confirmed' ? true : undefined), 'the settle confirmed');
+      expect(await d.status()).toBe(INTENT_STATUS.Settled);
+      expect(await d.store.listOpenOrders()).toEqual([d.orderHash.toLowerCase()]);
+
+      await settler.sweep();
+      expect(await d.settlement()).toMatchObject({ state: 'settled', txHash, reason: 'the intent is settled' });
+      expect(await d.store.listOpenOrders()).toEqual([]);
+      expect(d.events.events.filter((e) => e.type === 'settled')).toEqual([]);
+      expect(d.alerts()).toEqual([]);
+    } finally {
+      d.executor.stop();
+    }
+  }, 60_000);
+
   test('BUG-1589-09: the fill and the settle of one trade each report the gas anvil charged, once, both charged to the order', async () => {
     const d = await delivered();
     const { settler, serve } = d.settlerFor();
