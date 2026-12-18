@@ -225,8 +225,8 @@ export class ChainClient {
   /**
    * `request`, where an answer `has` refuses (a `null` block) counts as this
    * endpoint lacking the block: the next endpoint is asked. When every
-   * endpoint on this chain failed and each failure was a missing block, the
-   * error is `unavailable` with `blockMissing`.
+   * endpoint failed, one of them lacked the block and none answered
+   * malformed, the error is `unavailable` with `blockMissing`.
    */
   private ask<T>(method: string, params: readonly unknown[], has?: (result: T) => boolean): Promise<T> {
     return this.onEndpoint(method, async (rpc) => {
@@ -269,7 +269,7 @@ export class ChainClient {
 
   /**
    * Every endpoint failed: `malformed` when every endpoint that passed the
-   * chain check answered so; a missing block when one of them lacked the block
+   * chain check (this time or before) answered so; a missing block when one of them lacked the block
    * and none answered malformed (a spare that is down is no proof the block is
    * not coming: the bounded retry is cheaper than a declined fill); else `exhausted`.
    */
@@ -278,7 +278,7 @@ export class ChainClient {
     if (counts.malformed > 0 && counts.malformed === onChain) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint on this chain answered malformed (${errors.join('; ')})`);
     const error = this.exhausted(method, errors);
     if (error.reason === 'unavailable' && counts.missing > 0 && counts.malformed === 0) {
-      return new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
+      return new ChainReadError(this.chain, 'unavailable', `${method}: an endpoint lacks the block and none answered (${errors.join('; ')})`, { blockMissing: true });
     }
     return error;
   }
