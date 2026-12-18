@@ -21,6 +21,9 @@ function keepHighest(prices: Map<string, bigint>, key: string, v: bigint): void 
   if (v > (prices.get(key) ?? 0n)) prices.set(key, v);
 }
 
+// dec() reads at most 20 integer digits: a price past them would throw where the gate and the fill book read it.
+const READABLE_UNITS = 10n ** 20n * SCALE;
+
 const formatted = (prices: Map<string, bigint>) => Object.fromEntries([...prices].map(([k, v]) => [k, fmt(v)]));
 
 /** Mid-market rate per `source/target`; a rate with more than 10 decimals is not one the gate can compare exactly: no reference, so no trade. */
@@ -49,10 +52,12 @@ export function usdPricesOf(pairs: readonly PricedPair[]): Record<string, string
   for (const pair of pairs) {
     const usd = positive(pair.sourcePriceUsd);
     if (usd === undefined) continue;
-    // Conservative for the caps: of several pairs pricing one token take the highest, and round a derived price up.
     keepHighest(prices, pair.sourceToken, usd);
     const rate = positive(pair.marketRate);
-    if (rate !== undefined) keepHighest(derived, pair.targetToken, (usd * SCALE + rate - 1n) / rate);
+    if (rate === undefined) continue;
+    // Conservative for the caps: round up, and of several pairs pricing one token take the highest.
+    const v = (usd * SCALE + rate - 1n) / rate;
+    if (v < READABLE_UNITS) keepHighest(derived, pair.targetToken, v);
   }
   return { ...formatted(derived), ...formatted(prices) };
 }
