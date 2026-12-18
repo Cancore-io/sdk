@@ -182,17 +182,18 @@ export const factoryContract = (admin: string, over: { instrument?: string; pack
     : createOf(FACTORY_CID, over.packageName ?? 'utility-registry-app-v0', over.packageId ?? PKG.registryApp, 'Utility.Registry.App.V0.Service.AllocationFactory', 'AllocationFactory',
       v.record({ operator: v.party(DEV.utilityOperator), provider: v.party(admin), registrar: v.party(admin) }), [DEV.utilityOperator, over.signatory ?? admin]);
 
+/** An Amulet's ExpiringAmount: created in `round` (a Daml Int), losing `rate` a round. */
+const expiringAmount = (amount: string, round = 1, rate = '0.0000000001') => v.record({ initialAmount: v.numeric(numeric10(amount)), createdAt: v.record({ number: { sum: { oneofKind: 'int64', int64: String(round) } } }), ratePerRound: v.record({ rate: v.numeric(rate) }) });
 /** A holding: an Amulet for CC (its amount an ExpiringAmount), a registry holding otherwise. */
 export function holding(
-  contractId: string, owner: string, instrument: { id: string; admin: string }, amount: string,
-  over: { packageName?: string; packageId?: string; lockedTo?: string } = {},
+  contractId: string, owner: string, instrument: { id: string; admin: string }, amount: string, over: { packageName?: string; packageId?: string; lockedTo?: string; round?: number; rate?: string } = {},
 ): Create {
   const lock = over.lockedTo ? v.record({ holders: v.list([v.party(over.lockedTo)]), expiresAt: v.time(at(60)), context: v.text('allocation for settlement') }) : undefined;
   if (isCc(instrument.id)) {
     const amulet = v.record({
       dso: v.party(instrument.admin),
       owner: v.party(owner),
-      amount: v.record({ initialAmount: v.numeric(numeric10(amount)), createdAt: v.record({ number: v.numeric('1') }), ratePerRound: v.record({ rate: v.numeric('0.0000000001') }) }),
+      amount: expiringAmount(amount, over.round, over.rate),
     });
     return lock
       ? createOf(contractId, over.packageName ?? 'splice-amulet', over.packageId ?? PKG.amulet, 'Splice.Amulet', 'LockedAmulet', v.record({ amulet, lock }), [instrument.admin, owner])
