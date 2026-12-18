@@ -948,6 +948,22 @@ describe('BUG-1942: CancoreProvider keeps one retry timer and one consent ceremo
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('BUG-1942: disconnect during the ceremony ends it, so no grant is stored after the dApp let go', async () => {
+    const win = heldConsentWindow();
+    const { fetchImpl } = transport(() => ({ body: { result: null } }));
+    const provider = new CancoreProvider({ host: 'https://app-dev.cancore.app', fetchImpl, win });
+
+    const connecting = failure(provider.request({ method: 'connect' }));
+    await failure(provider.request({ method: 'disconnect' }));
+    win.grant('cs_late');
+
+    expect((await connecting).code).toBe(RpcCode.DISCONNECTED);
+    expect(win.popup.closed).toBe(true);
+    expect(win.listeners.size).toBe(0);
+    expect((await failure(provider.request({ method: 'status' }))).code).toBe(RpcCode.DISCONNECTED);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('BUG-1942: a connect after close runs a ceremony of its own', async () => {
     const win = heldConsentWindow();
     const { fetchImpl } = transport(() => ({ body: { result: null } }));

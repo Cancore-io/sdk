@@ -136,7 +136,7 @@ export class CancoreProvider implements Cip0103Provider {
     const ceremony = this.session ? null : (this.ceremony ??= this.beginCeremony());
     if (ceremony) {
       const session = await ceremony.grant;
-      // `close()` may land after the grant arrived but before this resumes: it cancelled this `connect` too.
+      // `close()` or `disconnect` may land after the grant arrived but before this resumes: it cancelled this `connect` too.
       if (ceremony.cancel.signal.aborted) throw ceremonyCancelled();
       this.session ??= session;
     }
@@ -171,8 +171,7 @@ export class CancoreProvider implements Cip0103Provider {
   close(): void {
     this.closed = true;
     this.cancelRetry();
-    this.ceremony?.cancel.abort();
-    this.ceremony = null;
+    this.cancelCeremony();
     this.stream?.close();
     this.stream = null;
   }
@@ -183,6 +182,8 @@ export class CancoreProvider implements Cip0103Provider {
    * also stand in for the new grant's.
    */
   private async disconnect(params: unknown): Promise<unknown> {
+    // A consent window still open would otherwise store a grant the dApp has just let go of.
+    this.cancelCeremony();
     const session = this.session;
     try {
       return await this.send('disconnect', params);
@@ -326,9 +327,14 @@ export class CancoreProvider implements Cip0103Provider {
           if (!this.stream) this.reopen();
         });
     };
-    // Only our own timer is cleared: a handle from an injected `schedule` is not ours to hand to `clearTimeout`.
+    // An injected `schedule` gives no handle to clear: its late call is dropped by the generation check.
     if (this.options.schedule) this.options.schedule(retry, delay);
     else this.retryTimer = setTimeout(retry, delay);
+  }
+
+  private cancelCeremony(): void {
+    this.ceremony?.cancel.abort();
+    this.ceremony = null;
   }
 
   private cancelRetry(): void {
@@ -339,7 +345,7 @@ export class CancoreProvider implements Cip0103Provider {
 }
 
 function ceremonyCancelled() {
-  return rpcError(RpcCode.DISCONNECTED, 'The provider was closed during the consent ceremony');
+  return rpcError(RpcCode.DISCONNECTED, 'The consent ceremony was cancelled');
 }
 
 function defaultStream(url: string): StreamLike {

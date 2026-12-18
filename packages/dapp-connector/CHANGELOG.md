@@ -8,9 +8,9 @@ A dropped event stream keeps at most one pending retry: a newer drop replaces it
 starting a second retry chain that doubled the ticket requests and the backoff. `close()` and
 `disconnect` clear that retry, so it no longer holds a Node process open for up to 30 seconds.
 A second `connect` while the consent window is open joins that ceremony instead of opening
-`cancore-connect` again, which reloaded the window and lost the user's login. `close()` during
-the ceremony closes the window, drops its listener and timers, and that `connect` fails with
-`4900` instead of storing a grant later. A `postMessage` that throws ends the ceremony with
+`cancore-connect` again, which reloaded the window and lost the user's login. `close()` or
+`disconnect` during the ceremony closes the window, drops its listener and timers, and that
+`connect` fails with `4900` instead of storing a grant later. A `postMessage` that throws ends the ceremony with
 `-32603` instead of leaving its listener and timers behind. `runConnectCeremony` takes an
 optional `signal` to cancel it.
 

@@ -111,7 +111,7 @@ function awaitConsent(
     }
 
     function onAbort() {
-      abandon(RpcCode.DISCONNECTED, 'The provider was closed during the consent ceremony');
+      abandon(RpcCode.DISCONNECTED, 'The consent ceremony was cancelled');
     }
 
     function postHandshake() {
