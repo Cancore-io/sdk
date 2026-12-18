@@ -683,7 +683,7 @@ describe('BUG-1936: a node id named after an Object.prototype key is a missing n
   test.each(PROTOTYPE_KEYS)('a child %s is refused as not in the transaction', async (id) => {
     const tx = await honestView();
     const root = tx.nodes[tx.roots[0]!]!;
-    const nodes = Object.assign(Object.create(null), tx.nodes, { [root.nodeId]: root.kind === 'exercise' ? { ...root, children: [...root.children, id] } : root });
+    const nodes = { ...tx.nodes, [root.nodeId]: root.kind === 'exercise' ? { ...root, children: [...root.children, id] } : root };
     refusedAs(() => checkIntentTransaction({ ...tx, nodes }, policy(AMULET)), new RegExp(`node ${id} is not in the transaction`));
   });
 

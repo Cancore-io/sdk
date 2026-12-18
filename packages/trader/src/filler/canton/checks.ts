@@ -133,8 +133,7 @@ export function soleRoot(transactions: readonly CantonTransaction[]): { tx: Cant
   if (transactions.length !== 1) refuse(`expected one transaction, got ${transactions.length}`);
   const tx = transactions[0] as CantonTransaction;
   if (tx.roots.length !== 1) refuse(`expected one root, got ${tx.roots.length}`);
-  const rootId = tx.roots[0] as string;
-  const root = Object.hasOwn(tx.nodes, rootId) ? tx.nodes[rootId] : undefined;
+  const root = tx.nodes[tx.roots[0] as string];
   if (root?.kind !== 'exercise') return refuse('the root is not an exercise');
   return { tx, root };
 }

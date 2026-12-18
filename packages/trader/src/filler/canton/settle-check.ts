@@ -174,7 +174,8 @@ function checkBatchFactory(batch: ExerciseNode, admin: string, pinned: Readonly<
 function checkPayeeReach(tx: CantonTransaction, root: ExerciseNode, payee: string, entryCid: string): void {
   const pending = [...root.children];
   while (pending.length > 0) {
-    const n = tx.nodes[pending.pop() as string] as TransactionNode;
+    const id = pending.pop() as string;
+    const n = Object.hasOwn(tx.nodes, id) ? (tx.nodes[id] as TransactionNode) : refuse(`node ${id} is not in the transaction`);
     if (n.kind === 'create' && n.signatories.includes(payee)) refuse(`the settle makes the party sign ${qualified(n.templateId)} ${n.contractId}`);
     if (n.kind !== 'exercise' || n.choice === ALLOCATE || n.choice === SETTLE_BATCH) continue;
     const name = `${qualified(n.templateId)}.${n.choice}`;
