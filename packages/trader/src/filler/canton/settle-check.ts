@@ -14,9 +14,9 @@
  *   of its holdings;
  * - one `SettlementFactory_SettleBatch` of a pinned registry (of a CNRX
  *   registry, signed by its admin and guardian G: BUG-1613), on the
- *   settlement factory the operator's factory pin the choice names holds
- *   (CAN-3172: the registry's current one, not the one stored at Open; a 0.4.2
- *   settle names no pin and runs the factory stored at Open), whose transfer
+ *   settlement factory the intent stores (`settlementFactoryCid`, CAN-3340:
+ *   set at Open, replaced only by the owner's Renew; BUG-1960: not the
+ *   operator's current pin, which the batch never runs), whose transfer
  *   legs are exactly `payout` from the owner to the party and, when there is a
  *   fee, `fee` from the owner to the operator, split as the ledger splits;
  * - every `AllocationFactory_Allocate` under the settle (the receipt
@@ -34,7 +34,7 @@ import { cantonInclusiveFeeSplit, type CantonIntent, type FillProofJson, type He
 import { isRegistryFactory, registryGuardiansOf, registryPackagesOf } from '@cancore/wallet/canton';
 import { INTENT_PACKAGE_NAME } from './delivery-check';
 import { CANTON_TRANSFER_FACTORIES, holdingTemplateOf, isCnrxRegistry, type CantonTransferFactory } from './factories';
-import { canonicalDecimal, decimal, field, holdingOf, isOwnParty, namesFactoryPin, optionalParty, qualified, refuse, requireCreatingPackage, requirePinnedFactory, sameSet, scaled, soleRoot, subtree, textOf } from './checks';
+import { canonicalDecimal, decimal, field, holdingOf, isOwnParty, optionalParty, qualified, refuse, requireCreatingPackage, sameSet, scaled, soleRoot, subtree, textOf } from './checks';
 import type { CantonOpCheck } from './operations';
 import type { CantonTransaction, DamlValue, ExerciseNode, TransactionNode } from './transaction';
 
@@ -86,14 +86,13 @@ function checkProof(chosen: DamlValue, own: FillProofJson): void {
 }
 
 /**
- * The settlement factory the batch runs (CAN-3172): on 0.5.0 the operator's pin the choice names holds it; a 0.4.2
- * settle names no pin and runs the factory stored at Open, held to a pinned registry by the caller. The root runs
- * under the package that created the intent (`requireCreatingPackage`), so a 0.5.0 intent is never settled through
- * 0.4.2 code.
+ * The settlement factory the batch runs is the one the intent stores, as the transaction discloses the intent (BUG-1960):
+ * cancore-intent 0.6 (CAN-3340) and 0.4.2 exercise `settlementFactoryCid`, so a rotated pin the owner has not renewed
+ * into the intent leaves the batch on the old factory. Whether it is the pinned registry's is checked on the batch itself.
  */
-function checkSettleFactory(tx: CantonTransaction, chosen: DamlValue, operator: string, batchFactory: string): void {
-  if (!namesFactoryPin(chosen)) return;
-  requirePinnedFactory(tx, chosen, operator, 'settlementFactory', batchFactory, 'the batch runs another settlement factory than the settle’s factory pin holds');
+function checkSettleFactory(tx: CantonTransaction, root: ExerciseNode, batchFactory: string): void {
+  const stored = field(tx.inputContracts.find((c) => c.contractId === root.contractId)?.argument, 'settlementFactoryCid');
+  if (stored.t !== 'contractId' || stored.v !== batchFactory) refuse('the batch runs another settlement factory than the intent stores');
 }
 
 /** `intent.settle`: exactly the payout of the node's own delivery, to its own party. */
@@ -143,7 +142,7 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
     const batch = batches[0] as ExerciseNode;
     const registry = factories.find((f) => batch.templateId.startsWith(`${f.packageId}:`));
     if (!registry) return refuse(`the settlement factory ${batch.templateId} is not of a pinned registry of ${intent.asset.admin}`);
-    checkSettleFactory(tx, root.chosenValue, intent.operator, batch.contractId);
+    checkSettleFactory(tx, root, batch.contractId);
     checkLegs(field(batch.chosenValue, 'transferLegs'), intent, payee, payout, fee);
 
     // What the party ends up with: unlocked holdings of the instrument, exactly the payout.
