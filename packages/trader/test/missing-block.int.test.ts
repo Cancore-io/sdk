@@ -157,18 +157,20 @@ live('CAN-2776: a block the answering node does not have yet, on anvil', () => {
     expect(sleeps).toEqual([50, 100]);
   });
 
-  test('BUG-1937-03: the node lacks the block and the spare endpoint on this chain fails otherwise: not a missing block, no waiting', async () => {
-    const { rpc } = lagging(anvil, { label: 'lb', behind: 1n, misses: 1_000 });
-    const broken: EvmRpc = {
-      label: 'broken',
-      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_chainId' ? anvil.request<T>(req) : Promise.reject(new Error('connection reset'))),
+  test('BUG-1937-03: the node lacks the block and the spare endpoint, checked while up, goes down: the read still waits and reads anvil’s value', async () => {
+    const { rpc, state } = lagging(anvil, { label: 'lb', behind: 1n, misses: 2 });
+    let up = true;
+    const dying: EvmRpc = {
+      label: 'dying',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (up ? anvil.request<T>(req) : Promise.reject(new TypeError('fetch failed'))),
     };
-    const error = await client([rpc, broken]).balance(HOLDER, { confirmations: 1 }).then(
-      () => undefined,
-      (e: unknown) => e,
-    );
-    expect(error).toMatchObject({ reason: 'unavailable', blockMissing: false });
-    expect(sleeps).toEqual([]);
+    const c = client([rpc, dying]);
+    await c.head();
+    up = false;
+    const expected = BigInt(await anvil.request<string>({ method: 'eth_getBalance', params: [HOLDER, 'latest'] }));
+    await expect(c.balance(HOLDER, { confirmations: 1 })).resolves.toBe(expected);
+    expect(state.missed).toBe(2);
+    expect(sleeps).toEqual([50, 100]);
   });
 
   test('BUG-1937-04: the node answers logs that are not a list and the spare endpoint is down: malformed, not unavailable', async () => {

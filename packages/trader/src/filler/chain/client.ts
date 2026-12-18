@@ -267,12 +267,17 @@ export class ChainClient {
     this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: label, method, error: describeError(error) });
   }
 
-  /** Every endpoint failed: `malformed` or a missing block when each endpoint on this chain failed so, else `exhausted`. */
+  /**
+   * Every endpoint failed: `malformed` when every endpoint that passed the
+   * chain check answered so; a missing block when one of them lacked the block
+   * and none answered malformed (a spare that is down is no proof the block is
+   * not coming: the bounded retry is cheaper than a declined fill); else `exhausted`.
+   */
   private failedOnEvery(method: string, errors: string[], counts: FailureCounts): ChainReadError {
     const onChain = errors.length - counts.unverified;
-    if (counts.malformed > 0 && counts.malformed === onChain) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint answered malformed (${errors.join('; ')})`);
+    if (counts.malformed > 0 && counts.malformed === onChain) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint on this chain answered malformed (${errors.join('; ')})`);
     const error = this.exhausted(method, errors);
-    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === onChain) {
+    if (error.reason === 'unavailable' && counts.missing > 0 && counts.malformed === 0) {
       return new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
     }
     return error;
