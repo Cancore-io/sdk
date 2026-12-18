@@ -34,6 +34,21 @@ export class RpcFault extends Error {
   }
 }
 
+/**
+ * The fault a handler's failure still answers with when recording that failure in the audit log failed as well:
+ * the client keeps the outcome it would have got (code, data), and the message names the audit failure.
+ */
+export function faultDespiteAuditFailure(err: unknown, auditErr: unknown): unknown {
+  if (!(err instanceof RpcFault)) return err;
+  return new RpcFault(err.code, `${err.message}; recording this error in the audit log failed (${errorCode(auditErr)})`, err.data);
+}
+
+/** The errno code of a failure or of the failure it wraps; never its message, which may carry paths. */
+export function errorCode(err: unknown): string {
+  const { code, cause } = (err ?? {}) as NodeJS.ErrnoException;
+  return code ?? (cause === undefined ? 'unknown error' : errorCode(cause));
+}
+
 const reply = (socket: Socket, response: RpcResponse) => {
   if (socket.writable) socket.write(`${JSON.stringify(response)}\n`);
 };

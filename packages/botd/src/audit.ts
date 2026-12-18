@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
-import { chmod, open, stat, truncate, writeFile } from 'fs/promises';
+import { chmod, open, stat, truncate, writeFile, type FileHandle } from 'fs/promises';
 import { createInterface } from 'readline';
 import type { AuditEntry, AuditLog } from './types';
 
@@ -70,6 +70,32 @@ async function readTail(path: string, n: number): Promise<{ lines: string[]; tor
   }
 }
 
+class RollbackFailed extends Error {}
+
+/**
+ * Writes `line` in full and fsyncs it, or cuts the file back to where it was: bytes left behind
+ * by a short write or a failed fsync would sit before the retried entry and break the hash chain.
+ */
+async function appendDurably(fh: FileHandle, line: Buffer): Promise<void> {
+  const offset = (await fh.stat()).size;
+  try {
+    for (let written = 0; written < line.length; ) {
+      const { bytesWritten } = await fh.write(line, written);
+      if (bytesWritten === 0) throw new Error('audit log: write made no progress');
+      written += bytesWritten;
+    }
+    await fh.sync();
+  } catch (error) {
+    try {
+      await fh.truncate(offset);
+      await fh.sync();
+    } catch (rollback) {
+      throw new RollbackFailed(`audit log: append failed (${String(error)}) and could not be rolled back`, { cause: rollback });
+    }
+    throw error;
+  }
+}
+
 /** Opens (or creates) the JSONL log at `path`, appending only. */
 export async function openAuditLog(path: string): Promise<OpenedAuditLog> {
   await writeFile(path, '', { flag: 'a', mode: 0o600 });
@@ -94,6 +120,7 @@ export async function openAuditLog(path: string): Promise<OpenedAuditLog> {
   }
 
   const fh = await open(path, 'a', 0o600);
+  let unrecoverable: unknown;
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
     const p = queue.then(fn);
@@ -105,13 +132,16 @@ export async function openAuditLog(path: string): Promise<OpenedAuditLog> {
     tornTail,
     append: (input) =>
       serial(async () => {
+        if (unrecoverable !== undefined) throw new Error('audit log: an earlier append could not be rolled back; restart the daemon', { cause: unrecoverable });
         // JSON round-trip so the hash covers exactly what is written and read back.
         const body = JSON.parse(
           JSON.stringify({ ...input, params: redact(input.params), seq, at: new Date().toISOString(), prev }),
         ) as Omit<AuditEntry, 'hash'>;
         const entry: AuditEntry = { ...body, hash: hashEntry(body) };
-        await fh.write(`${JSON.stringify(entry)}\n`);
-        await fh.sync();
+        await appendDurably(fh, Buffer.from(`${JSON.stringify(entry)}\n`)).catch((error: unknown) => {
+          if (error instanceof RollbackFailed) unrecoverable = error.cause;
+          throw error;
+        });
         seq += 1;
         prev = entry.hash;
         return entry;

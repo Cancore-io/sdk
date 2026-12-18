@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
+import { open, type FileHandle } from 'fs/promises';
 import { join } from 'path';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { cantonFingerprint } from '@cancore/wallet';
@@ -1136,3 +1137,77 @@ describe('cancore-botd end to end: shutdown (BUG-1930)', () => {
     expect(readState(config).locked).toBe(true);
   });
 });
+
+describe('cancore-botd end to end: the limits file is written and read only as itself (BUG-1945)', () => {
+  let dir: string;
+  let config: BotConfig;
+  beforeAll(async () => ({ dir, config } = await botDir('botd-e2e-1945-', LIMITS)));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('BUG-1945: limits.set goes past a link planted at the tmp path, and a limits.json swapped for a symlink is refused, not traded on', async () => {
+    const api = fakeApi();
+    const { deps, call } = await dispatcherOver(config, api);
+    const limits = paths(config).limits;
+    const elsewhere = join(dir, 'elsewhere.json');
+    try {
+      writeFileSync(elsewhere, 'untouched');
+      symlinkSync(elsewhere, `${limits}.tmp`);
+      await call('limits.set', { limits: { ...LIMITS, maxOpenOrders: 7 } }, true);
+      expect(readFileSync(elsewhere, 'utf8')).toBe('untouched');
+      expect(statSync(limits).mode & 0o777).toBe(0o600);
+      expect(await call('limits.get', {}, true)).toMatchObject({ result: { limits: { maxOpenOrders: 7 } } });
+
+      // Caps that would let a 500 CC order through: the real ones stop it at 100 CC and 20 USDCx.
+      writeFileSync(elsewhere, JSON.stringify({ ...LIMITS, maxOrderAmount: { CC: '1000000' }, maxOrderNotional: { USDCx: '1000000' } }), { mode: 0o600 });
+      rmSync(limits);
+      symlinkSync(elsewhere, limits);
+      await expect(call('limits.get', {}, true)).rejects.toMatchObject({ code: 'ELOOP' });
+      await expect(call('order.make', { base: 'CC', quote: 'USDCx', side: 'buy', amount: '500', price: '0.15' }, false)).rejects.toMatchObject({ code: 'ELOOP' });
+      expect(api.created).toEqual([]);
+    } finally {
+      await call('lock', {}, true);
+      await deps.audit.close();
+    }
+  });
+});
+
+describe('cancore-botd end to end: limits.set that fails after the new limits apply says so (BUG-1945)', () => {
+  let dir: string;
+  let config: BotConfig;
+  beforeAll(async () => ({ dir, config } = await botDir('botd-e2e-1945b-', LIMITS)));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('BUG-1945: directory fsyncs failing after the rename, the error audit\'s state write included, still answer applied_not_durable, and the risk gate trades on the new limits', async () => {
+    const api = fakeApi();
+    const { deps, call } = await dispatcherOver(config, api);
+    const order = { base: 'CC', quote: 'USDCx', side: 'buy', amount: '150', price: '0.15' };
+    const probe = await open(paths(config).limits, 'r');
+    await probe.close();
+    const proto = Object.getPrototypeOf(probe) as FileHandle;
+    const sync = proto.sync;
+    let failed = 0;
+    // Every directory fsync fails once the raised limits are renamed in: the limits save, and the state write that records its error in the audit log.
+    const failDirSync = jest.spyOn(proto, 'sync').mockImplementation(async function (this: FileHandle) {
+      if (!(await this.stat()).isDirectory() || !readFileSync(paths(config).limits, 'utf8').includes('"200"')) return sync.call(this);
+      failed += 1;
+      throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+    });
+    try {
+      await expect(call('order.make', order, false)).rejects.toMatchObject({ code: ERROR.DENIED, data: { reason: 'order_size_exceeded' } });
+      const raised = { ...LIMITS, maxOrderAmount: { CC: '200' }, maxOrderNotional: { USDCx: '50' } };
+      const answered = call('limits.set', { limits: raised }, true);
+      await expect(answered).rejects.toMatchObject({ code: ERROR.INTERNAL, data: { reason: 'applied_not_durable' } });
+      await expect(answered).rejects.toThrow('limits applied, but not confirmed on disk (EIO); set them again; recording this error in the audit log failed (EIO)');
+      expect(failed).toBe(2);
+      failDirSync.mockRestore();
+      expect(await call('limits.get', {}, true)).toMatchObject({ result: { limits: { maxOrderAmount: { CC: '200' } } } });
+      await call('order.make', order, false);
+      expect(api.created).toEqual([expect.objectContaining({ targetTokenAddress: 'CC', targetAmount: '150' })]);
+    } finally {
+      failDirSync.mockRestore();
+      await call('lock', {}, true);
+      await deps.audit.close();
+    }
+  });
+});
+

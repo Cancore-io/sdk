@@ -182,4 +182,80 @@ describe('audit log', () => {
     expect((await log.append(entry(0))).seq).toBe(10_000);
     expect(Date.now() - t0).toBeLessThan(5000);
   });
+
+  describe('BUG-1945 a failed append leaves the chain intact', () => {
+    const fileHandleProto = async () => {
+      const fh = await fs.promises.open(file, 'a');
+      await fh.close();
+      return Object.getPrototypeOf(fh) as fs.promises.FileHandle;
+    };
+    const enospc = () => Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    afterEach(() => jest.restoreAllMocks());
+
+    test('a failed fsync is rolled back and the retry keeps the same seq', async () => {
+      await seed(2);
+      const before = fs.statSync(file).size;
+      const log = await openAuditLog(file);
+      const sync = jest.spyOn(await fileHandleProto(), 'sync').mockRejectedValueOnce(enospc());
+      await expect(log.append(entry(2))).rejects.toThrow(/ENOSPC/);
+      expect(fs.statSync(file).size).toBe(before);
+      expect(sync).toHaveBeenCalledTimes(2); // the failed fsync, then the one that makes the cut durable
+      expect((await log.append(entry(2))).seq).toBe(2);
+      expect(await log.verify()).toEqual({ ok: true, entries: 3 });
+      expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 3 });
+    });
+
+    test('a write that fails after a partial line is cut back', async () => {
+      await seed(1);
+      const before = fs.statSync(file).size;
+      const log = await openAuditLog(file);
+      const proto = await fileHandleProto();
+      const write = proto.write as (this: fs.promises.FileHandle, b: Buffer) => Promise<{ bytesWritten: number }>;
+      jest.spyOn(proto, 'write').mockImplementationOnce(async function (this: fs.promises.FileHandle, data: Buffer | string) {
+        await write.call(this, Buffer.from(data).subarray(0, 10));
+        throw enospc();
+      } as never);
+      await expect(log.append(entry(1))).rejects.toThrow(/ENOSPC/);
+      expect(fs.statSync(file).size).toBe(before);
+      expect((await log.append(entry(1))).seq).toBe(1);
+      expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 2 });
+    });
+
+    test('a short write is completed, not left torn', async () => {
+      const log = await openAuditLog(file);
+      const proto = await fileHandleProto();
+      const write = proto.write as (this: fs.promises.FileHandle, b: Buffer) => Promise<{ bytesWritten: number }>;
+      jest.spyOn(proto, 'write').mockImplementationOnce(async function (this: fs.promises.FileHandle, data: Buffer | string) {
+        return write.call(this, Buffer.from(data).subarray(0, 7));
+      } as never);
+      await log.append(entry(0));
+      await log.append(entry(1));
+      expect(lines()).toHaveLength(2);
+      expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 2 });
+    });
+
+    test('when the rollback fails too, further appends are refused until the log is reopened', async () => {
+      await seed(1);
+      const log = await openAuditLog(file);
+      const proto = await fileHandleProto();
+      jest.spyOn(proto, 'sync').mockRejectedValueOnce(enospc());
+      jest.spyOn(proto, 'truncate').mockRejectedValueOnce(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' }));
+      await expect(log.append(entry(1))).rejects.toThrow(/append failed \(Error: ENOSPC.*could not be rolled back/);
+      await expect(log.append(entry(2))).rejects.toThrow(/restart the daemon/);
+      expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 2 });
+      const reopened = await openAuditLog(file);
+      expect((await reopened.append(entry(2))).seq).toBe(2);
+      expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 3 });
+    });
+
+    test('a write that makes no progress fails and is rolled back instead of spinning', async () => {
+      await seed(1);
+      const before = fs.statSync(file).size;
+      const log = await openAuditLog(file);
+      jest.spyOn(await fileHandleProto(), 'write').mockResolvedValueOnce({ bytesWritten: 0, buffer: Buffer.alloc(0) } as never);
+      await expect(log.append(entry(1))).rejects.toThrow(/no progress/);
+      expect(fs.statSync(file).size).toBe(before);
+      expect((await log.append(entry(1))).seq).toBe(1);
+    });
+  });
 });

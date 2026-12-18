@@ -1,4 +1,8 @@
-import { promises as fs, writeFileSync, renameSync } from 'fs';
+import { constants } from 'fs';
+import { open } from 'fs/promises';
+import { ReplacedNotDurableError, writeFileAtomic } from './atomic-write';
+import { errorCode, RpcFault } from './ipc/server';
+import { ERROR } from './protocol/index';
 import { z } from 'zod';
 import { dec } from './decimal';
 import type { Limits } from './types';
@@ -45,15 +49,32 @@ export function emptyLimits(): Limits {
  * The daemon only reads this file.
  */
 export async function loadLimits(path: string): Promise<Limits> {
-  const st = await fs.stat(path);
-  if (!st.isFile()) throw new Error(`${path}: not a regular file`);
-  const uid = process.getuid?.();
-  if (st.uid !== 0 && st.uid !== uid) throw new Error(`${path}: owned by uid ${st.uid}, expected root or ${uid}`);
-  if (st.mode & 0o022) throw new Error(`${path}: writable by group or others (mode ${(st.mode & 0o777).toString(8)})`);
-  return parseLimits(JSON.parse(await fs.readFile(path, 'utf8')));
+  // One descriptor for the checks and the read, and no symlink: the file vetted is the file parsed.
+  // O_NONBLOCK so a FIFO put in its place is refused below instead of hanging every trade.
+  const fh = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw new Error(`${path}: not a regular file`);
+    const uid = process.getuid?.();
+    if (st.uid !== 0 && st.uid !== uid) throw new Error(`${path}: owned by uid ${st.uid}, expected root or ${uid}`);
+    if (st.mode & 0o022) throw new Error(`${path}: writable by group or others (mode ${(st.mode & 0o777).toString(8)})`);
+    return parseLimits(JSON.parse(await fh.readFile('utf8')));
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * A failed `limits.set` as the owner sees it. Once the rename is done the risk gate already trades on the new
+ * limits, so that failure must not read as "nothing changed": it says they apply and asks for a repeat to make them stick.
+ */
+export function savedLimitsFault(err: unknown): never {
+  if (!(err instanceof ReplacedNotDurableError)) throw err;
+  throw new RpcFault(ERROR.INTERNAL, `limits applied, but not confirmed on disk (${errorCode(err)}); set them again`, { reason: 'applied_not_durable' } as never);
 }
 
 export function fileLimits(path: string) {
+  let queue: Promise<unknown> = Promise.resolve();
   return {
     async load() {
       try {
@@ -64,9 +85,11 @@ export function fileLimits(path: string) {
         throw err;
       }
     },
-    async save(limits: Limits) {
-      writeFileSync(`${path}.tmp`, JSON.stringify(limits, null, 2), { mode: 0o600 });
-      renameSync(`${path}.tmp`, path);
+    save(limits: Limits) {
+      // Saves share one tmp file: run one at a time so two writers never interleave in it.
+      const saved = queue.then(() => writeFileAtomic(path, JSON.stringify(limits, null, 2)));
+      queue = saved.catch(() => undefined);
+      return saved;
     },
   };
 }
