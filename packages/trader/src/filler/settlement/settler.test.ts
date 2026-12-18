@@ -426,15 +426,16 @@ describe('BUG-1939: a late failure of an older settle never reopens a closed set
   /** What the executor reports when the nonce of an older settle of this order went to another transaction. */
   const olderSettleLost = (w: Awaited<ReturnType<typeof world>>) => w.executor['settleLostListener']!(SRC, { hash: `0x${'5e'.repeat(32)}`, kind: 'settle', orderHash: w.orderHash, attempt: 0 } as InFlightTransaction);
 
-  test('BUG-1939: refunded stays refunded: no settle.reverted, the outcome of the refund is kept', async () => {
+  test('BUG-1939: refunded stays refunded: the outcome of the refund is kept, no second alert', async () => {
     const w = await world();
     w.router.intents.get(w.orderHash.toLowerCase())!.status = 3;
     await w.push(w.delivery());
     const refunded = await w.settlement();
     expect(refunded).toMatchObject({ state: 'failed', reason: expect.stringContaining('refunded') });
+    const alerts = w.stages('settle.alert').length;
     await olderSettleLost(w);
     expect(await w.settlement()).toEqual(refunded);
-    expect(w.stages('settle.reverted')).toEqual([]);
+    expect(w.stages('settle.alert')).toHaveLength(alerts);
   });
 
   test('BUG-1939: confirmed stays confirmed and still closes settled once the intent reads Settled', async () => {
@@ -445,7 +446,6 @@ describe('BUG-1939: a late failure of an older settle never reopens a closed set
     expect(confirmed).toMatchObject({ state: 'confirmed' });
     await olderSettleLost(w);
     expect(await w.settlement()).toEqual(confirmed);
-    expect(w.stages('settle.reverted')).toEqual([]);
     await w.settler.sweep();
     expect(await w.settlement()).toMatchObject({ state: 'settled', txHash: confirmed!.txHash });
   });

@@ -692,7 +692,8 @@ export class Settler {
   /** The nonce of a `settle` of this replica's went to another transaction: it will never be mined; the sweep settles again. */
   private async onLost(chain: EvmChainId, tx: InFlightTransaction): Promise<void> {
     if (!tx.orderHash) return;
-    if (await this.close(tx.orderHash, tx.attempt ?? 0, 'failed', 'its nonce was spent by another transaction')) this.stage('settle.reverted', tx.orderHash, tx.attempt ?? 0, { chain, txHash: tx.hash, lost: true });
+    await this.close(tx.orderHash, tx.attempt ?? 0, 'failed', 'its nonce was spent by another transaction');
+    this.stage('settle.reverted', tx.orderHash, tx.attempt ?? 0, { chain, txHash: tx.hash, lost: true });
   }
 
   // -- store --------------------------------------------------------------------------------

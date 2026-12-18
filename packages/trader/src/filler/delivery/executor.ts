@@ -445,11 +445,11 @@ export class Executor {
     const recorded = await driver.recordOf({ kind: 'fill', orderHash, attempt });
     if (recorded?.owner === instanceId) this.track(driver, recorded);
     if (recorded) return { status: 'tracking', txHash: recorded.transactions.at(-1)!.hash };
-    const unclaimed = existing ? 'unclaimed' : 'none'; // a retry released its claim, the attempt is `pending`: a refusal closes it, or it stays open for good
+    const releaseOnRefusal = existing ? 'unclaimed' : 'none'; // a retry released its claim, the attempt is `pending`: a refusal closes it, or it stays open for good
 
     const validUntilMs = Number(issued.ticket.validUntil) * 1000;
     const guard = () => clock.now() + readers.config.sendGuardSec * 1000 > validUntilMs;
-    if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`, unclaimed);
+    if (guard()) return this.refuse(orderHash, attempt, 'send-guard', `less than sendGuard (${readers.config.sendGuardSec} s) left to validUntil`, releaseOnRefusal);
     const notYetValid = await awaitValidFrom({
       clock,
       driver,
@@ -464,12 +464,12 @@ export class Executor {
 
     const minReceived = BigInt(offer.order.minReceived);
     const amount = await this.amountFor({ orderHash, attempt, chain, order: offer.order, amountOut: BigInt(offer.amountOut) });
-    if (amount < minReceived) return this.refuse(orderHash, attempt, 'below-min-received', `${amount} < minReceived ${minReceived}`, unclaimed);
+    if (amount < minReceived) return this.refuse(orderHash, attempt, 'below-min-received', `${amount} < minReceived ${minReceived}`, releaseOnRefusal);
     const token = tokenOf(String(offer.order.outputAsset));
-    if (!token) return this.refuse(orderHash, attempt, 'not-deliverable', 'the output asset is not an EVM token', unclaimed);
+    if (!token) return this.refuse(orderHash, attempt, 'not-deliverable', 'the output asset is not an EVM token', releaseOnRefusal);
 
     try {
-      if (await readers.router.filled(orderHash)) return this.refuse(orderHash, attempt, 'already-filled', 'the destination router has a fill for this order', unclaimed);
+      if (await readers.router.filled(orderHash)) return this.refuse(orderHash, attempt, 'already-filled', 'the destination router has a fill for this order', releaseOnRefusal);
     } catch (error) {
       return this.retry(driver, orderHash, attempt, validUntilMs, readers, `filled(orderHash) unreadable: ${reasonOf(error)}`);
     }
