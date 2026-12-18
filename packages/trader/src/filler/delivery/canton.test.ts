@@ -440,4 +440,26 @@ describe('Canton delivery: a replica that lost its claim while signing (BUG-1969
     expect(h.calls).toHaveLength(1);
     expect(h.submits).toHaveLength(0);
   });
+
+  test('TC-SDK-BUG-1969-04: A is stopped after it scheduled its look again → B\'s lease ends, nothing runs, A never claims, signs or submits again', async () => {
+    const h = harness({
+      script: ['commit', 'commit'],
+      beforeSign: async (call) => {
+        if (call !== 1) return;
+        h.clock.advance(60_001);
+        await h.store.withOrder(ORDER_HASH, async (tx) => {
+          const fill = (await tx.getFill(0))!;
+          await tx.putFill({ ...fill, owner: 'replica-2', leaseUntilMs: h.clock.now() + 60_000 });
+        });
+      },
+    });
+    const a = h.make('replica-1');
+    await h.seed(h.ticket);
+    await expect(h.run(a)).resolves.toMatchObject({ status: 'tracking', detail: expect.stringContaining('took the delivery over') });
+    a.stop();
+    await h.advance(120_000);
+    expect(h.calls).toHaveLength(1);
+    expect(h.submits).toHaveLength(0);
+    await expect(h.fill()).resolves.toMatchObject({ state: 'pending', owner: 'replica-2' });
+  });
 });

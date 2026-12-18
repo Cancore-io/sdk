@@ -191,7 +191,12 @@ export class CantonDelivery {
   /** Nothing was submitted; a pending claim held elsewhere is looked at again once its lease ends. */
   private async claimLost(fill: FillRecord | undefined, orderHash: Hex, attempt: number, again: () => void): Promise<DeliveryResult> {
     this.options.logger.warn('delivery: Canton claim taken over while signing; not submitted', { orderHash, attempt, owner: fill?.owner ?? '-', state: fill?.state ?? '-' });
-    if (fill?.state === 'pending' && !this.stopped) this.options.clock.schedule(Math.max((fill.leaseUntilMs ?? 0) - (await this.options.store.now()), 0) + 1, again);
+    if (fill?.state === 'pending') {
+      const wake = () => {
+        if (!this.stopped) again();
+      };
+      this.options.clock.schedule(Math.max((fill.leaseUntilMs ?? 0) - (await this.options.store.now()), 0) + 1, wake);
+    }
     return { status: 'tracking', detail: 'another replica took the delivery over' };
   }
 
