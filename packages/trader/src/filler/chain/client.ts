@@ -225,8 +225,8 @@ export class ChainClient {
   /**
    * `request`, where an answer `has` refuses (a `null` block) counts as this
    * endpoint lacking the block: the next endpoint is asked. When every
-   * endpoint failed and each failure was a missing block, the error is
-   * `unavailable` with `blockMissing`.
+   * endpoint on this chain failed and each failure was a missing block, the
+   * error is `unavailable` with `blockMissing`.
    */
   private ask<T>(method: string, params: readonly unknown[], has?: (result: T) => boolean): Promise<T> {
     return this.onEndpoint(method, async (rpc) => {
@@ -239,7 +239,7 @@ export class ChainClient {
   private async onEndpoint<T>(method: string, read: (rpc: EvmRpc) => Promise<T | typeof NO_BLOCK>): Promise<T> {
     const ordered = [...this.endpoints.filter((e) => !e.lagging), ...this.endpoints.filter((e) => e.lagging)];
     const errors: string[] = [];
-    const counts = { missing: 0, malformed: 0, unverified: 0 };
+    const counts: FailureCounts = { missing: 0, malformed: 0, unverified: 0 };
     for (const endpoint of ordered) {
       if (!(await this.verified(endpoint, errors))) {
         counts.unverified += 1;
@@ -267,15 +267,12 @@ export class ChainClient {
     this.options.logger.warn('chain: endpoint failed, trying the next', { chain: this.chain, endpoint: label, method, error: describeError(error) });
   }
 
-  /**
-   * Every endpoint failed: `malformed` when each failure was one; a missing
-   * block when each endpoint verified on this chain lacked it (BUG-1937: one
-   * unreachable or wrong-chain spare must not turn off the retry); else `exhausted`.
-   */
+  /** Every endpoint failed: `malformed` or a missing block when each endpoint on this chain failed so, else `exhausted`. */
   private failedOnEvery(method: string, errors: string[], counts: FailureCounts): ChainReadError {
-    if (counts.malformed > 0 && counts.malformed === errors.length) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint answered malformed (${errors.join('; ')})`);
+    const onChain = errors.length - counts.unverified;
+    if (counts.malformed > 0 && counts.malformed === onChain) return new ChainReadError(this.chain, 'malformed', `${method}: every endpoint answered malformed (${errors.join('; ')})`);
     const error = this.exhausted(method, errors);
-    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === errors.length - counts.unverified) {
+    if (error.reason === 'unavailable' && counts.missing > 0 && counts.missing === onChain) {
       return new ChainReadError(this.chain, 'unavailable', `${method}: no endpoint has the block yet (${errors.join('; ')})`, { blockMissing: true });
     }
     return error;

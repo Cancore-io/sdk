@@ -171,6 +171,21 @@ live('CAN-2776: a block the answering node does not have yet, on anvil', () => {
     expect(sleeps).toEqual([]);
   });
 
+  test('BUG-1937-04: the node answers logs that are not a list and the spare endpoint is down: malformed, not unavailable', async () => {
+    const garbled: EvmRpc = {
+      label: 'garbled',
+      request: <T>(req: { method: string; params?: readonly unknown[] }) => (req.method === 'eth_getLogs' ? Promise.resolve('not a list' as T) : anvil.request<T>(req)),
+    };
+    const down = { ...httpRpc('http://127.0.0.1:9'), label: 'down' };
+    const head = BigInt(await anvil.request<string>({ method: 'eth_blockNumber', params: [] }));
+    const error = await client([garbled, down]).logs({ address: HOLDER, topics: [] }, head, head).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: 'malformed' });
+    expect(sleeps).toEqual([]);
+  });
+
   test('BUG-1879-08: a read pinned to a block hash anvil does not know: anvil\'s own answer is taken as a missing block and retried', async () => {
     const unknownHash = `0x${'5a'.repeat(32)}` as Hex;
     const raw = await anvil.request({ method: 'eth_getBalance', params: [HOLDER, { blockHash: unknownHash, requireCanonical: true }] }).then(
