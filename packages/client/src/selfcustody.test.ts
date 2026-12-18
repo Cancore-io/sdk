@@ -1280,6 +1280,27 @@ describe('what the account signs is what it read', () => {
   });
 });
 
+describe('BUG-1921 a DvP step is read against the clock at signing, not when the terms were taken', () => {
+  /** A clock six minutes behind until this account prepares its own allocation, as if the counterparty took that long. */
+  function lateCounterparty(api: ReturnType<typeof venue>) {
+    let lagMs = 6 * 60_000;
+    const fetchImpl: FetchLike = async (url, init) => {
+      if (new URL(url).pathname === '/canton-wallet/htlc/prepare-command' && String(init.body).includes('"dvpAllocateLeg"')) lagMs = 0;
+      return api.fetchImpl(url, init);
+    };
+    return { fetchImpl, now: () => Date.now() - lagMs };
+  }
+
+  test('maker and taker both sign their allocation with the terms taken six minutes earlier, and the trade settles', async () => {
+    const api = venue();
+    const { maker, taker } = await tradingPair(api, [222, 223], lateCounterparty(api), lateCounterparty(api));
+    const [made, taken] = await Promise.all([maker.make('o1'), taker.take('o1')]);
+    expect(made.swap.status).toBe('dvp_settled');
+    expect(taken.swap.status).toBe('dvp_settled');
+    expect(dvpSteps(api)).toEqual(['dvp:dvpCreateProposal:maker', 'dvp:dvpAcceptProposal:taker', 'dvp:dvpAllocateLeg:taker', 'dvp:dvpAllocateLeg:maker']);
+  });
+});
+
 describe('a taker that funded and a maker that did not', () => {
   test('the trade expires and the taker is told the venue released its allocations', async () => {
     const api = venue({ takerFundedThenExpired: 'released' });
@@ -2729,6 +2750,9 @@ function stub(handlers: Record<string, (body: Record<string, unknown>) => unknow
   return { fetchImpl, hits, signed: () => hits.filter((r) => r.startsWith('POST /wallet/operations')) };
 }
 
+/** `hint::<fingerprint>` of the default PHRASE key, the party a stub's `/auth/me` names as this account's. */
+const keysParty = async (hint: string) => `${hint}::${cantonFingerprint((await providerFromMnemonic(PHRASE)).public_key)}`;
+
 const takenOrder = (over: Record<string, unknown> = {}) => ({
   id: 'o1', status: 'accepted', sourceNetwork: 'canton', sourceTokenAddress: 'CBTC', sourceAmount: '0.01',
   targetNetwork: 'canton', targetTokenAddress: 'CC', targetAmount: '5000', initiatorUserId: 'maker',
@@ -2763,7 +2787,7 @@ describe('a 403 that is not a DvP refusal reaches the caller as the API said it 
   test.each(OTHER_403)('%s, at take', async (_what, message, errorCode) => {
     const { api, acct } = await account({
       'GET /orders/o1': () => takenOrder({ status: 'open', opponentUserId: null, opponent: null }),
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-me' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-me') }),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
       'POST /orders/o1/accept': () => refuse(403, message, errorCode),
     });
@@ -2796,7 +2820,7 @@ describe('a 403 that is not a DvP refusal reaches the caller as the API said it 
   ])('the DvP refusal itself is still said in words, %s', async (_how, message, errorCode) => {
     const { acct } = await account({
       'GET /orders/o1': () => takenOrder({ status: 'open', opponentUserId: null, opponent: null }),
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-me' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-me') }),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
       'POST /orders/o1/accept': () => refuse(403, message, errorCode),
       'POST /orders': () => refuse(403, message, errorCode),
@@ -2821,7 +2845,7 @@ describe('refusals that come before anything is signed', () => {
   test('an order another account took', async () => {
     const api = stub({
       'GET /orders/o1': () => takenOrder({ opponentUserId: 'someone-else' }),
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-me' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-me') }),
     });
     const acct = createSelfCustody({ baseUrl, signer: await providerFromMnemonic(PHRASE), fetchImpl: api.fetchImpl, ...fast });
     await expect(acct.take('o1')).rejects.toThrow(/taken by another account/);
@@ -2832,7 +2856,7 @@ describe('refusals that come before anything is signed', () => {
     const api = stub({
       'GET /orders/o1': () => takenOrder(),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
       'GET /htlc/fee-config': () => ({ feeRate: '0', venue: 'venue::1220' }),
       'GET /htlc/timeout-options': () => ({ timeoutHours: [1, 2] }),
     });
@@ -2907,7 +2931,7 @@ describe('the instrument admin is the SDK’s to pin, not the API’s to name', 
     'GET /orders/o1': () => takenOrder(),
     'GET /htlc/timeout-options': () => ({ timeoutHours: [1] }),
     'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: ROGUE }, { id: 'CC', admin: DEV.dso }],
-    'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+    'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
     'GET /htlc/fee-config': () => ({ feeRate: '0', venue: 'venue::1220' }),
     'POST /htlc/proposals': (body) => (proposed.push(body), refuse(400, 'the test stops at the proposal')),
   });
@@ -2935,7 +2959,7 @@ describe('the network decides which admins are trusted', () => {
   const api = (cbtcAdmin: string) => stub({
     'GET /orders/o1': () => takenOrder(),
     'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: cbtcAdmin }, { id: 'CC', admin: DEV.dso }],
-    'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+    'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
   });
   const account = async (url: string, cbtcAdmin = DEV.cbtcRegistrar, over: Partial<SelfCustodyOptions> = {}) =>
     createSelfCustody({ baseUrl: url, signer: await providerFromMnemonic(PHRASE), fetchImpl: api(cbtcAdmin).fetchImpl, ...fast, ...over });
@@ -2969,7 +2993,7 @@ describe('the timeout the maker’s proposal request carries', () => {
       'GET /orders/o1': () => takenOrder(),
       'GET /htlc/timeout-options': () => ({ timeoutHours: offered }),
       'GET /htlc/dvp/instruments': () => [{ id: 'CBTC', admin: DEV.cbtcRegistrar }, { id: 'CC', admin: DEV.dso }],
-      'GET /auth/me': () => ({ id: 'me', partyId: 'party-maker' }),
+      'GET /auth/me': async () => ({ id: 'me', partyId: await keysParty('party-maker') }),
       'GET /htlc/fee-config': () => ({ feeRate: '0', venue: 'venue::1220' }),
       'POST /htlc/proposals': (body) => {
         asked.push(body.timeoutHours);
@@ -3184,6 +3208,61 @@ describe('take: onAccepted marks the trade', () => {
     void taker.take('o1', { deadlineMs: 50, onAccepted: mine } as never).catch(() => undefined);
     await until(() => mine.mock.calls.length > 0);
     expect(mine).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BUG-1924 take: an order cancelled before the take is never marked as this account\'s trade', () => {
+  const create = { sourceNetwork: 'canton', sourceTokenAddress: 'CBTC', sourceTokenName: 'CBTC', sourceAmount: '0.01', targetNetwork: 'canton', targetTokenAddress: 'CC', targetTokenName: 'CC', targetAmount: '5000' };
+
+  test('take() of a cancelled order with no opponent rejects without onAccepted and sends no accept', async () => {
+    const api = venue();
+    const { maker, taker } = await tradingPair(api, [86, 87]);
+    await maker.swap.create(create);
+    Object.assign(api.order, { status: 'cancelled', opponentUserId: null, swapId: null });
+    const mine = jest.fn();
+    await expect(taker.take('o1', { deadlineMs: 1_000, onAccepted: mine } as never)).rejects.toThrow('order o1 is cancelled');
+    expect(mine).not.toHaveBeenCalled();
+    expect(api.takes()).toBe(0);
+  });
+
+  test('serve(): the maker cancels between the daemon\'s look and the take\'s own read; mayBeTrade is false and untake succeeds', async () => {
+    const api = venue();
+    let reads = 0;
+    const fetchImpl: typeof api.fetchImpl = async (url, init) => {
+      // The first read is serve.look (still open); the second is takeOnce's own, after the maker cancelled.
+      if (init.method === 'GET' && new URL(url).pathname === '/orders/o1' && ++reads === 2) {
+        Object.assign(api.order, { status: 'cancelled', opponentUserId: null, swapId: null });
+      }
+      return api.fetchImpl(url, init);
+    };
+    const { maker, taker } = await tradingPair(api, [88, 89], {}, { fetchImpl });
+    await maker.swap.create(create);
+    // Read at the error itself: a later reconcile finds the order cancelled and finishes it, which would hide the state.
+    let seen: { mayBeTrade: boolean; untaken: boolean } | undefined;
+    const handle = taker.serve({ reconcileMs: 3_600_000, onEvent: (e) => {
+      if (e.type === 'error' && e.orderId === 'o1') seen ??= { mayBeTrade: handle.mayBeTrade('o1'), untaken: handle.untake('o1') };
+    } });
+    handle.take('o1');
+    await until(() => seen !== undefined);
+    expect(api.takes()).toBe(0);
+    expect(seen).toEqual({ mayBeTrade: false, untaken: true });
+    await handle.stop();
+  });
+
+  test('an accept made in this call marks the trade even when its answer names no taker', async () => {
+    const api = venue();
+    const fetchImpl: typeof api.fetchImpl = async (url, init) => {
+      const res = await api.fetchImpl(url, init);
+      if (init.method !== 'POST' || new URL(url).pathname !== '/orders/o1/accept') return res;
+      return new Response(JSON.stringify({ ...(await res.json()) as object, opponentUserId: null }), { status: res.status, headers: { 'content-type': 'application/json' } });
+    };
+    const { maker, taker } = await tradingPair(api, [90, 91], {}, { fetchImpl });
+    await maker.swap.create(create);
+    const mine = jest.fn();
+    void taker.take('o1', { deadlineMs: 50, onAccepted: mine } as never).catch(() => undefined);
+    await until(() => mine.mock.calls.length > 0);
+    expect(mine).toHaveBeenCalledTimes(1);
+    expect(api.takes()).toBe(1);
   });
 });
 
@@ -3756,5 +3835,81 @@ describe('submit answered 202 pending (CAN-3679)', () => {
     const error = await acct.execute('tokens.send').catch((e: unknown) => e);
     expect(error).toBeInstanceOf(CeremonyError);
     expect(error).toMatchObject({ stage: 'submit' });
+  });
+});
+
+describe('BUG-1922 a fee split and every DvP step sign only for the party of this account\'s key', () => {
+  const OTHER_KEY = `1220${'cd'.repeat(32)}`;
+  /** The venue, except that once `turn()` is called `/auth/me` names a party of another key under the same hint. */
+  function recordsForeignParty(api: ReturnType<typeof venue>) {
+    let foreign = false;
+    const fetchImpl: FetchLike = async (url, init) => {
+      const answer = await api.fetchImpl(url, init);
+      if (!foreign || init.method !== 'GET' || new URL(url).pathname !== '/auth/me') return answer;
+      const user = await answer.json() as { partyId: string };
+      return json({ ...user, partyId: `${user.partyId.split('::')[0]}::${OTHER_KEY}` });
+    };
+    return { fetchImpl, turn: () => { foreign = true; } };
+  }
+  const isForeign = (error: unknown) => {
+    expect(error).toBeInstanceOf(ForeignPartyError);
+    expect(error).toMatchObject({ when: 'records', partyId: expect.stringMatching(new RegExp(`::${OTHER_KEY}$`)) });
+  };
+
+  test.each([
+    ['read', { sendBytes: 'honest', twoHoldings: true }, undefined],
+    ['blind', { twoHoldings: true }, { allowUnverified: true }],
+  ] as const)('splitForFee (%s) sends nothing to a party that is not the key\'s', async (_, venueOptions, splitOptions) => {
+    const api = venue(venueOptions);
+    const foreign = recordsForeignParty(api);
+    const { taker } = await tradingPair(api, [1922, 1923], {}, { fetchImpl: foreign.fetchImpl });
+    foreign.turn();
+    isForeign(await taker.splitForFee('CC', '24.8756218905', splitOptions).catch((e: unknown) => e));
+    expect(api.asked).not.toContain('tokens.send');
+  });
+
+  test.each([
+    ["the string 'false'", 'false'],
+    ['the number 1', 1],
+  ])('allowUnverified given as %s is not a decision: a send without bytes is not signed', async (_, value) => {
+    const api = venue({ twoHoldings: true });
+    const { taker } = await tradingPair(api, [1924, 1925]);
+    await expect(taker.splitForFee('CC', '24.8756218905', { allowUnverified: value as unknown as boolean }))
+      .rejects.toThrow(/without its transaction bytes, so it cannot be verified/);
+    expect(api.log.filter((e) => e.type === 'tokens.send')).toEqual([]);
+  });
+
+  test('make() records no trade and signs no DvP step for a party that is not the key\'s', async () => {
+    const api = venue();
+    const foreign = recordsForeignParty(api);
+    const { maker, taker } = await tradingPair(api, [1926, 1927], { fetchImpl: foreign.fetchImpl });
+    await taker.swap.accept('o1');
+    foreign.turn();
+    isForeign(await maker.make('o1', { deadlineMs: 3_000 }).catch((e: unknown) => e));
+    expect(api.proposals).toEqual([]);
+    expect(dvpSteps(api)).toEqual([]);
+  });
+
+  test('take() does not take the order for a party that is not the key\'s', async () => {
+    const api = venue();
+    const foreign = recordsForeignParty(api);
+    const { taker } = await tradingPair(api, [1928, 1929], {}, { fetchImpl: foreign.fetchImpl });
+    foreign.turn();
+    isForeign(await taker.take('o1', { deadlineMs: 3_000 }).catch((e: unknown) => e));
+    expect(api.takes()).toBe(0);
+    expect(dvpSteps(api)).toEqual([]);
+  });
+
+  test('withdrawAllocation() is refused before it reads the legs of a party that is not the key\'s', async () => {
+    const api = venue({ takerFundedThenExpired: 'stillLocked' });
+    const foreign = recordsForeignParty(api);
+    const { maker, taker } = await tradingPair(api, [1930, 1931], {}, { fetchImpl: foreign.fetchImpl });
+    await taker.swap.accept('o1');
+    const making = maker.make('o1', { deadlineMs: 3_000 }).catch((e: unknown) => e);
+    expect(await taker.take('o1', { autoSplitForFee: false }).catch((e: unknown) => e)).toMatchObject({ swapId: 's1', withdrawable: true });
+    await making;
+    foreign.turn();
+    isForeign(await taker.withdrawAllocation('s1').catch((e: unknown) => e));
+    expect(api.log.filter((e) => e.type === 'dvp:dvpWithdrawAllocation')).toEqual([]);
   });
 });

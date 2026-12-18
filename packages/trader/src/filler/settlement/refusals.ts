@@ -2,7 +2,7 @@
  * The refusals of a settlement and the checks both settle paths share: `selfSettle`
  * sends, `checkSettle` only answers, and each refuses with the same `SettleError`.
  */
-import { CANCORE_ROUTER_ERRORS, describeRevert, settleAttestationsPayload, type Hex, type OrderJson, type SettleAttestationsPayload } from '@cancore/contracts';
+import { CANCORE_ROUTER_ERRORS, describeRevert, settleAttestationsPayload, settleAttestationsShapeErrors, type Hex, type OrderJson, type SettleAttestationsPayload } from '@cancore/contracts';
 import { INTENT_STATUS } from '../chain';
 import { ChainReadError } from '../chain/client';
 import { GatewayError } from '../errors';
@@ -112,8 +112,9 @@ export function assertNever(value: never): never {
 
 export function payloadFrom(value: object): SettleAttestationsPayload {
   const parsed = settleAttestationsPayload(value);
-  // Valid JSON is not yet a frame: without a proof object and a signature list every later rule throws a TypeError.
-  if (typeof parsed.proof !== 'object' || parsed.proof === null || !Array.isArray(parsed.signatures)) throw new TypeError('no proof or no signatures');
+  // Valid JSON is not yet a frame: without every field in its type and width every later rule, BigInt or digest throws.
+  const malformed = settleAttestationsShapeErrors(parsed);
+  if (malformed.length > 0) throw new TypeError(malformed.slice(0, 3).join('; '));
   return parsed;
 }
 

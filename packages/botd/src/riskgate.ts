@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { INTENT_ORDER_PREFIX, RISK_CLASS, type DenyReason, type Params } from './protocol/index';
-import { dec, mul, SCALE } from './decimal';
+import { dec, makerQuoteAmount, mul, SCALE } from './decimal';
 import type { BotState, Command, Decision, Limits, RiskGate } from './types';
 
 /**
@@ -24,6 +24,10 @@ interface Leg {
   price: bigint;
   quoteAmount?: bigint;
 }
+
+/** A maker order is judged on the 1e-10 quote amount the engine really sends, not the exact product. */
+const makerLeg = (base: string, quote: string, side: 'buy' | 'sell', amount: bigint, price: bigint): Leg =>
+  ({ base, quote, side, amount, price, quoteAmount: makerQuoteAmount(side, amount, price) });
 
 const exactNotional = (leg: Leg) => leg.quoteAmount === undefined ? leg.amount * leg.price : leg.quoteAmount * SCALE;
 const abs = (v: bigint) => (v < 0n ? -v : v);
@@ -162,15 +166,13 @@ function strategyLegs(p: Params<'strategy.start'>, ref: bigint): Leg[] | undefin
     if (lo <= 0n || hi < lo) return undefined;
     // Only the two extremes matter for every price check; the rest are copies at the upper (costliest) price.
     const n = c.data.levels;
-    return Array.from({ length: n }, (_, i) => ({
-      base, quote, side: c.data.side, amount: dec(c.data.amountPerLevel), price: i === 0 ? lo : hi,
-    }));
+    return Array.from({ length: n }, (_, i) => makerLeg(base, quote, c.data.side, dec(c.data.amountPerLevel), i === 0 ? lo : hi));
   }
   const c = dcaConfig.safeParse(p.config);
   if (!c.success || ref <= 0n) return undefined;
   const perDay = Math.min(c.data.maxOrders, Math.ceil(86_400 / c.data.intervalSeconds));
   // shortcut: DCA orders are priced at today's reference; the daemon re-checks each one through `check`.
-  return Array.from({ length: perDay }, () => ({ base, quote, side: c.data.side, amount: dec(c.data.amountPerOrder), price: ref }));
+  return Array.from({ length: perDay }, () => makerLeg(base, quote, c.data.side, dec(c.data.amountPerOrder), ref));
 }
 
 /**
@@ -198,7 +200,7 @@ export const check: RiskGate = (cmd, state, limits, now) => {
   try {
     if (cmd.method === 'order.make') {
       const p = cmd.params as Params<'order.make'>;
-      const legs = checkLegs([{ base: p.base, quote: p.quote, side: p.side, amount: dec(p.amount), price: dec(p.price) }], state, limits, now);
+      const legs = checkLegs([makerLeg(p.base, p.quote, p.side, dec(p.amount), dec(p.price))], state, limits, now);
       if (legs.allow && ordersLastHour(state, now) >= (limits.ordersPerHour ?? DEFAULT_ORDERS_PER_HOUR)) return deny('rate_limited');
       return legs;
     }
