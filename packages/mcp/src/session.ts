@@ -6,6 +6,7 @@ import {
   type OrderProposal,
   type TransferProposal,
 } from './client';
+import { isWebPage } from './browser';
 import { AGENT_SCOPES, awaitGrant, startAuthorization, type DeviceStart, type PollOutcome } from './device';
 import { defaultGrantPath, forgetGrant, loadGrant, saveGrant } from './grant';
 
@@ -215,11 +216,15 @@ export class CancoreSession {
    * origin may reach the owner, or a compromised gateway sends them to a
    * look-alike that asks for the same approval. User info is refused even on
    * the right host — it is how `https://app@evil.example` hides the real one.
+   * A wallet URL without a web scheme has the opaque origin 'null', the same as
+   * every `file:` or `smb:` link (BUG-1931), so it vouches for no link.
    */
   #consentPage(verificationUri: string): string | undefined {
     const { appBaseUrl } = this.#config;
+    const wallet = URL.parse(appBaseUrl);
+    if (!wallet || !isWebPage(wallet)) return undefined;
     const page = URL.parse(verificationUri, appBaseUrl);
-    if (!page || page.origin !== URL.parse(appBaseUrl)?.origin || page.username || page.password) return undefined;
+    if (!page || page.origin !== wallet.origin || page.username || page.password) return undefined;
     return page.href;
   }
 

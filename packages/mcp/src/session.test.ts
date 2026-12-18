@@ -601,4 +601,28 @@ describe('the consent link (BUG-1618)', () => {
     expect((await result).error).toMatch(/is not on app-dev\.cancore\.app/);
     expect(opened).toEqual([]);
   });
+
+  // A host:port without a scheme parses with the opaque origin 'null', the same origin as any file: link.
+  test.each([
+    ['localhost:3000', 'file:///C:/Windows/System32/calc.exe'],
+    ['app-dev.cancore.app:443', 'smb://evil.example/share/payload.exe'],
+    ['localhost:3000', 'ms-msdt:/id'],
+    ['file:///home/owner/wallet', 'file:///home/owner/.ssh/id_ed25519'],
+  ])('BUG-1931 wallet URL %s without a web scheme refuses %s: not opened, not shown, not polled', async (appBaseUrl, verificationUri) => {
+    const { result, opened, calls } = connect(verificationUri, appBaseUrl);
+
+    const out = await result;
+
+    expect(out.error).toMatch(/is not on /);
+    expect(out).not.toHaveProperty('page');
+    expect(opened).toEqual([]);
+    expect(calls.map((c) => new URL(c.url).pathname)).toEqual(['/auth/device/authorize']);
+  });
+
+  test('BUG-1931 a file: link is refused on a web wallet URL too', async () => {
+    const { result, opened } = connect('file:///C:/Windows/System32/calc.exe');
+
+    expect((await result).error).toMatch(/is not on https:\/\/app-dev\.cancore\.app/);
+    expect(opened).toEqual([]);
+  });
 });

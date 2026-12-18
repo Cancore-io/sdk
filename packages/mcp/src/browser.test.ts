@@ -46,3 +46,21 @@ test('a launcher that fails after starting does not crash the server', async () 
   expect(() => child.emit('error', new Error('ENOENT'))).not.toThrow();
   expect(child.unref).toHaveBeenCalled();
 });
+
+// BUG-1931: the launchers run what a file: or OS protocol link names instead of showing a page.
+test.each([
+  'file:///C:/Windows/System32/calc.exe',
+  'smb://evil.example/share/payload.exe',
+  'ms-msdt:/id',
+  'javascript:alert(1)',
+  'localhost:3000/wallet/authorize',
+  'not a url',
+])('BUG-1931 %s never reaches the launcher', async (url) => {
+  await expect(openBrowser(url, 'win32')).resolves.toBe(false);
+
+  expect(spawnMock).not.toHaveBeenCalled();
+});
+
+test('BUG-1931 a plain http page still opens', async () => {
+  await expect(openBrowser('http://localhost:3000/wallet/authorize', 'linux')).resolves.toBe(true);
+});
