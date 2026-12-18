@@ -1,11 +1,7 @@
+import type { Pair } from '@cancore/client/swap';
 import { dec, fmt, SCALE } from '../decimal';
 
-export interface PricedPair {
-  sourceToken: string;
-  targetToken: string;
-  marketRate?: string | null;
-  sourcePriceUsd?: string | null;
-}
+type PricedPair = Pick<Pair, 'sourceToken' | 'targetToken' | 'marketRate' | 'sourcePriceUsd'>;
 
 function positive(text: string | null | undefined): bigint | undefined {
   if (!text) return undefined;
@@ -24,7 +20,8 @@ function keepHighest(prices: Map<string, bigint>, key: string, v: bigint): void 
 // dec() reads at most 20 integer digits: a price past them would throw where the gate and the fill book read it.
 const READABLE_UNITS = 10n ** 20n * SCALE;
 
-const formatted = (prices: Map<string, bigint>) => Object.fromEntries([...prices].map(([k, v]) => [k, fmt(v)]));
+const formatted = (prices: Map<string, bigint>) =>
+  Object.fromEntries([...prices].filter(([, v]) => v < READABLE_UNITS).map(([k, v]) => [k, fmt(v)]));
 
 /** Mid-market rate per `source/target`; a rate with more than 10 decimals is not one the gate can compare exactly: no reference, so no trade. */
 export function referencePricesOf(pairs: readonly PricedPair[]): Record<string, string> {
@@ -56,8 +53,7 @@ export function usdPricesOf(pairs: readonly PricedPair[]): Record<string, string
     const rate = positive(pair.marketRate);
     if (rate === undefined) continue;
     // Conservative for the caps: round up, and of several pairs pricing one token take the highest.
-    const v = (usd * SCALE + rate - 1n) / rate;
-    if (v < READABLE_UNITS) keepHighest(derived, pair.targetToken, v);
+    keepHighest(derived, pair.targetToken, (usd * SCALE + rate - 1n) / rate);
   }
   return { ...formatted(derived), ...formatted(prices) };
 }

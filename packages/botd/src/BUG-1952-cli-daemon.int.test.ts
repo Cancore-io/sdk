@@ -56,7 +56,7 @@ describe('BUG-1952 cancore-bot and cancore-botd as processes', () => {
   it('a config that does not load exits 1 with one line, not an unhandled rejection', async () => {
     const bad = join(dir, 'bad.json');
     writeFileSync(bad, '{', { mode: 0o600 });
-    const { code, stderr } = await run(CLI, ['status', `--config=${bad}`]);
+    const { code, stderr } = await run(CLI, ['status', '--config', bad]);
     expect(code).toBe(1);
     expect(stderr).toMatch(/^cancore-bot: [^\n]*\n$/);
   });

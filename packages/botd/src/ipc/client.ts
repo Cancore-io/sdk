@@ -15,7 +15,7 @@ export class RpcCallError extends Error {
   }
 }
 
-/** One response line, or undefined. Valid JSON is not yet a response: `null`, a number or `error: null` would throw where its fields are read. */
+/** Valid JSON is not yet a response: `null`, a number or `error: null` would throw where its fields are read. */
 function parseResponse(line: string): RpcResponse | undefined {
   let v: unknown;
   try {

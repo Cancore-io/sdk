@@ -302,12 +302,12 @@ describe('BUG-1952 engine reference and USD prices', () => {
     expect((await (await engineOver({ swap: { pairs: async () => [...pairs].reverse() } })).usdPrices()).CC).toBe('0.16');
   });
 
-  it('a derived price past the 20 integer digits the gate reads is no price, and drops no other', async () => {
+  it('a highest derived price past the 20 integer digits the gate reads leaves the token unpriced, not priced lower', async () => {
     const pairs = [
       { id: 'a', sourceToken: 'CC', targetToken: 'X', marketRate: '0.0000000001', sourcePriceUsd: '99999999999' },
       { id: 'b', sourceToken: 'USDCx', targetToken: 'X', marketRate: '1', sourcePriceUsd: '1' },
     ];
     const e = await engineOver({ swap: { pairs: async () => pairs } });
-    expect(await e.usdPrices()).toEqual({ CC: '99999999999', USDCx: '1', X: '1' });
+    expect(await e.usdPrices()).toEqual({ CC: '99999999999', USDCx: '1' });
   });
 });
