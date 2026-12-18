@@ -76,6 +76,12 @@ describe('the encoder', () => {
     for (const bad of ['1200.25000000001', '-1', '1e3', '', '1,5', ' 1']) expect(() => encodeCantonAmount(bad)).toThrow();
   });
 
+  test('BUG-1941: zeros past Numeric 10 are scale, not precision; a non-zero digit there is still refused', () => {
+    expect(encodeCantonAmount('1200.2500000000')).toBe(12_002_500_000_000n);
+    expect(encodeCantonAmount('1200.250000000000')).toBe(12_002_500_000_000n);
+    expect(() => encodeCantonAmount('1200.250000000001')).toThrow(RangeError);
+  });
+
   test('exported from the package root (S4)', () => {
     for (const name of ['encodeCantonDestination', 'cantonNetworkOfDestination', 'encodeCantonOutputAsset', 'encodeCantonRecipient', 'encodeCantonAmount']) {
       expect([name, typeof (pkg as Record<string, unknown>)[name]]).toEqual([name, 'function']);
