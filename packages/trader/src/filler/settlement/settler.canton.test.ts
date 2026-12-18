@@ -268,6 +268,17 @@ describe('CAN-3131: a Canton-source intent gone before settle — refunded only 
   });
 });
 
+describe('BUG-1951: a Canton-source settle already confirmed', () => {
+  test('BUG-1951-06: selfSettle after refundAfter answers with the update id of the confirmed SwapIntent_SettleWithProof, submits nothing', async () => {
+    const w = await world();
+    await w.push(w.delivery());
+    await expect(w.settlement()).resolves.toMatchObject({ state: 'confirmed', updateId: '1220abcd' });
+    w.at(4_201);
+    await expect(w.settler.selfSettle(w.orderHash)).resolves.toBe('1220abcd');
+    expect(w.runs).toHaveLength(1);
+  });
+});
+
 describe('BUG-1681: a Canton-source settle confirmed, order.settled lost', () => {
   test('BUG-1681: the sweep reads the intent closed as settled (INTENT_SETTLED) and closes the settlement, keeping its update id; the order leaves the open orders', async () => {
     const w = await world();

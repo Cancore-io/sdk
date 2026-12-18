@@ -27,7 +27,7 @@ export function l1FeeOf(receipt: Pick<TransactionReceipt, 'raw'>): bigint | unde
  * (a block with no base fee charges none, as `TransactionDriver.marketFees` reads it).
  */
 export async function effectiveGasPriceOf(tx: InFlightTransaction, receipt: TransactionReceipt, readBlock: (at: bigint) => Promise<Record<string, unknown>>): Promise<bigint> {
-  if (receipt.raw.effectiveGasPrice !== undefined) return receipt.effectiveGasPrice;
+  if (receipt.raw.effectiveGasPrice != null) return receipt.effectiveGasPrice;
   const paid = (quantityOf((await readBlock(receipt.blockNumber)).baseFeePerGas) ?? 0n) + tx.maxPriorityFeePerGas;
   return paid < tx.maxFeePerGas ? paid : tx.maxFeePerGas;
 }

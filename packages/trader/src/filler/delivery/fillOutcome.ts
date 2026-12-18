@@ -17,17 +17,18 @@ export function fillRecordOf(chain: EvmChainId, tx: InFlightTransaction, now: nu
   return { orderHash: tx.orderHash!, attempt: tx.attempt!, chain, txRef: tx.hash, amount: amount.toString(), state: 'sent', sentAtMs: tx.sentAtMs, updatedAtMs: now };
 }
 
-/** `Filled.received` of this order in the receipt, when the pinned ABI decodes it. */
-export function receivedOf(receipt: TransactionReceipt, orderHash: Hex): bigint | undefined {
+/** `Filled.received` of this order emitted by `router`, when the pinned ABI decodes it: another contract the fill calls may log the same topic. */
+export function receivedOf(receipt: TransactionReceipt, orderHash: Hex, router: Hex): bigint | undefined {
+  const emitter = router.toLowerCase();
   for (const log of receipt.logs) {
-    if (log.topics[0] !== FILLED_TOPIC) continue;
+    if (log.address !== emitter || log.topics[0] !== FILLED_TOPIC) continue;
     try {
       const args = decodeEventLog(FILLED, { topics: [...log.topics], data: log.data });
       if (String(args.orderHash).toLowerCase() !== orderHash) continue;
       const value = args.received ?? args.amount;
       return typeof value === 'bigint' ? value : undefined;
     } catch {
-      return undefined;
+      continue;
     }
   }
   return undefined;

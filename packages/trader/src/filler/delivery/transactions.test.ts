@@ -8,11 +8,12 @@ import { FeeCeilingError, MIN_FEE_BUMP_PERCENT, REPLACEMENT_FEE_CAP_MULTIPLE, Re
 const GWEI = 1_000_000_000n;
 
 /** A chain whose latest block has `baseFee` and whose node suggests `tip`: all the pricing reads. */
-function driverAt(market: { baseFee?: bigint; tip: bigint }, fees: Partial<FeePolicy> = {}, counts: unknown[][] = []): TransactionDriver {
+function driverAt(market: { baseFee?: bigint | null; tip: bigint; receipt?: Record<string, unknown> }, fees: Partial<FeePolicy> = {}, counts: unknown[][] = []): TransactionDriver {
   const client = {
     async request(method: string, params: unknown[]) {
       if (method === 'eth_getTransactionCount') return counts.push(params) && '0x7';
-      if (method === 'eth_getBlockByNumber') return market.baseFee === undefined ? {} : { baseFeePerGas: `0x${market.baseFee.toString(16)}` };
+      if (method === 'eth_getBlockByNumber') return market.baseFee == null ? { baseFeePerGas: market.baseFee } : { baseFeePerGas: `0x${market.baseFee.toString(16)}` };
+      if (method === 'eth_getTransactionReceipt') return market.receipt;
       if (method === 'eth_maxPriorityFeePerGas') return `0x${market.tip.toString(16)}`;
       if (method === 'eth_estimateGas') return '0x5208';
       throw new Error(`unexpected ${method}`);
@@ -52,6 +53,18 @@ describe('marketFees: 2 × base fee + tip, held to the ceiling', () => {
 
   test('exactly at the ceiling is not capped', async () => {
     await expect(driverAt({ baseFee: 10n * GWEI, tip: GWEI }, { maxFeePerGasWei: 21n * GWEI }).marketFees()).resolves.toEqual(fees(21n * GWEI, GWEI));
+  });
+});
+
+describe('BUG-1951: a JSON null in an optional RPC field reads as the field left out', () => {
+  test('BUG-1951-03: a block with baseFeePerGas null (pre-London, some L2) prices at the tip, as a block without one', async () => {
+    await expect(driverAt({ baseFee: null, tip: 3n * GWEI }).marketFees()).resolves.toEqual(fees(3n * GWEI, 3n * GWEI));
+  });
+
+  test('BUG-1951-04: a receipt with effectiveGasPrice null is read, its price left for the block to give', async () => {
+    const hash: Hex = `0x${'f1'.repeat(32)}`;
+    const receipt = { blockHash: `0x${'b0'.repeat(32)}`, blockNumber: '0x2a', status: '0x1', gasUsed: '0x5208', effectiveGasPrice: null, logs: [] };
+    await expect(driverAt({ tip: GWEI, receipt }).receipt(hash)).resolves.toMatchObject({ hash, status: 1, blockNumber: 42n, effectiveGasPrice: 0n });
   });
 });
 
