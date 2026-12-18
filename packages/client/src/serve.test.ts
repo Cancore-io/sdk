@@ -761,8 +761,9 @@ describe('BUG-1923 stop() covers the poll: nothing is read or signed after it, a
     let stopping: Promise<unknown> | undefined;
     let stopped = false;
     const { acct } = account([], async (id) => settledOf(id));
+    // Two reads (accepted, swap_created) per poll: the third is the first, synchronous step of the timer's poll.
     Object.assign(acct.swap, { listMine: async () => {
-      if (++polls === 2) {
+      if (++polls === 3) {
         stopping = handle.stop().then(() => (stopped = true));
         await reading;
       }
