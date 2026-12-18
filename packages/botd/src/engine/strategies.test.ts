@@ -416,11 +416,11 @@ describe('BUG-1946 a DCA order cancelled because a lock landed during its make',
     const w = world();
     await w.unlock();
     await w.call('strategy.start', grid, false);
-    // One tick places all three levels at one clock; the third make loses its answer.
+    // A tick places one level; three ticks on a still clock stamp all three alike. The third make loses its answer.
     w.crash.atSave = () => {
       if (w.state().openOrders.length === 2) w.crash.make = true;
     };
-    await w.tick();
+    for (let i = 0; i < 3; i++) await w.tick();
     w.crash.atSave = undefined;
     w.crash.make = false;
     expect(strategyOf(w).placed).toHaveLength(3);
