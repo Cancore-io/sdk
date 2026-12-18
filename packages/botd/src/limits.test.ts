@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
 import { promises as fs } from 'fs';
+import type { FileHandle } from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { dec } from './decimal';
@@ -113,6 +114,18 @@ describe('BUG-1945 limits file handling', () => {
   it('loadLimits refuses a FIFO without blocking on it', async () => {
     execFileSync('mkfifo', ['-m', '600', file]);
     await expect(loadLimits(file)).rejects.toThrow(/regular file/);
+  });
+
+  it('save fsyncs the new file and then its directory', async () => {
+    const probe = await fs.open(path.join(dir, 'probe'), 'w');
+    await probe.close();
+    const sync = jest.spyOn(Object.getPrototypeOf(probe) as FileHandle, 'sync');
+    try {
+      await fileLimits(file).save(parseLimits(good));
+      expect(sync).toHaveBeenCalledTimes(2);
+    } finally {
+      sync.mockRestore();
+    }
   });
 
   it('concurrent saves land whole, the last one wins', async () => {

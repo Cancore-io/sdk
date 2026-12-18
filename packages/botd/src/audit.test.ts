@@ -196,9 +196,10 @@ describe('audit log', () => {
       await seed(2);
       const before = fs.statSync(file).size;
       const log = await openAuditLog(file);
-      jest.spyOn(await fileHandleProto(), 'sync').mockRejectedValueOnce(enospc());
+      const sync = jest.spyOn(await fileHandleProto(), 'sync').mockRejectedValueOnce(enospc());
       await expect(log.append(entry(2))).rejects.toThrow(/ENOSPC/);
       expect(fs.statSync(file).size).toBe(before);
+      expect(sync).toHaveBeenCalledTimes(2); // the failed fsync, then the one that makes the cut durable
       expect((await log.append(entry(2))).seq).toBe(2);
       expect(await log.verify()).toEqual({ ok: true, entries: 3 });
       expect(await verifyAuditFile(file)).toEqual({ ok: true, entries: 3 });
