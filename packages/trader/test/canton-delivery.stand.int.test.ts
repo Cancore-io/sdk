@@ -165,10 +165,10 @@ describe('CAN-1867: EVM → Canton on the full intent stand', () => {
   /**
    * The SDK filler's REST: the stand's own, with one fault on `canton.submit` (TC-SDK-1867-INT-03). The request always
    * reaches Cancore; `lost-answers` loses every answer on the way back, `replica-dies` never returns the first one —
-   * the replica that sent it is dead before it could read it. Every `delivery.fill` prepare is recorded by how
-   * filler-gateway answered it: the frame type, or the error code.
+   * the replica that sent it is dead before it could read it. `submit-dropped` (BUG-1710) never lets the request
+   * reach Cancore. Every `delivery.fill` prepare is recorded by how filler-gateway answered it: the frame type, or the error code.
    */
-  type Fault = 'none' | 'lost-answers' | 'replica-dies';
+  type Fault = 'none' | 'lost-answers' | 'replica-dies' | 'submit-dropped';
   const fault: { mode: Fault; submitInFlight: boolean } = { mode: 'none', submitInFlight: false };
   const fillPrepares: string[] = [];
   const answerOf = async (response: Response): Promise<string> => {
@@ -178,6 +178,7 @@ describe('CAN-1867: EVM → Canton on the full intent stand', () => {
   const throughStand: HttpFetch = async (url, request) => {
     const path = new URL(url).pathname;
     const fillPrepare = path === '/v1/filler/canton/prepare' && (JSON.parse(request.body ?? '{}') as { op?: string }).op === 'delivery.fill';
+    if (path === '/v1/filler/canton/submit' && fault.mode === 'submit-dropped') throw new TypeError('fetch failed: the connection to filler-gateway dropped');
     const response = await fetch(url, { method: request.method, headers: { ...request.headers }, ...(request.body !== undefined ? { body: request.body } : {}) });
     if (fillPrepare) fillPrepares.push(await answerOf(response.clone()));
     if (path !== '/v1/filler/canton/submit') return response;
@@ -610,4 +611,34 @@ describe('CAN-1867: EVM → Canton on the full intent stand', () => {
       await filler.start();
     }
   }, 10 * 60_000);
+
+  // One NO_SHOW counts toward the stand filler's ban (3 in 24 h, P-22): this case runs once per stand.
+  test('TC-SDK-BUG-1710-INT-02: every signed delivery submit is dropped before Cancore — the fill ends sent, outcome unknown; trading expires the ticket NO_SHOW and the SDK closes the fill failed: no DeliveryOrder_Fill, the party’s CNRX untouched', async () => {
+    fault.mode = 'submit-dropped';
+    const ledgerFrom = await ledgerEnd(await cantonToken());
+    const cnrxBefore = await free();
+    try {
+      const { orderHash } = await openOrder(0);
+      const fillIn = (state: string) => store.withOrder(orderHash, async (tx) => {
+        for (const t of await tx.listTickets()) {
+          const f = await tx.getFill(t.attempt);
+          if (f?.state === state) return f;
+        }
+        return undefined;
+      });
+      await waitFor('the delivery sent, outcome unknown', () => fillIn('sent'), 8 * 60_000, diagnostics);
+      // Closed by the executor sweep (every nonceLeaseTtlMs, 60 s) once validUntil + CANTON_LATE_COMMIT_MS has passed.
+      const closed = await waitFor('the fill closed failed after ticket.expired', () => fillIn('failed'), 15 * 60_000, diagnostics);
+      expect(closed).toMatchObject({ chain: env('CANTON_CHAIN'), txRef: '', reason: expect.stringContaining('expired: ticket.expired NO_SHOW') });
+      const ticket = await store.withOrder(orderHash, async (tx) => (await tx.listTickets()).find((t) => t.attempt === closed.attempt));
+      expect(ticket).toMatchObject({ state: 'expired', expired: { result: 'NO_SHOW' } });
+      expect(events.events.filter((e) => e.type === 'stage' && e.stage === 'fill.expired' && 'orderHash' in e && e.orderHash === orderHash)).toHaveLength(1);
+      const deliveryOrders = [(ticket?.issued as { deliveryOrderCid?: string } | undefined)?.deliveryOrderCid];
+      const fillsOnLedger = (await exercisedAfter(env('STAND_FILLER_CANTON_PARTY'), ledgerFrom, await cantonToken())).filter((e) => e.choice === 'DeliveryOrder_Fill' && deliveryOrders.includes(e.contractId));
+      expect(fillsOnLedger).toEqual([]);
+      expect(await free()).toBe(cnrxBefore);
+    } finally {
+      fault.mode = 'none';
+    }
+  }, 30 * 60_000);
 });

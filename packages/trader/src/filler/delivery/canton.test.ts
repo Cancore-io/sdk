@@ -24,7 +24,7 @@ import {
 import { CantonRefusal, RegistryTransferRefusal } from '../canton/legs';
 import { CantonSubmitUnknown, type RunHooks } from '../canton/operations';
 import { GatewayError } from '../errors';
-import type { FillRecord, TicketRecord } from '../store';
+import { CANTON_LATE_COMMIT_MS, type FillRecord, type OrderTransaction, type TicketRecord } from '../store';
 import { createRecordingEventSink, createRecordingLogger, createTestFillSigner, FakeClock, InMemoryFillerStore } from '../testing';
 import { FillerChains } from '../chain';
 import type { FillerProtocolClient } from '../protocol/client';
@@ -345,6 +345,127 @@ describe('Canton delivery: a replica that died mid-delivery (CAN-1867, review F-
     await executor.start();
     await flush();
     await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
+    executor.stop();
+  });
+
+  const expiredStages = (h: ReturnType<typeof harness>) => h.events.events.filter((e) => e.type === 'stage' && e.stage === 'fill.expired');
+  const unfilled = (result = 'NO_SHOW') => ({ state: 'failed', txRef: '', reason: expect.stringContaining(`expired: ticket.expired ${result}`) });
+  /** The harness ticket's validUntil is START + 300 s; `expiredBeforeRestart` leaves the clock 60 s past it. */
+  const PAST_LATE_COMMIT = 300_000 + CANTON_LATE_COMMIT_MS - 360_000;
+  const sentUnknown = (): FillRecord => {
+    const { owner: _o, leaseUntilMs: _l, ...rest } = dead(0);
+    return { ...rest, state: 'sent', reason: 'outcome unknown: the submit answer was lost', sentAtMs: START };
+  };
+  const expiredTicket = (h: ReturnType<typeof harness>, result: string): TicketRecord =>
+    ({ ...receipted(h), state: 'expired', expired: { type: 'ticket.expired', orderHash: ORDER_HASH, attempt: 0, result } }) as unknown as TicketRecord;
+
+  test('TC-SDK-BUG-1710-05: ticket.expired NO_SHOW over a signed claim → sent at resume as before; failed once no commit can land, on the next sweep; fill.expired once', async () => {
+    const h = harness({ script: ['commit'] });
+    await h.store.withOrder(ORDER_HASH, (tx) => tx.putFill(dead(START + 360_000)));
+    const { executor } = await expiredBeforeRestart(h);
+    await executor.start();
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject({ state: 'sent', reason: expect.stringContaining('outcome unknown') });
+    h.clock.advance(PAST_LATE_COMMIT - 1);
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject({ state: 'sent' });
+    // The executor sweep runs every nonceLeaseTtlMs (60 s here).
+    h.clock.advance(60_000);
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject({ ...unfilled(), sentAtMs: START - 1_000 });
+    h.clock.advance(120_000);
+    await flush();
+    expect(expiredStages(h)).toEqual([expect.objectContaining({ orderHash: ORDER_HASH, attempt: 0, detail: { chain: 'canton', reason: expect.stringContaining('NO_SHOW') } })]);
+    expect(h.calls).toHaveLength(0);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1710-06: a claim still pending under a long lease is closed failed once no commit can land, not left to the lease; never prepared', async () => {
+    const h = harness({ script: ['commit'] });
+    await h.store.withOrder(ORDER_HASH, (tx) => tx.putFill(dead(START + 3_600_000)));
+    const { executor } = await expiredBeforeRestart(h);
+    h.clock.advance(PAST_LATE_COMMIT);
+    await executor.start();
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject(unfilled());
+    await expect(executor.deliver(ORDER_HASH, 0)).resolves.toMatchObject({ status: 'refused', reason: 'no-receipt' });
+    expect(h.calls).toHaveLength(0);
+    executor.stop();
+  });
+
+  test.each(['NO_SHOW', 'NO_SHOW_UNCONFIRMED', 'EXEMPT'])('TC-SDK-BUG-1710-07: a store whose ticket expired %s with the fill sent, outcome unknown, is closed failed on resume', async (result) => {
+    const h = harness({ script: [] });
+    await h.seed(expiredTicket(h, result));
+    await h.store.withOrder(ORDER_HASH, (tx) => tx.putFill(sentUnknown()));
+    h.clock.advance(300_000 + CANTON_LATE_COMMIT_MS);
+    const { executor } = wired(h);
+    await executor.start();
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject({ ...unfilled(result), sentAtMs: START });
+    expect(expiredStages(h)).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1710-08: left as they are — ticket.expired FILLED, no ticket.expired, a confirmed fill or one sent with its update id, an unsigned claim, an EVM fill, attestations held (verified or not yet checked) or a settlement held, or a resume just before validUntil + CANTON_LATE_COMMIT_MS', async () => {
+    const attested = (tx: OrderTransaction) => tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: true, receivedAtMs: START });
+    // Received, not yet checked (settler `load` keeps it `verified: false` with no reason).
+    const received = (tx: OrderTransaction) => tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: false, receivedAtMs: START });
+    const settling = (tx: OrderTransaction) => tx.putSettlement({ orderHash: ORDER_HASH, attempt: 0, state: 'pending', chain: SOURCE, updatedAtMs: START });
+    const cases: { ticket: (h: ReturnType<typeof harness>) => TicketRecord; fill: FillRecord; at: number; held?: (tx: OrderTransaction) => Promise<void> }[] = [
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: attested },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: received },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS, held: settling },
+      { ticket: (h) => expiredTicket(h, 'FILLED'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => receipted(h), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), state: 'confirmed', txRef: 'upd-1' }, at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), txRef: 'upd-1' }, at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: (({ sentAtMs: _s, ...unsigned }) => unsigned)(dead(START + 10_000)), at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: { ...sentUnknown(), chain: SOURCE }, at: CANTON_LATE_COMMIT_MS },
+      { ticket: (h) => expiredTicket(h, 'NO_SHOW'), fill: sentUnknown(), at: CANTON_LATE_COMMIT_MS - 1 },
+    ];
+    for (const c of cases) {
+      const h = harness({ script: [] });
+      await h.seed(c.ticket(h));
+      await h.store.withOrder(ORDER_HASH, async (tx) => {
+        await tx.putFill(c.fill);
+        await c.held?.(tx);
+      });
+      h.clock.advance(300_000 + c.at);
+      const { executor } = wired(h);
+      await executor.start();
+      await flush();
+      await expect(h.fill()).resolves.toMatchObject({ state: c.fill.state });
+      expect(expiredStages(h)).toHaveLength(0);
+      executor.stop();
+    }
+  });
+
+  test('TC-SDK-BUG-1710-10: a set that failed verification does not hold the fill: closed failed once no commit can land', async () => {
+    const h = harness({ script: [] });
+    await h.seed(expiredTicket(h, 'NO_SHOW'));
+    await h.store.withOrder(ORDER_HASH, async (tx) => {
+      await tx.putFill(sentUnknown());
+      await tx.putAttestations({ orderHash: ORDER_HASH, attempt: 0, channel: 'ws', raw: new Uint8Array([123, 125]), verified: false, reason: 'mismatch: fillRef', receivedAtMs: START });
+    });
+    h.clock.advance(300_000 + CANTON_LATE_COMMIT_MS);
+    const { executor } = wired(h);
+    await executor.start();
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject(unfilled());
+    executor.stop();
+  });
+
+  test('TC-SDK-BUG-1710-09: a fill closed failed still loads for settlement — an attested proof that comes settles it (past no-fill)', async () => {
+    const h = harness({ script: [] });
+    await h.seed(expiredTicket(h, 'NO_SHOW'));
+    await h.store.withOrder(ORDER_HASH, (tx) => tx.putFill(sentUnknown()));
+    h.clock.advance(300_000 + CANTON_LATE_COMMIT_MS);
+    const { executor, settler } = wired(h);
+    await executor.start();
+    await flush();
+    await expect(h.fill()).resolves.toMatchObject(unfilled());
+    // This harness has no source chain to settle on: past `no-fill`, the settlement stops at the delivery key.
+    await expect(settler.selfSettle(ORDER_HASH)).rejects.toMatchObject({ reason: 'no-delivery-key' });
     executor.stop();
   });
 

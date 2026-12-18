@@ -39,6 +39,9 @@
  *   attested `fillRef` of a proof that is otherwise exactly its own —
  *   attestors sign only a committed `DeliveryOrder_Fill` of this order. A
  *   replica takes over another's pending fill once its lease has expired.
+ * - **Expired undelivered** (BUG-1710). After `ticket.expired` NO_SHOW, NO_SHOW_UNCONFIRMED
+ *   or EXEMPT, a signed claim or an unknown outcome is closed `failed` once no commit can
+ *   land (`closeUnfilled`), by the executor's resume and sweep (`closeExpired`).
  */
 import { type Hex, type TicketIssuedCanton } from '@cancore/contracts';
 import { keccak_256 } from '@noble/hashes/sha3.js';
@@ -48,7 +51,7 @@ import { CantonSubmitUnknown, type CantonOperations } from '../canton/operations
 import { GatewayError } from '../errors';
 import type { EventSink, FillerEvent } from '../events';
 import type { Clock, Logger } from '../runtime';
-import type { FillerStore, FillRecord, TicketRecord } from '../store';
+import { closeUnfilled, type FillerStore, type FillRecord, type TicketRecord } from '../store';
 import { chainsOf, identityFor, type TicketKeys } from '../tickets/terms';
 import type { DeliveryResult, FillRefusal } from './executor';
 import { awaitClock, LEDGER_CLOCK_SLACK_MS } from './validFrom';
@@ -282,7 +285,7 @@ export class CantonDelivery {
       const fill = await tx.getFill(attempt);
       if (!fill || fill.state !== 'pending') return;
       if (fill.owner !== instanceId && (fill.leaseUntilMs ?? 0) > (await store.now())) return;
-      // A signed claim never ends failed: it may have committed.
+      // A signed claim never ends failed here: it may have committed (`closeUnfilled` closes one once no commit can land).
       if (state === 'failed' && fill.sentAtMs !== undefined) state = 'sent';
       const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
       await tx.putFill({ ...rest, state, reason, updatedAtMs: await store.now() });
@@ -297,7 +300,28 @@ export class CantonDelivery {
     });
   }
 
-  private stage(stage: 'fill.sent' | 'fill.refused', orderHash: Hex, attempt: number, detail: Readonly<Record<string, string | number | boolean>>): void {
+  /** Every attempt `closeUnfilled` closes now, with its `fill.expired`; an order that cannot be read is tried at the next sweep. */
+  async closeExpired(): Promise<void> {
+    const { store, logger } = this.options;
+    const orders = await store.listOpenOrders().catch((error: unknown) => logger.warn('delivery: no open orders to close', { error: reasonOf(error) }));
+    for (const orderHash of orders ?? []) {
+      try {
+        const closed = await store.withOrder(orderHash, async (tx) => {
+          const out: [number, string][] = [];
+          for (const ticket of await tx.listTickets()) {
+            const reason = await closeUnfilled(tx, ticket, await store.now());
+            if (reason) out.push([ticket.attempt, reason]);
+          }
+          return out;
+        });
+        for (const [attempt, reason] of closed) this.stage('fill.expired', orderHash, attempt, { chain: 'canton', reason });
+      } catch (error) {
+        logger.warn('delivery: closing an expired Canton fill failed', { orderHash, error: reasonOf(error) });
+      }
+    }
+  }
+
+  private stage(stage: 'fill.sent' | 'fill.refused' | 'fill.expired', orderHash: Hex, attempt: number, detail: Readonly<Record<string, string | number | boolean>>): void {
     this.emit({ type: 'stage', stage, atMs: this.options.clock.now(), orderHash, attempt, detail });
   }
 
