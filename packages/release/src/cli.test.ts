@@ -525,14 +525,18 @@ describe('BUG-1935 release fails closed when git fails', () => {
     expect(r.originTags()).toEqual(['v1.4.2']);
   });
 
-  it('git log killed for overflowing its buffer: exit 1 naming ENOBUFS, no tag', async () => {
+  it('git log overflowing its buffer with exit status 0: exit 1 naming ENOBUFS, no tag, nothing in $GITHUB_OUTPUT', async () => {
     const r = seeded('v1.4.2');
     r.commit('feat(api)!: drop the v1 order endpoint');
-    const enobufs = { stdout: 'fix: the newest commit only\0', stderr: '', status: null, signal: 'SIGTERM' as const, error: new Error('spawnSync git ENOBUFS') };
-    const out = await runWithFailingGit(r, 'log', ['version', '--channel', 'prod', '--cut'], {}, enobufs);
+    const file = join(r.work, '..', 'github-output');
+    writeFileSync(file, '');
+    const enobufs = { stdout: 'fix: the newest commit only\0', stderr: '', status: 0, signal: null, error: new Error('spawnSync git ENOBUFS') };
+    const out = await runWithFailingGit(r, 'log', ['version', '--channel', 'prod', '--cut'], { GITHUB_OUTPUT: file }, enobufs);
     expect(out.code).toBe(1);
     expect(out.stderr).toMatch(/git log .*failed, nothing released: spawnSync git ENOBUFS/);
+    expect(r.tags()).toEqual(['v1.4.2']);
     expect(r.originTags()).toEqual(['v1.4.2']);
+    expect(readFileSync(file, 'utf8')).toBe('');
   });
 
   it.each(['dev', 'stage'])('git rev-list fails on %s: exit 1, no prerelease version printed or written', async (channel) => {

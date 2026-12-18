@@ -49,6 +49,7 @@ const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 const gitAt = (cwd: string): Git => (...args) => {
   const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER });
   const err = [r.error?.message, (r.stderr ?? '').trim()].filter(Boolean).join(': ');
+  // spawnSync can report ENOBUFS with status 0 when git exits before the kill lands.
   return { ok: r.status === 0 && !r.error, out: (r.stdout ?? '').replace(/\r?\n$/, ''), err };
 };
 
