@@ -41,6 +41,7 @@ import {
 } from '@canton-network/core-ledger-proto';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
+import { isNodeId } from './transaction';
 
 /** `HashPurpose.PreparedSubmission` = 48, as int32BE. */
 const PREPARED_TRANSACTION_PURPOSE = Uint8Array.of(0, 0, 0, 48);
@@ -53,7 +54,6 @@ const LF_VERSION = '2.1';
 const MAX_NODES = 10_000;
 const MAX_NODE_DEPTH = 100;
 const MAX_VALUE_DEPTH = 101;
-const MAX_NODE_ID = 2 ** 31 - 1;
 /** Daml's time range, 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999Z, in microseconds and in days. */
 const TIMESTAMP_MIN = -62_135_596_800_000_000n;
 const TIMESTAMP_MAX = 253_402_300_799_999_999n;
@@ -330,7 +330,7 @@ function transactionHash(t: DamlTransaction | undefined): Uint8Array {
   checkLfVersion(t.version, 'transaction');
   if (t.roots.length === 0) throw new TypeError('the transaction has no roots');
   if (t.nodes.length > MAX_NODES) throw new TypeError(`the transaction has ${t.nodes.length} nodes, more than ${MAX_NODES}`);
-  const odd = t.nodes.find((n) => !/^(0|[1-9][0-9]{0,9})$/.test(n.nodeId) || Number(n.nodeId) > MAX_NODE_ID);
+  const odd = t.nodes.find((n) => !isNodeId(n.nodeId));
   if (odd) throw new TypeError(`${JSON.stringify(odd.nodeId.slice(0, 20))} is not a node id`);
   const nodes = new Map(t.nodes.map((n) => [n.nodeId, n] as const));
   if (nodes.size !== t.nodes.length) throw new TypeError('a node id appears twice');

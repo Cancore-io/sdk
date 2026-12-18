@@ -145,7 +145,7 @@ export function subtree(tx: CantonTransaction, rootId: string): TransactionNode[
   const stack = [rootId];
   while (stack.length > 0) {
     const id = stack.pop() as string;
-    const node = tx.nodes[id];
+    const node = Object.hasOwn(tx.nodes, id) ? tx.nodes[id] : undefined;
     if (!node) return refuse(`node ${id} is not in the transaction`);
     out.push(node);
     if (node.kind === 'exercise' || node.kind === 'rollback') stack.push(...node.children);

@@ -91,6 +91,21 @@ describe('registry.accept', () => {
   ])('%s: refused', (_name, run, detail) => refused(run, detail));
 });
 
+describe('BUG-1936: a node id named after an Object.prototype key is a missing node, refused as a CantonRefusal', () => {
+  const summary = { fillerId: 'cancore-dev-1', party: ME, operator: OPERATOR, proposalCid: 'aa'.repeat(34) };
+  const prepared = { summary } as unknown as PreparedOf<'registry.accept'>;
+  const check = checkRegistryAccept({ fillerId: 'cancore-dev-1', publicKey: KEY });
+  const accept = (children: string[]): TransactionNode => ({
+    nodeId: '0', kind: 'exercise', contractId: summary.proposalCid, packageName: 'cancore-intent', templateId: `${PKG}:Intent.FillerRegistry:FillerRegistryEntryProposal`,
+    choice: 'FillerRegistryEntryProposal_Accept', chosenValue: v.record({}), actingParties: [ME], signatories: [OPERATOR], stakeholders: [OPERATOR, ME], consuming: true, children,
+  });
+  const PROTOTYPE_KEYS = ['toString', '__proto__', 'constructor', 'valueOf'];
+
+  test.each(PROTOTYPE_KEYS)('a root %s', (id) => refused(() => check(prepared, [{ ...tx([accept([])]), roots: [id] }]), /the root is not an exercise/));
+
+  test.each(PROTOTYPE_KEYS)('a child %s', (id) => refused(() => check(prepared, [tx([accept([id])])]), new RegExp(`node ${id} is not in the transaction`)));
+});
+
 describe('holdings.transfer', () => {
   const params = { asset: { admin: 'registrar::1220aa', id: 'CNRX' }, amount: '25', toParty: RECEIVER };
   const executeBefore = String(NOW / 1000 + 600);

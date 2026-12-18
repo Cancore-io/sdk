@@ -227,7 +227,7 @@ export function checkIntentTransaction(tx: CantonTransaction, policy: IntentSign
     const id = pending.pop() as string;
     if (seen.has(id)) refuse(`node ${id} is reached twice`);
     seen.add(id);
-    const child = tx.nodes[id];
+    const child = Object.hasOwn(tx.nodes, id) ? tx.nodes[id] : undefined;
     if (!child) refuse(`node ${id} is not in the transaction`);
     pending.push(...childrenToCheck(child, policy, reach));
   }
