@@ -7,7 +7,7 @@ export const ENDED = new Set(['cancelled', 'refunded', 'delivery_failed']);
 /** An intent younger than this may still be in flight: no lookup can tell it was never made. */
 const INTENT_SETTLE_MS = 60_000;
 /** How long a booked fill's order id is kept, so a repeated settle books nothing. */
-export const KEEP_MS = 86_400_000;
+const KEEP_MS = 86_400_000;
 /** How often an order on the book is looked up while it lasts; a failed lookup backs off up to LOOKUP_BACKOFF_MAX_MS. */
 const BOOK_POLL_MS = 30_000;
 /** A held settle for an order not on the book is judged after this long whatever the intents say: fail-safe. */
