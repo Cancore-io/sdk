@@ -5,6 +5,7 @@ import { dirname } from 'path';
 /**
  * Replaces `path` with `data` (mode 0600) through `${path}.tmp` and a rename, fsyncing the file
  * and then the directory: a power loss leaves the old or the new contents, never a torn or empty file.
+ * Callers serialize writes to one path: they share the tmp name.
  */
 export async function writeFileAtomic(path: string, data: string): Promise<void> {
   const tmp = `${path}.tmp`;

@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { ed25519 } from '@noble/curves/ed25519.js';
@@ -1134,5 +1134,38 @@ describe('cancore-botd end to end: shutdown (BUG-1930)', () => {
     await expect(owner.call('unlock', { passphrase: 'bot-pass-2026' })).rejects.toThrow();
     await expect(connect(config.ownerSocket)).rejects.toThrow();
     expect(readState(config).locked).toBe(true);
+  });
+});
+
+describe('cancore-botd end to end: the limits file is written and read only as itself (BUG-1945)', () => {
+  let dir: string;
+  let config: BotConfig;
+  beforeAll(async () => ({ dir, config } = await botDir('botd-e2e-1945-', LIMITS)));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('BUG-1945: limits.set goes past a link planted at the tmp path, and a limits.json swapped for a symlink is refused, not traded on', async () => {
+    const api = fakeApi();
+    const { deps, call } = await dispatcherOver(config, api);
+    const limits = paths(config).limits;
+    const elsewhere = join(dir, 'elsewhere.json');
+    try {
+      writeFileSync(elsewhere, 'untouched');
+      symlinkSync(elsewhere, `${limits}.tmp`);
+      await call('limits.set', { limits: { ...LIMITS, maxOpenOrders: 7 } }, true);
+      expect(readFileSync(elsewhere, 'utf8')).toBe('untouched');
+      expect(statSync(limits).mode & 0o777).toBe(0o600);
+      expect(await call('limits.get', {}, true)).toMatchObject({ result: { limits: { maxOpenOrders: 7 } } });
+
+      // Caps that would let a 500 CC order through: the real ones stop it at 100 CC and 20 USDCx.
+      writeFileSync(elsewhere, JSON.stringify({ ...LIMITS, maxOrderAmount: { CC: '1000000' }, maxOrderNotional: { USDCx: '1000000' } }), { mode: 0o600 });
+      rmSync(limits);
+      symlinkSync(elsewhere, limits);
+      await expect(call('limits.get', {}, true)).rejects.toMatchObject({ code: 'ELOOP' });
+      await expect(call('order.make', { base: 'CC', quote: 'USDCx', side: 'buy', amount: '500', price: '0.15' }, false)).rejects.toMatchObject({ code: 'ELOOP' });
+      expect(api.created).toEqual([]);
+    } finally {
+      await call('lock', {}, true);
+      await deps.audit.close();
+    }
   });
 });
