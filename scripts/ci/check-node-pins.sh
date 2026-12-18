@@ -37,7 +37,7 @@ for f in "${files[@]}"; do
     if printf '%s\n' "$line" | grep -qE '^[[:space:]]*node-version:'; then
       report "$f:$hit (setup-node must use node-version-file: .nvmrc)"
     fi
-  done < <(grep -nE 'node:[0-9a-z]|^FROM[[:space:]]+node([[:space:]]|$)|image:[[:space:]]*node[[:space:]]*$|"node": *"|"@types/node"|^[[:space:]]*node-version:|^[[:space:]]*node *=|^nodejs |NODE_VERSION=[0-9]' -- "$f" || true)
+  done < <(grep -nE 'node:[0-9a-z]|^[[:space:]]*FROM[[:space:]]+node([[:space:]]|$)|image:[[:space:]]*node[[:space:]]*$|"node": *"|"@types/node"|^[[:space:]]*node-version:|^[[:space:]]*node *=|^nodejs |NODE_VERSION=[0-9]' -- "$f" || true)
 done
 # Self-hosted runners lack libatomic.so.1, which the Node 26 binary needs: a job there
 # gets Node through ./.github/actions/setup-node26, never actions/setup-node directly.
@@ -52,9 +52,11 @@ while IFS= read -r hit; do report "$hit (self-hosted job: use ./.github/actions/
       injobs && /^[^ #]/ { flush(); injobs = 0 }
       !injobs || /^[[:space:]]*(#|$)/ { next }
       jind < 0 { jind = indent($0) }
-      indent($0) == jind && /^ *("[^"]+"|[A-Za-z0-9_-]+):[[:space:]]*(#.*)?$/ { flush(); job = $1; hosted = 0; boxed = 0; next }
-      indent($0) == jind + 2 && /^ *runs-on:/ { if ($0 ~ /(ubuntu|macos|windows)-/ && $0 !~ /cancore|self-hosted/) hosted = 1 }
-      indent($0) == jind + 2 && /^ *container:/ { boxed = 1 }
+      indent($0) == jind && /^ *("[^"]+"|[A-Za-z0-9_-]+):[[:space:]]*(#.*)?$/ { flush(); job = $1; hosted = 0; boxed = 0; pind = -1; next }
+      job != "" && pind < 0 { pind = indent($0) }
+      # An expression runner may resolve to a self-hosted label even when its fallback names a hosted image (BUG-1949).
+      indent($0) == pind && /^ *runs-on:/ { if ($0 ~ /(ubuntu|macos|windows)-/ && $0 !~ /cancore|self-hosted|[$][{][{]/) hosted = 1 }
+      indent($0) == pind && /^ *container:/ { boxed = 1 }
       /uses:[[:space:]]*actions\/setup-node@/ && !/# node-pin: ignore/ { hits[++n] = f ":" NR ":" $0 }
       END { flush() }' "$f"
   done)

@@ -400,3 +400,23 @@ describe('CAN-2934 quality gates (@happy, @negative, @edge)', () => {
     }
   });
 });
+
+describe('BUG-1949 coverage ratchet holds every floored package', () => {
+  const floors = { global: { lines: 90 }, files: { 'packages/client': 98, 'packages/trader': 93, 'packages/new': 0 } };
+
+  test('a partial run that measured one package fails on each floored package it skipped', () => {
+    const partial = { global: { lines: 99, branches: 90 }, files: { 'packages/client': { lines: 99, branches: 90 } } };
+    const verdict = evaluateCoverageRatchet(partial, floors);
+    expect(verdict.kind).toBe('fail');
+    if (verdict.kind === 'fail') expect(verdict.regressions).toEqual([{ key: 'packages/trader', current: 0, allowed: 93 }]);
+    expect(formatVerdictSummary(verdict)).toMatch(/REGRESSED packages\/trader: 0% < floor 93%/);
+  });
+
+  test('a run that measured every floored package above its floor passes', () => {
+    const full = {
+      global: { lines: 99, branches: 90 },
+      files: { 'packages/client': { lines: 99, branches: 90 }, 'packages/trader': { lines: 95, branches: 90 } },
+    };
+    expect(evaluateCoverageRatchet(full, floors).kind).toBe('pass');
+  });
+});

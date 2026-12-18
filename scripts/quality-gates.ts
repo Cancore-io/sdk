@@ -198,9 +198,10 @@ export function evaluateCoverageRatchet(
   if (summary.global.lines < floors.global.lines) {
     regressions.push({ key: 'global.lines', current: summary.global.lines, allowed: floors.global.lines });
   }
-  for (const [key, metric] of Object.entries(summary.files)) {
+  for (const key of new Set([...Object.keys(summary.files), ...Object.keys(floors.files)])) {
     const allowed = floors.files[key] ?? defFloor;
-    if (metric.lines < allowed) regressions.push({ key, current: metric.lines, allowed });
+    const current = summary.files[key]?.lines ?? 0;
+    if (current < allowed) regressions.push({ key, current, allowed });
   }
   if (regressions.length === 0) return { kind: 'pass', gate: 'coverage' };
   const failures = regressions.map((r) => `REGRESSED ${r.key}: ${r.current}% < floor ${r.allowed}%`);
