@@ -382,7 +382,8 @@ export class Settler {
     if (!s) throw new SettleError('no-fill', 'no confirmed fill of this filler for the order');
     const attempt = s.fill.attempt;
     const settled = s.settlement;
-    if (settled?.txHash && (settled.state === 'sent' || settled.state === 'confirmed')) return settled.txHash;
+    const settledRef = settled?.txHash ?? settled?.updateId;
+    if (settledRef && (settled?.state === 'sent' || settled?.state === 'confirmed')) return settledRef as Hex;
     if (isTerminal(settled) && settled?.state === 'failed' && s.payload && isCantonUnknown(s.ticket, s.fill)) await this.proveRefunded(s);
     refuseClosed(settled);
 

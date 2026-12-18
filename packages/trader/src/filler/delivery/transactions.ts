@@ -315,7 +315,7 @@ export class TransactionDriver {
   /** Market fees now: tip from `eth_maxPriorityFeePerGas`, `maxFeePerGas` = 2 × base fee + tip, capped. */
   async marketFees(): Promise<Fees> {
     const block = (await this.options.client.request<Record<string, unknown> | null>('eth_getBlockByNumber', ['latest', false])) ?? {};
-    const baseFee = block.baseFeePerGas === undefined ? 0n : this.num(block.baseFeePerGas, 'baseFeePerGas');
+    const baseFee = block.baseFeePerGas == null ? 0n : this.num(block.baseFeePerGas, 'baseFeePerGas');
     const tip = this.num(await this.options.client.request('eth_maxPriorityFeePerGas', []), 'eth_maxPriorityFeePerGas');
     const fees = { maxFeePerGas: 2n * baseFee + tip, maxPriorityFeePerGas: tip };
     const ceiling = this.options.fees.maxFeePerGasWei;
@@ -455,7 +455,7 @@ export class TransactionDriver {
         blockNumber: quantity(raw.blockNumber, 'blockNumber'),
         blockHash: blockHash.toLowerCase() as Hex,
         gasUsed: quantity(raw.gasUsed, 'gasUsed'),
-        effectiveGasPrice: raw.effectiveGasPrice === undefined ? 0n : quantity(raw.effectiveGasPrice, 'effectiveGasPrice'),
+        effectiveGasPrice: raw.effectiveGasPrice == null ? 0n : quantity(raw.effectiveGasPrice, 'effectiveGasPrice'),
         logs: logs.map((l) => ({ address: String(l.address).toLowerCase() as Hex, topics: (l.topics as Hex[]).map((t) => t.toLowerCase() as Hex), data: String(l.data) as Hex })),
         raw,
       };

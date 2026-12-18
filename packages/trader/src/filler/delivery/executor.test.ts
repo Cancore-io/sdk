@@ -709,7 +709,7 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
     return tx;
   }
 
-  test('base fee ×10: a settle keeps rising past 3× its first fee, up to maxFeePerGasWei, and lands before refundAfter', async () => {
+  test('BUG-1951-07: base fee ×10: a settle keeps rising past 3× its first fee, up to maxFeePerGasWei, and lands before refundAfter; tx.replaced names its order and attempt', async () => {
     const w = await world({ chain: { maxFeePerGasWei: 50_000_000_000n } });
     const refundAfter = w.nowS + 7_200n;
     w.dst.router(DST_ROUTER).openIntent(w.orderHash, { refundAfter, openedAt: w.nowS - 60n });
@@ -721,6 +721,7 @@ describe('Executor — replacement caps (F-3, R-14, CAN-2299)', () => {
 
     const [replaced] = w.stages('tx.replaced');
     expect(replaced!.detail).toMatchObject({ kind: 'settle', from: sent.hash });
+    expect(replaced).toMatchObject({ orderHash: w.orderHash, attempt: 0 });
     expect(BigInt(replaced!.detail!.maxFeePerGas as string)).toBeGreaterThan(sent.maxFeePerGas * REPLACEMENT_FEE_CAP_MULTIPLE);
     expect(BigInt(replaced!.detail!.maxFeePerGas as string)).toBeLessThanOrEqual(50_000_000_000n);
     expect(w.stages('tx.capped')).toHaveLength(0);

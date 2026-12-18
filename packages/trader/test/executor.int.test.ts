@@ -206,7 +206,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     await rpc.request({ method: 'evm_setAutomine', params: [true] });
   });
 
-  test('fill from the delivery key the ticket names; confirmed 2 deep, with the header and receipt kept', async () => {
+  test('BUG-1951-INT-01: fill from the delivery key the ticket names; confirmed 2 deep, with the header and receipt kept and received read from the Filled the real router logged', async () => {
     const s = await scenario();
     await s.executor.start();
     expect(await s.executor.deliver(s.orderHash, 0)).toMatchObject({ status: 'sent' });
@@ -214,6 +214,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
     await mine(2);
     const fill = await s.state('confirmed');
     expect(fill.inclusion?.receipt).toMatchObject({ transactionHash: fill.txRef });
+    expect(fill.received).toBe(s.order.minReceived);
     expect(await s.filled()).toBe(true);
     expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
     s.executor.stop();

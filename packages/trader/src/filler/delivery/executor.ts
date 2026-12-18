@@ -752,7 +752,7 @@ export class Executor {
       const header = await t.driver.rawBlock(receipt.blockNumber);
       // A node on another fork answers the same number with another block: that header would not prove this receipt.
       if (String(header.hash).toLowerCase() !== receipt.blockHash.toLowerCase()) throw new ChainReadError(chain, 'unavailable', `block ${receipt.blockNumber} is ${String(header.hash)}, the receipt names ${receipt.blockHash}`);
-      const received = receivedOf(receipt, orderHash);
+      const received = receivedOf(receipt, orderHash, tx.to);
       await store.withOrder(orderHash, async (otx) => {
         // No fill record: the replica that sent it died between the nonce journal and the record (N-15).
         const fill = (await otx.getFill(attempt)) ?? fillRecordOf(chain, tx, await store.now());
@@ -949,7 +949,7 @@ export class Executor {
     }
     const tx = await t.driver.send(t.lease, { to: last.to, data: last.data, value: last.value }, last.gasLimit, fees, { kind: last.kind, ...(last.orderHash ? { orderHash: last.orderHash } : {}), ...(last.attempt !== undefined ? { attempt: last.attempt } : {}) }, this.options.clock.now());
     if (tx.kind === 'fill' && tx.orderHash && tx.attempt !== undefined) await this.setTxRef(tx.orderHash, tx.attempt, tx.hash);
-    this.stage(tx.kind === 'fill' ? 'fill.replaced' : 'tx.replaced', fill?.orderHash, fill?.attempt, {
+    this.stage(tx.kind === 'fill' ? 'fill.replaced' : 'tx.replaced', tx.orderHash ?? fill?.orderHash, tx.attempt ?? fill?.attempt, {
       chain: t.driver.chain,
       kind: tx.kind,
       nonce: t.lease.nonce.toString(),

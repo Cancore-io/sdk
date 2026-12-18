@@ -107,6 +107,11 @@ describe('BUG-1589: what an own transaction cost', () => {
     expect(await priced(undefined)).toMatchObject({ effectiveGasPrice: '1000000', feeWei: (95_000n * 1_000_000n).toString() });
   });
 
+  test('BUG-1951-05: a receipt with effectiveGasPrice null is priced from its block as one without it, never 0', async () => {
+    const spent = (await gasSpentOf({ chain: CHAIN, tx: fill, receipt: { ...receiptOf(fill, { effectiveGasPrice: null }), effectiveGasPrice: 0n }, nonceTransactions: [fill] }, blockWith(1_500_000n)))!;
+    expect(spent).toMatchObject({ effectiveGasPrice: '2500000', feeWei: (95_000n * 2_500_000n).toString() });
+  });
+
   test('BUG-1589-18: a cancel is charged to the fill whose nonce it freed; a cancel that filled a nonce gap belongs to no trade', async () => {
     const spentBy = async (nonceTransactions: readonly InFlightTransaction[]) => (await gasSpentOf({ chain: CHAIN, tx: cancel, receipt: receiptOf(cancel), nonceTransactions }, noBlock))!;
     expect(await spentBy([fill, cancel])).toMatchObject({ kind: 'cancel', orderHash: ORDER, attempt: 2, txHash: cancel.hash });
