@@ -862,26 +862,29 @@ export function createDispatcher(deps: Deps): Dispatcher {
     const relocked = async () => {
       if (engine !== e) await deny(ERROR.LOCKED, 'locked');
     };
+    // A paused daemon answers at once, without the network; the check that counts is the one after the fetches.
+    if ((await deps.state.load()).paused) await deny(ERROR.PAUSED, 'paused');
+    // Every network read comes first: the clock, the state and the limits the decision uses are read after the last
+    // slow await, so a limits.set or a settle that lands while a price or the order is fetched is not missed.
+    const [referencePrices, usdPrices, info] = await Promise.all([
+      // Fresh prices for every decision: an unreachable price feed leaves none, and the gate then refuses.
+      e!.referencePrices().catch(() => ({})),
+      // Never from disk: a stale or edited state file must not value an order.
+      e!.usdPrices().catch(() => ({})),
+      request.method === 'order.take' ? e!.order((request.params as Params<'order.take'>).orderId).catch(() => undefined) : undefined,
+    ]);
+    await relocked();
     const now = deps.now();
     const [loaded, stored] = await Promise.all([deps.state.load(), deps.limits.load()]);
     const limits: Limits = { ...stored, ordersPerHour: deps.ordersPerHour ?? DEFAULT_ORDERS_PER_HOUR };
     await relocked();
     if (loaded.paused) await deny(ERROR.PAUSED, 'paused');
-    // Fresh prices for every decision: an unreachable price feed leaves none, and the gate then refuses.
-    const [referencePrices, usdPrices] = await Promise.all([
-      e!.referencePrices().catch(() => ({})),
-      // Never from disk: a stale or edited state file must not value an order.
-      e!.usdPrices().catch(() => ({})),
-    ]);
-    await relocked();
     // An unconfirmed intent may be an order on the book: it counts as one.
     const intents = (loaded.intents ?? []).map(({ key, at: _at, ...o }) => ({ ...o, orderId: `${INTENT_ORDER_PREFIX}${key}` }));
     const state: BotState = { ...rollDaily(loaded, now), referencePrices, usdPrices, openOrders: [...loaded.openOrders, ...intents] };
     let decision: Decision;
     if (request.method === 'order.take') {
       const params = request.params as Params<'order.take'>;
-      const info = await e!.order(params.orderId).catch(() => undefined);
-      await relocked();
       // The order's amounts are the API's: one that does not parse is a refusal, never an unaudited throw.
       let whole = false;
       try {
