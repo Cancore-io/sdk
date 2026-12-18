@@ -175,5 +175,5 @@ jobs:
       - name: Fail when the client does not survive the refresh
         if: needs.refresh.outputs.status != '0'
         run: |
-          echo "::error::npm run build && npm test fails against the refreshed OpenAPI document. See the refresh PR for the failing assertions."
+          echo "::error::npm run build && npm test fails against the refreshed OpenAPI document. See the refresh PR for the failing output."
           exit 1
