@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { builtinModules } from 'module';
 
 /**
  * What a stranger's install resolves from our manifests, read as text. CI packs
@@ -90,10 +91,12 @@ describe('BUG-1934 published manifests', () => {
     expect(compareVersions(floor, versionOf.get(sibling)!)).toBeLessThanOrEqual(0);
   });
 
-  const published = manifests.filter(({ manifest }) => !manifest.private && manifest.dependencies);
-  test.each(published.map(({ dir, manifest }) => [manifest.name, dir]))('every runtime dependency of %s is imported by its shipped source', (_, dir) => {
+  const published = manifests.filter(({ manifest }) => !manifest.private);
+  test.each(published.map(({ dir, manifest }) => [manifest.name, dir]))('%s declares exactly what its shipped source imports at runtime', (name, dir) => {
     const { manifest } = manifests.find((entry) => entry.dir === dir)!;
-    const imported = runtimeImports(dir);
-    expect(Object.keys(manifest.dependencies!).filter((dependency) => !imported.has(dependency))).toEqual([]);
+    const imported = [...runtimeImports(dir)].filter((pkg) => !pkg.startsWith('.') && !pkg.startsWith('node:') && !builtinModules.includes(pkg));
+    const declared = { ...manifest.dependencies, ...manifest.peerDependencies, ...manifest.optionalDependencies };
+    expect(Object.keys(manifest.dependencies ?? {}).filter((dependency) => !imported.includes(dependency))).toEqual([]);
+    expect(imported.filter((pkg) => pkg !== name && !(pkg in declared))).toEqual([]);
   });
 });

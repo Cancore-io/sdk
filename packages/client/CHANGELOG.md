@@ -4,7 +4,7 @@
 
 ### Changed
 
-- **Breaking for an install that holds `@cancore/wallet` below 0.4.18:** the wallet peer range starts at 0.4.18. An
+- **Breaking for an install that holds `@cancore/wallet` below 0.4.18:** the wallet peer range is `^0.4.18`. An
   older wallet walks a node reached twice once per path (before 0.4.10, exponential in the depth) and hashes fields that
   hashing scheme V2 does not cover (before 0.4.18), which can then change under the same signature. npm refuses the
   upgrade (`ERESOLVE`) until the wallet is raised too.
