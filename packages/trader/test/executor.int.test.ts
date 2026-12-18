@@ -1039,6 +1039,32 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(await pendingNonce()).toBe(nonce);
   }, SLOW);
 
+  test('BUG-1939-INT-05: the successor closes the attempt failed while the old claim holder still puts its fill on a nonce and dies: the chain wins, the fill is recorded with its block and received, confirmed, filled and handed to settlement, on the real router', async () => {
+    const settled: Hex[] = [];
+    const s = await scenario({ instanceId: 'int-1939-old' });
+    const now = await s.store.now();
+    await s.store.withOrder(s.orderHash, (tx) => tx.putFill({ orderHash: s.orderHash, attempt: 0, chain, txRef: '', amount: s.order.minReceived, state: 'failed', reason: 'send-guard: no time left to try again', owner: 'int-1939-next', leaseUntilMs: 0, updatedAtMs: now }));
+    const old = new TransactionDriver({ chain, client: s.chains.get(chain)!.client, signer: delivery, store: s.store, owner: 'int-1939-old', leaseTtlMs: 1_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger });
+    const lease = await old.acquire();
+    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), s.ticket, s.ticketSig]);
+    const call = { to: router, data, value: 0n, gasLimit: 400_000n, maxFeePerGas: 50_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n };
+    const raw = await delivery.signTransaction({ chainId: BigInt(stand.chainId), nonce: lease.nonce, ...call });
+    const { hash } = decodeSignedTransaction(raw);
+    expect(await s.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: s.orderHash, attempt: 0, ...call, sentAtMs: s.clock.now() })).toBe(true);
+
+    const next = s.executorFor('int-1939-next', { onFilled: (orderHash) => void settled.push(orderHash) });
+    await next.start();
+    await s.state('included');
+    await mine(2);
+    const fill = await s.state('confirmed');
+    expect(fill).toMatchObject({ txRef: hash, received: s.order.minReceived });
+    expect(fill.inclusion).toMatchObject({ receipt: { transactionHash: hash } });
+    expect(await s.store.withOrder(s.orderHash, (tx) => tx.getTicket(0))).toMatchObject({ state: 'filled' });
+    expect(settled).toEqual([s.orderHash]);
+    expect(await s.filled()).toBe(true);
+    next.stop();
+  }, SLOW);
+
   test('BUG-1939-INT-03: a replacement whose receipt comes from another fork does not hide the original fill the real router mined: it stays included, no false reorg, and confirms', async () => {
     let forked: Hex | undefined;
     let fill1 = '0x' as Hex;
