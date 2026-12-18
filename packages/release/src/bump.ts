@@ -48,12 +48,12 @@ export function parseBumpLevel(text: string): BumpLevel | null {
   return match?.[1] ? (match[1].toLowerCase() as BumpLevel) : null;
 }
 
-// Conventional Commits: a BREAKING CHANGE value may run on over the following lines, so only the lines before it
-// must be trailers.
+// Conventional Commits rule 10: any footer value, BREAKING CHANGE's or one before it, may run on over unindented
+// lines, so only the paragraph's first line has to open a footer for it to be the footer block.
 function declaresBreakingChange(text: string): boolean {
   const lines = lastFooterLines(text) ?? [];
   const at = lines.findIndex((line) => BREAKING_FOOTER_RE.test(line));
-  return at >= 0 && lines.slice(0, at).every(isTrailerLine);
+  return at === 0 || (at > 0 && isTrailerLine(lines[0] ?? '', 0));
 }
 
 function stripLeadingEmoji(subject: string): string {
