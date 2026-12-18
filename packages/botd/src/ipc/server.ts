@@ -122,7 +122,8 @@ export async function listen(socketPath: string, handler: Handler, options: List
       socket.removeAllListeners('data');
       socket.pause();
       socket.end(TOO_LARGE, () => socket.destroy());
-      setTimeout(() => socket.destroy(), OVERSIZE_FLUSH_MS).unref();
+      const flushDeadline = setTimeout(() => socket.destroy(), OVERSIZE_FLUSH_MS).unref();
+      socket.once('close', () => clearTimeout(flushDeadline));
     };
     const pump = () => {
       // A request whose answer can no longer reach the peer (gone or rejected) must not run: it may be a trade.

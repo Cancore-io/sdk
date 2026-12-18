@@ -5,7 +5,6 @@ import { join } from 'path';
 import { PassThrough } from 'stream';
 import { startServer } from './index';
 
-/** A stand-in daemon: answers every request with an empty result and records each connection it accepted. */
 async function fakeDaemon(path: string) {
   const accepted: Socket[] = [];
   const server: Server = createServer((socket) => {
@@ -25,7 +24,6 @@ async function fakeDaemon(path: string) {
   return { accepted, close: () => new Promise((r) => server.close(r)) };
 }
 
-/** Runs startServer on stand-in stdio and speaks MCP JSON-RPC lines to it. */
 async function agentSession(socketPath: string) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -86,7 +84,8 @@ describe('BUG-1944 bot-mcp daemon connection lifecycle', () => {
       const agent = await agentSession(path);
       await agent.status();
       daemon.accepted[0]!.destroy();
-      await new Promise((r) => setTimeout(r, 20));
+      // The proxy must have seen the restart before the calls race, or they would just fail on the old socket.
+      await new Promise((r) => setTimeout(r, 200));
       await Promise.all(Array.from({ length: 5 }, () => agent.status()));
       expect(daemon.accepted).toHaveLength(2);
       agent.stdin.end();

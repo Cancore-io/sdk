@@ -237,8 +237,9 @@ describe('ipc server', () => {
     // One more byte is a second read: the request left in the buffer must not be parsed and run on it.
     await new Promise((r) => setTimeout(r, 20));
     if (!socket.destroyed) socket.write('x');
-    await gone;
+    const dropped = await Promise.race([gone.then(() => true), new Promise((r) => setTimeout(() => r(false), 1500))]);
     expect(handler).not.toHaveBeenCalled();
+    expect(dropped).toBe(true);
   });
 
   it('BUG-1944: requests still waiting when the peer disconnects never run', async () => {
