@@ -19,6 +19,8 @@
  * FILLER1 delivers, TICKETSIGNER signs tickets). Skipped without the stand; in
  * this repository's CI the `stand` job brings it up on anvil (test/stand/up.mjs).
  */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CANCORE_ROUTER_ABI, FILL_TICKET_DOMAIN, IBURN_MINT_ERC20_ABI, FILL_TICKET_TYPES, fillerIdHash, repayToFromEvm, type Hex, type OrderJson, type TicketJson } from '@cancore/contracts';
@@ -123,6 +125,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
   // Every executor is stopped after its test, passed or not: no timer outlives the suite.
   const built: Executor[] = [];
   const track = (e: Executor) => (built.push(e), e);
+  /** Forked anvils of a test, stopped after it even when it timed out. */
+  const forks: Array<() => void> = [];
   async function scenario(options: { rpc?: EvmRpc; ttlS?: number; validUntil?: bigint; clockAt?: () => number; delivery?: DeliveryOptions; chain?: Partial<ChainConfig>; instanceId?: string; outputToken?: Hex; receiptSent?: boolean; originChainId?: bigint } = {}) {
     const now = await chainTime();
     const offset = Number(now) * 1000 - Date.now();
@@ -203,6 +207,7 @@ live('Executor against the stand router (make intent-genesis)', () => {
 
   afterEach(async () => {
     for (const e of built.splice(0)) e.stop();
+    for (const stop of forks.splice(0)) stop();
     await rpc.request({ method: 'evm_setAutomine', params: [true] });
   });
 
@@ -783,6 +788,160 @@ live('Executor against the stand router (make intent-genesis)', () => {
     expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
     s.executor.stop();
   });
+
+  /**
+   * A fill of `attempt` journaled on a fresh nonce of the delivery key and recorded `sent`, never broadcast, with its ticket
+   * receipted; the nonce then taken on `node` by a transaction no store journaled: a transfer to self, or the same fill at
+   * other fees (`taker: 'fill'`).
+   */
+  async function fillNonceTaken(s: Scenario, owner: string, attempt: number, { node = rpc, taker = 'transfer', window = {} }: { node?: EvmRpc; taker?: 'transfer' | 'fill'; window?: Partial<Pick<typeof s.ticket, 'validFrom' | 'validUntil'>> } = {}) {
+    const driver = driverFor(s, owner);
+    const lease = await driver.acquire();
+    const data = encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), { ...s.ticket, attempt, ...window }, s.ticketSig]);
+    const call = { ...transferToSelf(lease.nonce), to: router, data, gasLimit: 200_000n };
+    const { hash } = await journal(s, lease, call, { kind: 'fill', orderHash: s.orderHash, attempt });
+    await s.store.withOrder(s.orderHash, async (tx) => {
+      await tx.putTicket({ ...(await tx.getTicket(0))!, attempt, state: 'receipted' });
+      await tx.putFill({ orderHash: s.orderHash, attempt, chain, txRef: hash, amount: s.order.minReceived, state: 'sent', nonce: lease.nonce.toString(), sentAtMs: s.clock.now(), updatedAtMs: s.clock.now() });
+    });
+    const { nonce, ...fields } = taker === 'fill' ? { ...call, gasLimit: 250_000n, maxFeePerGas: 60n * GWEI } : transferToSelf(lease.nonce, 60n * GWEI);
+    const raw = await delivery.signTransaction({ chainId: BigInt(stand.chainId), nonce, ...fields });
+    await node.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    return { driver, lease, hash, takenBy: decodeSignedTransaction(raw).hash };
+  }
+  const fillOfAttempt = (s: Scenario, attempt: number) => s.store.withOrder(s.orderHash, (tx) => tx.getFill(attempt));
+  const failedAttempt = (s: Scenario, attempt: number, timeoutMs?: number) =>
+    waitFor(async () => {
+      const fill = await fillOfAttempt(s, attempt);
+      return fill?.state === 'failed' ? fill : undefined;
+    }, `attempt ${attempt} failed`, timeoutMs);
+  const loggedFor = (s: Scenario, message: string) => logger.entries.filter((e) => e.message === message && e.fields?.orderHash === s.orderHash);
+  const erc20 = (name: string) => entryOf(IBURN_MINT_ERC20_ABI as unknown as readonly AbiEntry[], 'function', name);
+  // anvil answers eth_sendRawTransaction before it mines the block, even under automine.
+  const minedReceipt = (hash: Hex) => waitFor(() => rpc.request<{ status: string } | null>({ method: 'eth_getTransactionReceipt', params: [hash] }).then((r) => r ?? undefined), `the receipt of ${hash}`);
+
+  /** A key of its own, funded on the stand: no other suite moves its nonce. `send` waits for the receipt and asserts it succeeded. */
+  async function freshKey() {
+    const signer = createTestFillSigner(`0x${randomBytes(32).toString('hex')}` as Hex);
+    await rpc.request({ method: 'anvil_setBalance', params: [signer.address, toQuantity(10n ** 20n)] });
+    const send = async (to: Hex, data: Hex) => {
+      const nonce = BigInt(await rpc.request<string>({ method: 'eth_getTransactionCount', params: [signer.address, 'pending'] }));
+      const raw = await signer.signTransaction({ chainId: BigInt(stand.chainId), nonce, to, data, value: 0n, gasLimit: 300_000n, maxFeePerGas: 50n * GWEI, maxPriorityFeePerGas: GWEI });
+      const hash = await rpc.request<Hex>({ method: 'eth_sendRawTransaction', params: [raw] });
+      expect(await minedReceipt(hash)).toMatchObject({ status: '0x1' });
+    };
+    return { signer, send };
+  }
+
+  /** anvil forked from the stand at its head: blocks mined there leave the stand's own history (and the suites that read it) alone. */
+  async function forkedStand(port: number): Promise<{ rpc: EvmRpc; mine: (blocks: number) => Promise<unknown>; stop: () => void }> {
+    const child = spawn('anvil', ['--fork-url', stand.rpcUrlHost, '--port', String(port), '--chain-id', String(stand.chainId)], { stdio: 'ignore' });
+    let spawnError: Error | undefined;
+    child.on('error', (error) => (spawnError = error));
+    const node = httpRpc(`http://127.0.0.1:${port}`);
+    try {
+      await waitFor(async () => {
+        if (spawnError) throw spawnError;
+        return node.request({ method: 'eth_chainId' }).then(() => true, () => undefined);
+      }, 'the forked anvil');
+    } catch (error) {
+      child.kill();
+      throw error;
+    }
+    forks.push(() => child.kill());
+    // One second a block, so a block count past a ticket window is a count of seconds.
+    return { rpc: node, mine: (blocks) => node.request({ method: 'anvil_mine', params: [`0x${blocks.toString(16)}`, '0x1'] }), stop: () => child.kill() };
+  }
+
+  test('BUG-1908-INT-01: attempt 0 filled on the real router, the nonce of attempt 1 taken by a transaction it did not journal: attempt 1 is failed, never confirmed with the fill of attempt 0; one filled, settlement gets attempt 0 only', async () => {
+    const owner = 'int-1908-attempt';
+    const s = await scenario({ instanceId: owner });
+    const settled: number[] = [];
+    const executor = s.executorFor(owner, { onFilled: (_orderHash, attempt) => void settled.push(attempt) });
+    await executor.start();
+    const first = await executor.deliver(s.orderHash, 0);
+    await mine(2);
+    expect(await s.state('confirmed')).toMatchObject({ txRef: first.txHash });
+    const { driver, lease, hash } = await fillNonceTaken(s, owner, 1);
+    executor.watch(driver, lease);
+    expect(await failedAttempt(s, 1)).toMatchObject({ txRef: hash, reason: 'its nonce was spent by another transaction' });
+    expect(await s.store.withOrder(s.orderHash, (tx) => tx.getTicket(1))).toMatchObject({ state: 'receipted' });
+    expect(s.events.events.filter((e) => e.type === 'filled')).toEqual([expect.objectContaining({ attempt: 0, txHash: first.txHash })]);
+    expect(settled).toEqual([0]);
+    expect(loggedFor(s, 'delivery: the router holds a fill of another attempt, delivery key or filler')).toEqual([expect.objectContaining({ fields: expect.objectContaining({ attempt: 1, filledAttempt: 0, txHash: first.txHash }) })]);
+    expect(await s.store.nonces.listOpen(chain, driver.address)).toEqual([]);
+    executor.stop();
+  }, 30_000);
+
+  test('BUG-1908-INT-02: the real router filled the same attempt from another delivery key (a ticket naming a key of its own) while our nonce was taken by another transaction: our attempt is failed, no filled', async () => {
+    const owner = 'int-1908-key';
+    const s = await scenario({ instanceId: owner, receiptSent: false });
+    const them = await freshKey();
+    const theirs: TicketJson = { ...s.ticket, deliveryKey: them.signer.address.toLowerCase() as Hex, repayTo: repayToFromEvm(them.signer.address) };
+    const theirSig = await ticketSigner.signTypedData({ domain: FILL_TICKET_DOMAIN, types: FILL_TICKET_TYPES, primaryType: 'FillTicket', message: { ...theirs } });
+    // TestToken.mint(uint256) mints to the caller, as in beforeAll.
+    await them.send(token, `0xa0712d68${BigInt(s.order.minReceived).toString(16).padStart(64, '0')}`);
+    await them.send(token, encodeFunctionCall(erc20('approve'), [router, BigInt(s.order.minReceived)]));
+    await them.send(router, encodeFunctionCall(entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill'), [s.order, BigInt(s.order.minReceived), theirs, theirSig]));
+    expect(await s.filled()).toBe(true);
+    const { driver, lease, hash } = await fillNonceTaken(s, owner, 0);
+    await s.executor.start();
+    s.executor.watch(driver, lease);
+    expect(await failedAttempt(s, 0)).toMatchObject({ txRef: hash, reason: 'its nonce was spent by another transaction' });
+    expect(s.events.events.filter((e) => e.type === 'filled')).toEqual([]);
+    expect(loggedFor(s, 'delivery: the router holds a fill of another attempt, delivery key or filler')).toEqual([expect.objectContaining({ fields: expect.objectContaining({ attempt: 0, filledAttempt: 0, deliveryKey: them.signer.address.toLowerCase() }) })]);
+    expect(await s.store.nonces.listOpen(chain, driver.address)).toEqual([]);
+    s.executor.stop();
+  }, 30_000);
+
+  test('BUG-1908-INT-03: the router holds the fill of attempt 0, below the ticket window of attempt 1 (on a fork of the stand): the nonce stays tracked, then the attempt is failed and the nonce closed FILLED_LOOKBACK blocks past the window, not tracked forever', async () => {
+    const fork = await forkedStand(8548);
+    try {
+      const owner = 'int-1908-lookback';
+      const s = await scenario({ instanceId: owner, rpc: fork.rpc });
+      const executor = s.executorFor(owner);
+      await executor.start();
+      await executor.deliver(s.orderHash, 0);
+      await fork.mine(2);
+      await s.state('confirmed');
+      const head = await fork.rpc.request<{ timestamp: Hex }>({ method: 'eth_getBlockByNumber', params: ['latest', false] });
+      const window = { validFrom: String(BigInt(head.timestamp) + 100n), validUntil: String(BigInt(head.timestamp) + 400n) };
+      const { driver, lease } = await fillNonceTaken(s, owner, 1, { node: fork.rpc, window });
+      executor.watch(driver, lease);
+      await waitFor(async () => loggedFor(s, 'delivery: the router holds the fill, its receipt is not visible yet')[0], 'the fill read with no Filled log');
+      expect(await fillOfAttempt(s, 1)).toMatchObject({ state: 'sent' });
+      expect(await s.store.nonces.listOpen(chain, driver.address)).toHaveLength(1);
+
+      await fork.mine(400 + 5_002); // past the window, then FILLED_LOOKBACK blocks: the log is no longer waited for
+      expect(await failedAttempt(s, 1)).toMatchObject({ reason: 'its nonce was spent by another transaction' });
+      expect(loggedFor(s, 'delivery: the router holds a fill with no Filled of this attempt in its ticket window')).toHaveLength(1);
+      expect(await s.store.nonces.listOpen(chain, driver.address)).toEqual([]);
+      expect(s.events.events.filter((e) => e.type === 'filled')).toHaveLength(1);
+      executor.stop();
+    } finally {
+      fork.stop();
+    }
+  }, 180_000); // anvil mines a fork about 30 times slower than its own chain: 5 402 blocks take seconds
+
+  test('BUG-1908-INT-04: our own fill of the attempt on its journaled nonce, broadcast at other fees and never journaled, is adopted from its Filled on the real router: confirmed with that transaction, filled once, settlement gets the attempt', async () => {
+    const owner = 'int-1908-own';
+    const s = await scenario({ instanceId: owner });
+    const settled: number[] = [];
+    const executor = s.executorFor(owner, { onFilled: (_orderHash, attempt) => void settled.push(attempt) });
+    await executor.start();
+    const { driver, lease, hash, takenBy } = await fillNonceTaken(s, owner, 0, { taker: 'fill' });
+    expect(takenBy).not.toBe(hash);
+    expect(await minedReceipt(takenBy)).toMatchObject({ status: '0x1' });
+    expect(await s.filled()).toBe(true);
+    await mine(2);
+    executor.watch(driver, lease);
+    expect(await s.state('confirmed')).toMatchObject({ txRef: takenBy });
+    expect(s.events.events.filter((e) => e.type === 'filled')).toEqual([expect.objectContaining({ attempt: 0, txHash: takenBy })]);
+    expect(settled).toEqual([0]);
+    expect(loggedFor(s, 'delivery: the router holds a fill of another attempt, delivery key or filler')).toEqual([]);
+    expect(await s.store.nonces.listOpen(chain, driver.address)).toEqual([]);
+    executor.stop();
+  }, 30_000);
 
   /** The delivery key, except that its first signature of a call to the router hangs until `fail()`, then throws: a signer that timed out. */
   function stalledDelivery() {

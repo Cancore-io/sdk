@@ -8,7 +8,7 @@ import type { TransactionDriver, TransactionReceipt } from './transactions';
 
 const ROUTER_ABI = CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[];
 export const FILL = entryOf(ROUTER_ABI, 'function', 'fill');
-const FILLED = entryOf(ROUTER_ABI, 'event', 'Filled');
+export const FILLED = entryOf(ROUTER_ABI, 'event', 'Filled');
 export const FILLED_TOPIC = topicOf(FILLED);
 
 /** A fill record rebuilt from the fill on a nonce: the amount is the call's own argument. */

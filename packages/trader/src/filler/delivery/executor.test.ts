@@ -1578,6 +1578,270 @@ describe('BUG-1900: a failed read of the inclusion is retried, not skipped', () 
   });
 });
 
+describe('BUG-1908: a fill nonce spent by a transaction it did not journal adopts only the Filled log of its own attempt, delivery key and filler', () => {
+  type World = Awaited<ReturnType<typeof world>>;
+  const me = fillSigner.address.toLowerCase() as Hex;
+  const other = createTestFillSigner(OTHER_KEY);
+  const FILL = entryOf(CANCORE_ROUTER_ABI as unknown as readonly AbiEntry[], 'function', 'fill');
+  const GAS = { value: 0n, gasLimit: 200_000n, maxFeePerGas: 10n ** 11n, maxPriorityFeePerGas: 10n ** 9n };
+  const toSelf = { to: me, data: '0x' as Hex, gasLimit: 21_000n };
+  const fillCall = (w: World, ticket: TicketJson) => ({ to: DST_ROUTER, data: encodeFunctionCall(FILL, [w.order, 100n, ticket, w.ticketSig]) });
+  const fillAt = (w: World, attempt: number) => w.store.withOrder(w.orderHash, (tx) => tx.getFill(attempt));
+  const filledEvents = (w: World) => w.events.events.filter((e) => e.type === 'filled');
+
+  /** A fill of `attempt` journaled on a fresh nonce of the delivery key and recorded `sent`, never broadcast; its ticket receipted, in `window` when given. */
+  async function journaledFill(w: World, attempt: number, window: Partial<Pick<TicketJson, 'validFrom' | 'validUntil'>> = {}) {
+    const driver = new TransactionDriver({ chain: DST, client: w.chains.get(DST)!.client, signer: fillSigner, store: w.store, owner: 'r1', leaseTtlMs: 5_000, fees: { feeBumpPercent: 15, gasLimitMarginPercent: 20 }, logger: w.logger });
+    const lease = await driver.acquire();
+    const call = { ...GAS, ...fillCall(w, { ...w.ticket, attempt, ...window }) };
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...call });
+    const { hash } = decodeSignedTransaction(raw);
+    expect(await w.store.nonces.recordTransaction(lease, { hash, raw, kind: 'fill', orderHash: w.orderHash, attempt, ...call, sentAtMs: w.clock.now() })).toBe(true);
+    await w.store.withOrder(w.orderHash, async (tx) => {
+      await tx.putTicket({ ...(await tx.getTicket(0))!, attempt, state: 'receipted' });
+      await tx.putFill({ orderHash: w.orderHash, attempt, chain: DST, txRef: hash, amount: '100', state: 'sent', nonce: lease.nonce.toString(), sentAtMs: w.clock.now(), updatedAtMs: w.clock.now() });
+    });
+    return { driver, lease, hash, raw };
+  }
+
+  /** Broadcasts a transaction of `signer` on `nonce` that no store journaled. */
+  const unjournaled = async (w: World, signer: typeof fillSigner, nonce: bigint, call: { to: Hex; data: Hex; gasLimit?: bigint }) =>
+    w.dst.request({ method: 'eth_sendRawTransaction', params: [await signer.signTransaction({ chainId: 1n, nonce, ...GAS, ...call })] });
+
+  test('BUG-1908-01: attempt 0 filled and the nonce of attempt 1 spent by another transaction: attempt 1 is failed, never confirmed with the fill of attempt 0; one filled, settlement gets attempt 0 only', async () => {
+    const w = await world();
+    const settled: number[] = [];
+    const executor = w.executor('r1', undefined, { onFilled: (_orderHash, attempt) => void settled.push(attempt) });
+    await executor.start();
+    const first = await executor.deliver(w.orderHash, 0);
+    await w.tick(5_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: first.txHash });
+    const { driver, lease, hash } = await journaledFill(w, 1);
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'failed', txRef: hash, reason: 'its nonce was spent by another transaction' });
+    expect(await w.store.withOrder(w.orderHash, (tx) => tx.getTicket(1))).toMatchObject({ state: 'receipted' });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: first.txHash })]);
+    expect(settled).toEqual([0]);
+    expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill of another attempt, delivery key or filler', fields: expect.objectContaining({ attempt: 1, filledAttempt: 0, txHash: first.txHash }) }));
+    expect(await w.store.nonces.listOpen(DST, me)).toEqual([]);
+    executor.stop();
+  });
+
+  test('BUG-1908-17: a record kept as included before this fix that names the fill of another attempt is not taken for ours while the logs read empty; once they show, attempt 1 is failed, attempt 0 alone is filled', async () => {
+    const w = await world();
+    const settled: number[] = [];
+    const executor = w.executor('r1', undefined, { onFilled: (_orderHash, attempt) => void settled.push(attempt) });
+    await executor.start();
+    const first = await executor.deliver(w.orderHash, 0);
+    await w.tick(5_000);
+    const { driver, lease, hash } = await journaledFill(w, 1);
+    await w.store.withOrder(w.orderHash, async (tx) => tx.putFill({ ...(await tx.getFill(1))!, state: 'included', txRef: first.txHash! }));
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    const answer = w.dst.request.bind(w.dst);
+    const logs = jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' ? Promise.resolve([] as never) : answer(request)));
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'included', txRef: first.txHash });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    logs.mockRestore();
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: first.txHash })]);
+    expect(settled).toEqual([0]);
+    expect(hash).not.toBe(first.txHash);
+    executor.stop();
+  });
+
+  test('BUG-1908-02: the order filled for the same attempt from another delivery key while the nonce of ours was spent by another transaction: our attempt is failed, no filled', async () => {
+    const w = await world();
+    w.dst.token(TOKEN).setBalance(other.address, 1_000n).approve(other.address, DST_ROUTER, 1_000n);
+    const executor = w.executor();
+    const { driver, lease, hash } = await journaledFill(w, 0);
+    await unjournaled(w, other, 0n, fillCall(w, { ...w.ticket, deliveryKey: other.address.toLowerCase() as Hex }));
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(w.dst.router(DST_ROUTER).filled.has(w.orderHash.toLowerCase())).toBe(true);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'failed', txRef: hash });
+    expect(filledEvents(w)).toEqual([]);
+    expect(w.logger.entries).toContainEqual(expect.objectContaining({ fields: expect.objectContaining({ filledAttempt: 0, deliveryKey: other.address.toLowerCase() }) }));
+    expect(await w.store.nonces.listOpen(DST, me)).toEqual([]);
+    executor.stop();
+  });
+
+  test('BUG-1908-03: the nonce of ours spent by a fill of the same attempt and key under another fillerId (a fill the real router refuses with WrongFiller): not adopted, our attempt is failed', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const { driver, lease, hash } = await journaledFill(w, 0);
+    await unjournaled(w, fillSigner, lease.nonce, fillCall(w, { ...w.ticket, fillerId: fillerIdHash('rival-1') }));
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(w.dst.router(DST_ROUTER).filled.has(w.orderHash.toLowerCase())).toBe(true);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'failed', txRef: hash });
+    expect(filledEvents(w)).toEqual([]);
+    expect(await w.store.nonces.listOpen(DST, me)).toEqual([]);
+    executor.stop();
+  });
+
+  test('BUG-1908-04: the router holds a fill with no Filled of our attempt in its ticket window: the nonce stays tracked FILLED_LOOKBACK blocks past the window, then the attempt is failed and the nonce closed, not tracked forever', async () => {
+    const w = await world();
+    const executor = w.executor();
+    await executor.start();
+    await executor.deliver(w.orderHash, 0);
+    await w.tick(5_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed' });
+    // Attempt 1 is valid from second 100 to second 400 of the chain, block n being mined at second n: the fill of attempt 0 lies below it.
+    const { driver, lease } = await journaledFill(w, 1, { validFrom: String(w.nowS + 100n), validUntil: String(w.nowS + 400n) });
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    w.dst.mine();
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'sent' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    expect(w.logger.entries.some((e) => e.message === 'delivery: the router holds the fill, its receipt is not visible yet' && e.fields?.txHash === undefined)).toBe(true);
+
+    const windowEnd = w.dst.head - (w.dst.timestampOf(w.dst.head) - (w.nowS + 400n));
+    w.dst.mine(windowEnd + 5_000n - w.dst.head); // the log may still show: FILLED_LOOKBACK blocks after the last block of the window
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'sent' });
+    w.dst.mine();
+    await w.tick(8_000);
+    expect(await fillAt(w, 1)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
+    expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill with no Filled of this attempt in its ticket window', fields: expect.objectContaining({ attempt: 1, fillUntil: String(windowEnd) }) }));
+    expect(await w.store.nonces.listOpen(DST, me)).toEqual([]);
+    expect(filledEvents(w)).toHaveLength(1);
+    executor.stop();
+  });
+
+  test('BUG-1908-05: the Filled of our own attempt, key and filler on a transaction the nonce did not journal is still adopted: confirmed with that transaction, filled once', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    const own = { ...GAS, ...fillCall(w, w.ticket), gasLimit: 150_000n };
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...own });
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    executor.stop();
+  });
+
+  test('BUG-1908-11: our own unjournaled fill first read 5 000 blocks after it was mined, its log indexed late, is adopted: the logs are read over the ticket window, not back from the first read', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...GAS, ...fillCall(w, w.ticket), gasLimit: 150_000n });
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    const answer = w.dst.request.bind(w.dst);
+    let indexed = false;
+    jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' && !indexed ? Promise.resolve([] as never) : answer(request)));
+    w.dst.mine(5_000n);
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    indexed = true;
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    executor.stop();
+  });
+
+  test('BUG-1908-15: our journaled fill whose receipt and log a lagging node shows only past FILLED_LOOKBACK is confirmed, never failed: the node knows the transaction', async () => {
+    const w = await world();
+    const executor = w.executor();
+    const { driver, lease, raw } = await journaledFill(w, 0);
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    const answer = w.dst.request.bind(w.dst);
+    let indexed = false;
+    jest.spyOn(w.dst, 'request').mockImplementation((request) =>
+      (request.method === 'eth_getLogs' || request.method === 'eth_getTransactionReceipt') && !indexed ? Promise.resolve((request.method === 'eth_getLogs' ? [] : null) as never) : answer(request),
+    );
+    executor.watch(driver, lease);
+    await w.tick(8_000);
+    w.dst.mine(5_301n - (w.dst.timestampOf(w.dst.head) - w.nowS)); // past the window and FILLED_LOOKBACK
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    indexed = true;
+    await w.tick(8_000);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    executor.stop();
+  });
+
+  test('BUG-1908-14: our own unjournaled fill whose fillConfirmations depth takes longer than the lookback is confirmed once deep, never failed, though the logs read empty after it was seen', async () => {
+    const w = await world({ chain: { fillConfirmations: 6_000 } });
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...GAS, ...fillCall(w, w.ticket), gasLimit: 150_000n });
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    executor.watch(driver, lease);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'included' });
+    const answer = w.dst.request.bind(w.dst);
+    jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' ? Promise.resolve([] as never) : answer(request)));
+    w.dst.mine(5_401n); // FILLED_LOOKBACK blocks past the window, the node's logs now empty, the fill still short of its depth
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).not.toMatchObject({ state: 'failed' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    w.dst.mine(1_000n);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    expect(filledEvents(w)).toEqual([expect.objectContaining({ attempt: 0, txHash: decodeSignedTransaction(raw).hash })]);
+    expect(w.stages('fill.reorged')).toEqual([]);
+    executor.stop();
+  });
+
+  test('BUG-1908-16: a replica that takes over the nonce of our own unjournaled fill already included keeps waiting for its depth from the record, though the logs read empty past FILLED_LOOKBACK', async () => {
+    const w = await world({ chain: { fillConfirmations: 6_000 } });
+    const first = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    const raw = await fillSigner.signTransaction({ chainId: 1n, nonce: lease.nonce, ...GAS, ...fillCall(w, w.ticket), gasLimit: 150_000n });
+    await w.dst.request({ method: 'eth_sendRawTransaction', params: [raw] });
+    w.dst.mine();
+    first.watch(driver, lease);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'included', txRef: decodeSignedTransaction(raw).hash });
+    first.stop();
+    const answer = w.dst.request.bind(w.dst);
+    jest.spyOn(w.dst, 'request').mockImplementation((request) => (request.method === 'eth_getLogs' ? Promise.resolve([] as never) : answer(request)));
+    w.dst.mine(5_401n);
+    const restarted = w.executor();
+    restarted.watch(driver, lease);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'included' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    w.dst.mine(1_000n);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'confirmed', txRef: decodeSignedTransaction(raw).hash });
+    restarted.stop();
+  });
+
+  test('BUG-1908-12: the fill of another delivery key fails our attempt only once it is fillConfirmations deep; until then the nonce stays tracked', async () => {
+    const w = await world({ chain: { fillConfirmations: 3 } });
+    w.dst.token(TOKEN).setBalance(other.address, 1_000n).approve(other.address, DST_ROUTER, 1_000n);
+    const executor = w.executor();
+    const { driver, lease } = await journaledFill(w, 0);
+    await unjournaled(w, other, 0n, fillCall(w, { ...w.ticket, deliveryKey: other.address.toLowerCase() as Hex }));
+    await unjournaled(w, fillSigner, lease.nonce, toSelf);
+    w.dst.mine();
+    executor.watch(driver, lease);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'sent' });
+    expect(await w.store.nonces.listOpen(DST, me)).toHaveLength(1);
+    w.dst.mine(2n);
+    await w.tick(8_000, false);
+    expect(await fillAt(w, 0)).toMatchObject({ state: 'failed', reason: 'its nonce was spent by another transaction' });
+    expect(w.logger.entries).toContainEqual(expect.objectContaining({ message: 'delivery: the router holds a fill of another attempt, delivery key or filler', fields: expect.objectContaining({ deliveryKey: other.address.toLowerCase() }) }));
+    executor.stop();
+  });
+});
+
 describe('BUG-1909: a fill send that failed takes as sent only its own transaction on its nonce', () => {
   const KEY = fillSigner.address.toLowerCase() as Hex;
   const FOREIGN_FEES = { feeBumpPercent: 15, gasLimitMarginPercent: 20 };

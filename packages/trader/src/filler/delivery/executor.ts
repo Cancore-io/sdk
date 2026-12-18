@@ -43,8 +43,9 @@ import {
   type TicketIssuedEvm,
 } from '@cancore/contracts';
 import { encodeFunctionCall, entryOf, type AbiEntry } from '../chain/abi';
+import { assertNever } from '../settlement/refusals';
 import { recoverRecordedSettle } from '../settlement/send-settle';
-import { ChainReadError, toQuantity } from '../chain/client';
+import { ChainReadError } from '../chain/client';
 import { erc20Allowance } from '../chain/erc20';
 import { fillDepth, type ChainReaders, type FillerChains } from '../chain';
 import type { EvmChainId } from '../chains';
@@ -55,7 +56,8 @@ import type { FillSigner } from '../signer';
 import type { FillRecord, FillerStore, InFlightTransaction, NonceLease, TicketRecord } from '../store';
 import { chainsOf, fillTicketOf, identityFor, orderOf, ticketMismatch } from '../tickets/terms';
 import { CantonDelivery, isSignedClaim } from './canton';
-import { FILL, FILLED_TOPIC, fillRecordOf, provedUnfilledAfter, receivedOf } from './fillOutcome';
+import { locateFill, provenOwnFill, ticketWindowOf, type FillTrack } from './filled';
+import { FILL, fillRecordOf, provedUnfilledAfter, receivedOf } from './fillOutcome';
 import { GasReporter, lateReceipt } from './gas';
 import { FeeCeilingError, inclusionDepth, LeaseLostError, ReplacementCapError, TransactionDriver, TRANSFER_GAS, type TransactionCall, type TransactionReceipt } from './transactions';
 import { finalApproveFailure, reasonOf, retryableEstimateFailure, revertName } from './reverts';
@@ -160,14 +162,12 @@ const APPROVE = entryOf(ERC20_ABI, 'function', 'approve');
 const ZERO_HASH: Hex = `0x${'00'.repeat(32)}`;
 /** Ticks in a row a nonce may look spent without a receipt of ours before it is given up (receipts lag the nonce). */
 const SPENT_TICKS = 3;
-/** How far back a `Filled` log of an executed fill is looked for, blocks. */
-const FILLED_LOOKBACK = 5_000n;
 
 /** The address of an EVM `bytes32` asset (left-padded), or undefined. */
 const tokenOf = (asset: string): Hex | undefined => (/^0x0{24}[0-9a-fA-F]{40}$/.test(asset) ? (`0x${asset.slice(26).toLowerCase()}` as Hex) : undefined);
 
 /** One in-flight nonce this replica drives. */
-interface Tracker {
+interface Tracker extends FillTrack {
   lease: NonceLease;
   driver: TransactionDriver;
   /** Block hash of the inclusion seen last tick; a later tick without it is a reorg. */
@@ -710,7 +710,8 @@ export class Executor {
     const record = await t.driver.record(renewed);
     if (!record || record.transactions.length === 0) return true;
     const txs = record.transactions;
-    for (const tx of [...txs].reverse()) {
+    const adopted = t.ownFill && txs.find((x) => x.kind === 'fill');
+    for (const tx of [...txs, ...(adopted ? [{ ...adopted, hash: t.ownFill! }] : [])].reverse()) {
       const receipt = await t.driver.receipt(tx.hash);
       if (!receipt) continue;
       if (!(await t.driver.isCanonical(receipt))) break; // a reorg is under way: look again next tick
@@ -844,7 +845,7 @@ export class Executor {
         return false;
       }
       if (fill?.orderHash && fill.attempt !== undefined) {
-        // Only this delivery key can fill the order: filled(orderHash) means one of its fills executed, whatever an endpoint's receipts say.
+        // filled(orderHash) with the Filled of this attempt, delivery key and filler means a fill of ours executed, whatever an endpoint's receipts say.
         const executed = await this.executedFill(t, fill, txs, at);
         if (executed !== 'not-filled') return executed;
       }
@@ -881,32 +882,29 @@ export class Executor {
   }
 
   /**
-   * The nonce of a fill looks spent with no receipt of ours. When the router
-   * holds a fill for the order, its `Filled` log names the transaction: that
-   * receipt goes through the inclusion path; without a log or a receipt yet
-   * the nonce stays tracked (an endpoint lagging, a reorg under way) — never
-   * failed. `'not-filled'` when the router holds no fill in block `at`, where the spent count was read.
+   * The nonce of a fill looks spent with no receipt of ours: the fill the router holds of this attempt, delivery key and filler goes
+   * through the inclusion path; `'not-filled'` when it holds none in block `at`, or a final one of another attempt, key or filler.
    */
   private async executedFill(t: Tracker, fill: InFlightTransaction, txs: readonly InFlightTransaction[], at: { blockHash: Hex }): Promise<boolean | 'not-filled'> {
     const readers = this.options.chains.get(t.driver.chain);
     if (!readers || !(await readers.router.filled(fill.orderHash!, at))) return 'not-filled';
     t.spentTicks = 0;
-    const head = await t.driver.client.head();
-    const logs = await t.driver.client.request<Array<{ transactionHash?: string }>>('eth_getLogs', [
-      { address: readers.router.address, topics: [FILLED_TOPIC, fill.orderHash], fromBlock: toQuantity(head > FILLED_LOOKBACK ? head - FILLED_LOOKBACK : 0n), toBlock: 'latest' },
-    ]);
-    const hash = logs.find((l) => typeof l.transactionHash === 'string')?.transactionHash?.toLowerCase() as Hex | undefined;
-    const receipt = hash ? await t.driver.receipt(hash) : undefined;
-    if (!hash || !receipt) {
-      this.options.logger.warn('delivery: the router holds the fill, its receipt is not visible yet', { orderHash: fill.orderHash, chain: t.driver.chain, txHash: hash });
-      return false;
+    const record = await this.options.store.withOrder(fill.orderHash!, (otx) => otx.getFill(fill.attempt!));
+    const own = { orderHash: fill.orderHash!, attempt: fill.attempt!, deliveryKey: t.driver.address, fillerId: this.options.fillerId };
+    if (!t.ownFill && record?.state === 'included' && record.txRef && (await provenOwnFill(t.driver, readers.router.address, own, record.txRef as Hex))) t.ownFill = record.txRef as Hex;
+    const found = await locateFill(t.driver, readers.router.address, own, at, t, ticketWindowOf(fill.data), txs.map((x) => x.hash));
+    if (found.kind === 'own') return this.included(t, txs.find((x) => x.hash === found.txHash) ?? { ...fill, hash: found.txHash }, found.receipt, found.depth, txs);
+    if (found.kind === 'other' && !(await this.deepEnough(t, found.receipt, found.depth))) return false;
+    this.options.logger.warn(`delivery: ${found.why}`, { orderHash: fill.orderHash, attempt: fill.attempt, chain: t.driver.chain, ...found.detail });
+    switch (found.kind) {
+      case 'unseen':
+        return false;
+      case 'other':
+      case 'lost':
+        return 'not-filled';
+      default:
+        return assertNever(found);
     }
-    if (!(await t.driver.isCanonical(receipt))) {
-      this.options.logger.warn('delivery: the fill receipt is not canonical yet', { orderHash: fill.orderHash, chain: t.driver.chain, txHash: hash, block: receipt.blockNumber.toString() });
-      return false;
-    }
-    const ours = txs.find((x) => x.hash === hash) ?? { ...fill, hash };
-    return this.included(t, ours, receipt, inclusionDepth(head, receipt), txs);
   }
 
   /** BUG-1710: past `validUntil` and proved unfilled (`provedUnfilledAfter`), the fill closes `failed`; its nonce stays tracked. */
