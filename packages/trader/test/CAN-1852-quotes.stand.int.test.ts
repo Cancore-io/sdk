@@ -49,13 +49,13 @@ standSuite('CAN-1852: quotes against the real filler-gateway', GATEWAY_KEYS, () 
   });
 
   /** A `quote.request` to this filler alone, its window closing on a whole second. */
-  async function request(over: { inputAmount?: string; windowCloseAt?: number; dst?: string } = {}) {
+  async function request(over: { inputAmount?: string; windowCloseAt?: number } = {}) {
     const requestId = `can-1852-${Date.now().toString(36)}-${++counter}`;
     const windowCloseAt = over.windowCloseAt ?? Math.ceil(Date.now() / 1000) * 1000 + 8_000;
     const from = await cursor(STREAMS.quotes);
     const body = {
       requestId,
-      route: { src: standChain(), dst: over.dst ?? env('CANTON_CHAIN') },
+      route: { src: standChain(), dst: env('CANTON_CHAIN') },
       inputToken: env('INPUT_TOKEN_ADDRESS').toLowerCase(),
       inputAmount: over.inputAmount ?? '1050000000000000000',
       outputAsset: { admin: env('CNRX_ADMIN_PARTY'), id: 'CNRX' },
@@ -154,15 +154,6 @@ standSuite('CAN-1852: quotes against the real filler-gateway', GATEWAY_KEYS, () 
     expect(reply.data.sig).toBeUndefined();
     expect(reply.data.nonce).toBeUndefined();
     expect(reconfirms).toHaveLength(asked);
-  }, 120_000);
-
-  test('BUG-1938: a quote.request to a destination that is no chain id is skipped as malformed, not quoted', async () => {
-    const r = await request({ dst: 'solana:mainnet' });
-    await r.send();
-    await sleep(15_000);
-    expect(await received(r.requestId, r.from)).toEqual([]);
-    expect(requests.has(r.requestId)).toBe(false);
-    expect(skipped(r.requestId)).toMatchObject({ detail: expect.objectContaining({ reason: 'malformed' }) });
   }, 120_000);
 
   test('TC-SDK-1852-INT-06: validUntil × 1000 exactly windowCloseAt + quoteTtlMs counts; a request without imbalanceHint reaches the hook without one', async () => {

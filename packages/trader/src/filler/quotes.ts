@@ -51,7 +51,7 @@ import { QuoteTimings } from './quote-timings';
 import type { Clock, Logger } from './runtime';
 import { signTypedDataChecked, type FillSigner, type QuoteSigner } from './signer';
 import type { FillerStore, StoredQuote } from './store';
-import { CANTON_ORIGIN_FLOOR, chainsOf } from './tickets/terms';
+import { CANTON_ORIGIN_FLOOR, chainsOf, type OrderChains } from './tickets/terms';
 
 export { cantonFillerPayout, evmFillerPayout };
 
@@ -340,7 +340,9 @@ export class QuoteDesk {
     if (amountOut !== minReceived) return decline('price-changed');
     // T-12: a Canton source pays by the ledger formula, never the EVM one.
     const payoutOf = origin >= CANTON_ORIGIN_FLOOR ? cantonFillerPayout : evmFillerPayout;
-    if (!this.fillerForOrder(order)) return decline('no-fill-key');
+    const chains = chainsOf(order);
+    if (!chains || (!chains.canton && !chains.destination)) return decline('malformed');
+    if (!this.fillerForOrder(chains)) return decline('no-fill-key');
     if ((await this.options.store.getOverrides()).paused) return decline('paused');
 
     const answer = await this.askHook(reconfirm, orderHash, payoutOf(total, Number(feeBps)), total);
@@ -437,14 +439,8 @@ export class QuoteDesk {
     return { total, windowCloseAt, quoteTtlMs, payoutOf };
   }
 
-  /**
-   * The fill key's address for an opened order: of its EVM destination, or, for a Canton destination, of its EVM
-   * source, which settles (§3.7); undefined when `destination` is neither a Canton network nor an EVM chain id below
-   * 2⁶³, and without a fill key on an EVM source.
-   */
-  private fillerForOrder(order: OrderJson): Hex | undefined {
-    const chains = chainsOf(order);
-    if (!chains || (!chains.canton && !chains.destination)) return undefined;
+  /** The fill key's address for an opened order: of its EVM destination, or, for a Canton destination, of its EVM source, which settles (§3.7); undefined without a fill key on an EVM source. */
+  private fillerForOrder(chains: OrderChains): Hex | undefined {
     if (!this.options.cantonEnabled && (chains.canton || chains.origin >= CANTON_ORIGIN_FLOOR)) return undefined;
     if (chains.source && !this.options.fillSigners[chains.source]) return undefined;
     const chain = chains.destination ?? chains.source;

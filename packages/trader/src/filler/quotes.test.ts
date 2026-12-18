@@ -647,11 +647,11 @@ describe('BUG-1938 a route or order the filler cannot serve is never quoted, and
     ['a word at the first Canton origin', word(CANTON_ORIGIN_FLOOR)],
     ['a word that is not 32 bytes', '0x01'],
     ['not a hex string', 'eip155:1'],
-  ])('BUG-1938 a reconfirm to a destination of %s is declined before the hook', async (_name, destination) => {
+  ])('BUG-1938 a reconfirm to a destination of %s is declined as malformed before the hook', async (_name, destination) => {
     const h = desk();
     await h.desk.onReconfirm(delivery(reconfirm(h.clock, { order: order({ destination }) })));
     expect(h.seenReconfirms).toHaveLength(0);
-    expect(answered(h)).toEqual([expect.objectContaining({ accept: false, outcome: 'no-fill-key' })]);
+    expect(answered(h)).toEqual([expect.objectContaining({ accept: false, outcome: 'malformed' })]);
   });
 
   test.each([
@@ -672,8 +672,8 @@ describe('BUG-1938 a route or order the filler cannot serve is never quoted, and
 
   test('BUG-1938 a malformed reconfirm of another filler\'s order gets no answer at all (FS-14)', async () => {
     const h = desk();
-    const theirs = order({ fillerId: fillerIdHash('another-filler'), minReceived: '0' });
-    await expect(h.desk.onReconfirm(delivery(reconfirm(h.clock, { amountOut: '0', order: theirs })))).resolves.toEqual({ skipped: 'not-ours' });
+    const theirs = order({ fillerId: fillerIdHash('another-filler'), inputAmount: 'not a number' });
+    await expect(h.desk.onReconfirm(delivery(reconfirm(h.clock, { order: theirs })))).resolves.toEqual({ skipped: 'not-ours' });
     expect(h.seenReconfirms).toHaveLength(0);
     expect(h.protocol.sent).toHaveLength(0);
   });
