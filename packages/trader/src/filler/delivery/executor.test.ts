@@ -952,6 +952,31 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
   const deadClaim = (w: Awaited<ReturnType<typeof world>>, leaseUntilMs: number) =>
     w.store.withOrder(w.orderHash, (tx) => tx.putFill({ orderHash: w.orderHash, attempt: 0, chain: DST, txRef: '', amount: '100', state: 'pending', owner: 'r2', leaseUntilMs, updatedAtMs: w.clock.now() }));
 
+  test.each([false, true])('stop while signing cannot rearm takeover (restart before signature: %s)', async (earlyRestart) => {
+    const w = await world();
+    const sign = fillSigner.signTransaction.bind(fillSigner);
+    const signer = { ...fillSigner, signTransaction: async (request: Parameters<typeof sign>[0]) => {
+      executor.stop();
+      await deadClaim(w, w.clock.now() + 2_000);
+      if (earlyRestart) await executor.start();
+      return sign(request);
+    } };
+    const executor = w.executor('r1', TIMING, { fillSigners: { 'eip155:56': fillSigner, [DST]: signer } });
+    // Isolate old work from legitimate rediscovery by resume().
+    jest.spyOn(executor, 'resume').mockResolvedValue(undefined);
+    const deliver = jest.spyOn(executor, 'deliver');
+    const before = w.clock.pending;
+    await executor.deliver(w.orderHash, 0);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', owner: 'r2' });
+    expect(w.fills()).toHaveLength(0);
+    expect((await w.store.nonces.listOpen(DST, fillSigner.address.toLowerCase() as Hex)).flatMap((n) => n.transactions)).toHaveLength(0);
+    expect(w.clock.pending).toBe(before + Number(earlyRestart));
+    if (!earlyRestart) await executor.start();
+    await w.tick(3_000);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    executor.stop();
+  });
+
   test('TC-SDK-BUG-1911-01: its lease still runs → tracked, looked at again when it ends, and the fill goes out', async () => {
     const w = await world();
     await deadClaim(w, w.clock.now() + 5_000);
@@ -1112,9 +1137,12 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
     await w.tick(6_000);
     // The sweep of r1: its own empty nonce, expired, is leased to it again.
     expect(await w.store.nonces.claimExpired({ chain: DST, address: fillSigner.address, owner: 'r1', ttlMs: 5_000 })).toHaveLength(1);
-    await r2.deliver(w.orderHash, 0);
-    expect(w.fills()).toHaveLength(1);
+    // The competing delivery needs the order lock held by the stalled record.
+    const second = r2.deliver(w.orderHash, 0);
+    await flush();
+    expect(w.fills()).toHaveLength(0);
     stuck.open();
+    await second;
     expect(await first).not.toMatchObject({ status: 'sent' });
     expect(w.fills()).toHaveLength(1);
     await r1.start(); // its sweep fills the gap on nonce 0, so the fill of r2 on nonce 1 can be mined
@@ -1128,13 +1156,20 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
   test('TC-SDK-BUG-1911-08: the record another replica wrote while the nonce record was being written is not overwritten', async () => {
     const w = await world();
     const takenOver = { orderHash: w.orderHash, attempt: 0, chain: DST, txRef: `0x${'bb'.repeat(32)}`, nonce: '9', amount: '100', state: 'confirmed' as const, updatedAtMs: w.clock.now() };
+    let concurrent: Promise<void> | undefined;
     const recordTransaction = w.store.nonces.recordTransaction.bind(w.store.nonces);
     w.store.nonces.recordTransaction = async (...args: Parameters<typeof recordTransaction>) => {
-      await w.store.withOrder(w.orderHash, (tx) => tx.putFill(takenOver));
+      // Queue a competing writer without waiting for the order lock we already hold.
+      concurrent = w.store.withOrder(w.orderHash, async (tx) => {
+        expect(await tx.getFill(0)).toMatchObject({ state: 'sent', txRef: args[1].hash });
+        await tx.putFill(takenOver);
+      });
       return recordTransaction(...args);
     };
     const executor = w.executor('r1');
     await executor.deliver(w.orderHash, 0);
+    expect(concurrent).toBeDefined();
+    await concurrent;
     expect(await fillOf(w)).toEqual(takenOver);
     executor.stop();
   });
@@ -1154,7 +1189,7 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
     executor.stop();
   });
 
-  test('TC-SDK-BUG-1911-10: stop() while the takeover reads the store → no timer is left behind', async () => {
+  test.each([false, true])('TC-SDK-BUG-1911-10: stop() during the store read leaves no timer (restart: %s)', async (restart) => {
     const w = await world();
     await deadClaim(w, w.clock.now() + 5_000);
     const read = gate();
@@ -1170,13 +1205,18 @@ describe('BUG-1911: a pending claim of a replica that died before its nonce is t
     await flush();
     expect(calls).toBe(3);
     expect(settled).toBe(false);
-    const scheduled = timers(w);
     executor.stop();
+    if (restart) {
+      jest.spyOn(executor, 'resume').mockResolvedValue(undefined);
+      await executor.start();
+    }
+    const scheduled = timers(w);
     read.open();
     expect(await delivering).toMatchObject({ status: 'tracking' });
     expect(scheduled).toEqual([]);
     await w.tick(6_000);
     expect(w.fills()).toHaveLength(0);
+    executor.stop();
   });
 });
 
@@ -1871,7 +1911,8 @@ describe('BUG-1909: a fill send that failed takes as sent only its own transacti
     const recorded = record!.transactions[0]!;
     expect(record).toMatchObject({ owner: 'r2', nonce: 0n });
     expect(result).toEqual({ status: 'tracking', txHash: recorded.hash });
-    expect(await fillOf(w)).toMatchObject({ state: 'pending', txRef: '' });
+    // Publication precedes broadcast, so losing the nonce must not undo the recorded fill.
+    expect(await fillOf(w)).toMatchObject({ state: 'sent', txRef: recorded.hash, nonce: '0' });
     expect(w.stages('fill.sent')).toHaveLength(0);
     expect(await a.deliver(w.orderHash, 0)).toEqual({ status: 'tracking', txHash: recorded.hash });
     await w.tick(2_000); // two tracker polls, short of replaceAfterMs

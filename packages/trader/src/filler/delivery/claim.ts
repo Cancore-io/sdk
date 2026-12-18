@@ -1,6 +1,6 @@
 import type { Hex } from '@cancore/contracts';
 import type { Cancel, Clock } from '../runtime';
-import type { FillRecord, FillerStore } from '../store';
+import type { FillRecord, FillerStore, InFlightTransaction, NonceLease } from '../store';
 import type { DeliveryResult } from './executor';
 
 /** `TransactionDriver.send` was refused by its `admit` check after signing: nothing was recorded or broadcast. */
@@ -81,29 +81,47 @@ export function mayClose(fill: FillRecord, instanceId: string, by: CloseBy): boo
 export class ClaimTakeover {
   private readonly timers = new Map<string, Cancel>();
 
-  constructor(
-    private readonly redeliver: (orderHash: Hex, attempt: number) => void,
-    private readonly stopped: () => boolean,
-  ) {}
+  private stopped = false;
+
+  constructor(private readonly redeliver: (orderHash: Hex, attempt: number) => void) {}
 
   async track({ store, instanceId, clock }: ClaimOptions, orderHash: Hex, attempt: number, detail?: string): Promise<DeliveryResult> {
     const tracking: DeliveryResult = { status: 'tracking', ...(detail ? { detail } : {}) };
     const fill = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
     if (fill?.state !== 'pending' || fill.owner === instanceId) return tracking;
     const now = await store.now();
-    // stop() may have run while the store answered: a timer set after it would outlive it.
-    if (this.stopped()) return tracking;
-    const key = `${orderHash}:${attempt}`;
-    this.timers.get(key)?.();
-    this.timers.set(key, clock.schedule(Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1, () => {
-      this.timers.delete(key);
-      this.redeliver(orderHash, attempt);
-    }));
+    this.schedule(clock, orderHash, attempt, Math.max(0, (fill.leaseUntilMs ?? now) - now) + 1);
     return tracking;
   }
 
+  // Each executor lifecycle owns a separate timer set. Work that awaited the
+  // store or signer before a restart can only reach the stopped set.
+  schedule(clock: Clock, orderHash: Hex, attempt: number, delay: number): void {
+    if (this.stopped) return;
+    const key = `${orderHash}:${attempt}`;
+    this.timers.get(key)?.();
+    this.timers.set(key, clock.schedule(delay, () => {
+      if (this.stopped) return;
+      this.timers.delete(key);
+      this.redeliver(orderHash, attempt);
+    }));
+  }
+
   stop(): void {
+    this.stopped = true;
     for (const cancel of this.timers.values()) cancel();
     this.timers.clear();
   }
+}
+
+/** Order locking excludes a concurrent takeover between the ownership check and publication. */
+export function recordClaimedFill({ store, instanceId }: ClaimOptions, orderHash: Hex, attempt: number, lease: NonceLease, signed: InFlightTransaction): Promise<boolean> {
+  return store.withOrder(orderHash, async (otx) => {
+    const fill = await otx.getFill(attempt);
+    if (fill?.state !== 'pending' || fill.owner !== instanceId) throw new NotAdmittedError(`fill on nonce ${lease.nonce} was refused before its record`);
+    if (!(await store.nonces.recordTransaction(lease, signed))) return false;
+    const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
+    await otx.putFill({ ...rest, txRef: signed.hash, nonce: lease.nonce.toString(), sentAtMs: signed.sentAtMs, state: 'sent', updatedAtMs: await store.now() });
+    return true;
+  });
 }

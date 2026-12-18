@@ -32,7 +32,6 @@ import { evmChainNumber, type EvmChainId } from '../chains';
 import { ChainReadError, quantity, toQuantity, type ChainClient } from '../chain/client';
 import type { Logger } from '../runtime';
 import type { TransactionSigner } from '../signer';
-import { NotAdmittedError } from './claim';
 import type { FillerStore, InFlightKind, InFlightTransaction, NonceLease, NonceRecord } from '../store';
 
 /** Below this a node refuses a replacement (geth `txpool.pricebump`). */
@@ -365,11 +364,12 @@ export class TransactionDriver {
   // -- sending ------------------------------------------------------------------
 
   /**
-   * Signs `call` on `lease`'s nonce, records it (re-checking the lease), then broadcasts it. `LeaseLostError` when the lease
-   * is gone, `NotAdmittedError` when `admit` answers false after signing — then nothing was recorded or sent. A broadcast
-   * the node refuses is thrown after the record: the transaction stays on the nonce and is rebroadcast or replaced later.
+   * Signs `call` on `lease`'s nonce, records it (re-checking the lease), then
+   * broadcasts it. `LeaseLostError` when the lease is gone, `NotAdmittedError`
+   * when the order no longer admits the fill after signing — then nothing was recorded or sent. A broadcast the node refuses is thrown after the record:
+   * the transaction stays on the nonce and is rebroadcast or replaced later.
    */
-  async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number, admit?: () => Promise<boolean>): Promise<InFlightTransaction> {
+  async send(lease: NonceLease, call: TransactionCall, gasLimit: bigint, fees: Fees, purpose: TransactionPurpose, sentAtMs: number, record?: (tx: InFlightTransaction) => Promise<boolean>): Promise<InFlightTransaction> {
     const raw = await this.options.signer.signTransaction({ chainId: this.chainId, nonce: lease.nonce, to: call.to, data: call.data, value: call.value, gasLimit, ...fees });
     if (typeof raw !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(raw)) throw new TypeError(`${this.chain}: the signer returned no raw transaction`);
     const tx: InFlightTransaction = {
@@ -385,8 +385,7 @@ export class TransactionDriver {
       ...fees,
       sentAtMs,
     };
-    if (admit && !(await admit())) throw new NotAdmittedError(`${this.chain}: ${tx.hash} on nonce ${lease.nonce} was refused before its record`);
-    const recorded = await this.options.store.nonces.recordTransaction(lease, tx);
+    const recorded = record ? await record(tx) : await this.options.store.nonces.recordTransaction(lease, tx);
     // Only a definite answer ends the turn: after a store error the nonce may still be empty.
     if (this.turn?.nonce === lease.nonce) this.endTurn(this.turn);
     if (!recorded) throw new LeaseLostError(lease);

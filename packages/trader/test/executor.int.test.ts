@@ -861,7 +861,8 @@ live('Executor against the stand router (make intent-genesis)', () => {
     const recorded = record!.transactions[0]!;
     expect(record).toMatchObject({ owner: 'int-1909-b8', transactions: [{ kind: 'fill', orderHash: s.orderHash }] });
     expect(result).toEqual({ status: 'tracking', txHash: recorded.hash });
-    expect(await s.fill()).toMatchObject({ state: 'pending', txRef: '' });
+    // The fill is durable before the RPC. Only the new nonce owner may rebroadcast it.
+    expect(await s.fill()).toMatchObject({ state: 'sent', txRef: recorded.hash, nonce: record!.nonce.toString() });
     expect(s.stages('fill.sent')).toHaveLength(0);
     expect(await rpc.request({ method: 'eth_getTransactionByHash', params: [recorded.hash] })).toBeNull();
 
