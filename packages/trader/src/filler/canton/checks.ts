@@ -93,6 +93,15 @@ export const fetchesNamedPin = (node: TransactionNode, chosen: DamlValue): boole
   node.contractId === namedPinCid(chosen);
 
 /**
+ * The choice's trailing `factoryPin` (CAN-3172): the operator's `RegistryFactoryPin`, disclosed with the transaction,
+ * whose `role` factory is `cid` — the factory the transaction runs. A pin of None is refused.
+ */
+export function requirePinnedFactory(tx: CantonTransaction, chosen: DamlValue, operator: string, role: string, cid: string, what: string): void {
+  const pin = operatorPin(tx, chosen, operator);
+  if (someCid(pin.t === 'record' ? pin.v[role] : undefined) !== cid) refuse(what);
+}
+
+/**
  * The transfer factory the pin's `transfer` route runs (CAN-3172): `ThroughFactory cid` runs `cid`; `ThroughOrderFactory`
  * runs `orderFactory`, the DeliveryOrder's own, which the operator wrote at Dispatch. A pin without a route is refused.
  */

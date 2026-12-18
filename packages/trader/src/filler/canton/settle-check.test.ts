@@ -90,6 +90,8 @@ interface Over {
   storedFactory?: DamlValue | null;
   /** The contract the batch exercises. */
   batchFactory?: string;
+  /** The disclosed SwapIntent's whole argument, in place of the record. */
+  intentArgument?: DamlValue;
   /** Contracts disclosed before the intent and the pin. */
   decoys?: CantonTransaction['inputContracts'];
   actAs?: string[];
@@ -154,7 +156,7 @@ function honest(o: Over = {}): CantonTransaction {
     ...o.root,
   };
   const nodes = [root, ...reads, fetchEntry, allocateReceipt, receipt, batch, give, ...credit, ...extra];
-  return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.decoys ?? []), ...(o.noIntent ? [] : [intentContract(o.intentPackage, o.storedFactory)]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
+  return { commandId: 'c', actAs: o.actAs ?? [ME], roots: ['0'], nodes: Object.fromEntries(nodes.map((n) => [n.nodeId, n])), inputContracts: [...(o.decoys ?? []), ...(o.noIntent ? [] : [{ ...intentContract(o.intentPackage, o.storedFactory), ...(o.intentArgument ? { argument: o.intentArgument } : {}) }]), ...(o.pin === null ? [] : [pinContract(o.pin)])], synchronizerId: 's', preparationTime: '0' };
 }
 
 const summary = { orderHash: ORDER_HASH, intentCid: '00si', asset: { admin: ADMIN, id: 'CNRX' }, amount: PAYOUT, executeBefore: '1790004200', payee: ME, giveAmount: '100.0', fee: { receiver: OPERATOR, amount: FEE } };
@@ -232,20 +234,28 @@ describe('intent.settle: SwapIntent_SettleWithProof of the node’s own delivery
   ])('%s is refused', (_name, run, detail) => refused(run, detail));
 });
 
-describe('BUG-1960: the batch runs the settlement factory the intent stores, not the operator’s current pin', () => {
+describe('BUG-1960: the batch runs the settlement factory the intent stores; on 0.5.x, the one the settle’s pin holds', () => {
+  const rotated = { settlementFactory: v.some(v.cid('00rotated')) };
+
   test('TC-BUG-1960-01: the operator rotated the pin, the owner has not renewed: the settle on the stored factory passes', () => {
-    expect(() => check(prepared(), [honest({ pin: { settlementFactory: v.some(v.cid('00rotated')) } })])).not.toThrow();
+    expect(() => check(prepared(), [honest({ pin: rotated })])).not.toThrow();
+  });
+
+  test('TC-BUG-1960-02: a 0.5.x settle runs the pin’s factory and leaves a stale stored one unread: passes', () => {
+    expect(() => check(prepared(), [honest({ batchFactory: '00rotated', pin: rotated })])).not.toThrow();
   });
 
   test.each<[string, Over, RegExp]>([
-    ['TC-BUG-1960-02: the batch runs the rotated pin’s factory, not the one the intent stores', { batchFactory: '00rotated', pin: { settlementFactory: v.some(v.cid('00rotated')) } }, /another settlement factory than the intent stores/],
-    ['TC-BUG-1960-03: the disclosed intent stores no settlement factory', { storedFactory: null }, /no field settlementFactoryCid/],
-    ['TC-BUG-1960-04: the stored factory is not a contract id', { storedFactory: v.text('00sf') }, /another settlement factory than the intent stores/],
+    ['TC-BUG-1960-03: the batch runs neither the stored factory nor the pin’s', { batchFactory: '00third', pin: rotated }, /another settlement factory than the intent stores or the settle’s factory pin holds/],
+    ['TC-BUG-1960-04: a 0.4.2 settle (no pin) on another factory than the stored one', { batchFactory: '00rotated', unnamedPin: 'missing', pin: null }, /another settlement factory than the intent stores$/],
+    ['TC-BUG-1960-05: the disclosed intent stores no settlement factory', { storedFactory: null }, /no field settlementFactoryCid/],
+    ['TC-BUG-1960-06: the stored factory is not a contract id, the pin holds another', { storedFactory: v.text('00sf'), pin: rotated }, /another settlement factory than the intent stores or the settle’s factory pin holds/],
     [
-      'TC-BUG-1960-05: another disclosed contract, listed first, stores the batch’s factory while the intent stores another',
-      { batchFactory: '00rotated', decoys: [{ ...intentContract(INTENT_PKG, v.cid('00rotated')), contractId: '00decoy' }] },
-      /another settlement factory than the intent stores/,
+      'TC-BUG-1960-07: another disclosed contract, listed first, stores the batch’s factory while the intent stores another',
+      { batchFactory: '00decoy-sf', decoys: [{ ...intentContract(INTENT_PKG, v.cid('00decoy-sf')), contractId: '00decoy' }] },
+      /another settlement factory than the intent stores or the settle’s factory pin holds/,
     ],
+    ['TC-BUG-1960-08: the disclosed intent is a text map with the same labels', { intentArgument: { t: 'textMap', v: { settlementFactoryCid: v.cid('00sf') } } as DamlValue }, /no field settlementFactoryCid/],
   ])('%s is refused', (_name, over, detail) => refused(() => check(prepared(), [honest(over)]), detail));
 });
 

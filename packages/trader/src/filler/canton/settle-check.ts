@@ -15,8 +15,9 @@
  * - one `SettlementFactory_SettleBatch` of a pinned registry (of a CNRX
  *   registry, signed by its admin and guardian G: BUG-1613), on the
  *   settlement factory the intent stores (`settlementFactoryCid`, CAN-3340:
- *   set at Open, replaced only by the owner's Renew; BUG-1960: not the
- *   operator's current pin, which the batch never runs), whose transfer
+ *   set at Open, replaced only by the owner's Renew; BUG-1960), or on a 0.5.x
+ *   intent the one the operator's factory pin the choice names holds
+ *   (CAN-3172), whose transfer
  *   legs are exactly `payout` from the owner to the party and, when there is a
  *   fee, `fee` from the owner to the operator, split as the ledger splits;
  * - every `AllocationFactory_Allocate` under the settle (the receipt
@@ -34,7 +35,7 @@ import { cantonInclusiveFeeSplit, type CantonIntent, type FillProofJson, type He
 import { isRegistryFactory, registryGuardiansOf, registryPackagesOf } from '@cancore/wallet/canton';
 import { INTENT_PACKAGE_NAME } from './delivery-check';
 import { CANTON_TRANSFER_FACTORIES, holdingTemplateOf, isCnrxRegistry, type CantonTransferFactory } from './factories';
-import { canonicalDecimal, decimal, field, holdingOf, isOwnParty, optionalParty, qualified, refuse, requireCreatingPackage, sameSet, scaled, soleRoot, subtree, textOf } from './checks';
+import { canonicalDecimal, decimal, field, holdingOf, isOwnParty, namesFactoryPin, optionalParty, qualified, refuse, requireCreatingPackage, requirePinnedFactory, sameSet, scaled, soleRoot, subtree, textOf } from './checks';
 import type { CantonOpCheck } from './operations';
 import type { CantonTransaction, DamlValue, ExerciseNode, TransactionNode } from './transaction';
 
@@ -86,15 +87,16 @@ function checkProof(chosen: DamlValue, own: FillProofJson): void {
 }
 
 /**
- * The settlement factory the batch runs is the one the intent stores, as the transaction discloses the intent (BUG-1960):
- * cancore-intent 0.6 (CAN-3340) and 0.4.2 exercise `settlementFactoryCid`, so a rotated pin the owner has not renewed
- * into the intent leaves the batch on the old factory. Whether it is the pinned registry's is checked on the batch itself.
- * A 0.5.x intent ran the pin's factory: after a rotation its settle is refused and the owner withdraws after `refundAfter`;
- * the wallet opens only 0.6.2 and 0.6.3 intents.
+ * The settlement factory the batch runs (BUG-1960): cancore-intent 0.6 (CAN-3340) and 0.4.2 exercise the intent's own
+ * `settlementFactoryCid`, as the transaction discloses the intent, so a rotated pin the owner has not renewed into the
+ * intent leaves the batch on the old factory; 0.5.x (CAN-3172) exercises the factory of the operator's pin the choice
+ * names and leaves the stored one unread. Whether it is the pinned registry's is checked on the batch itself.
  */
-function checkSettleFactory(tx: CantonTransaction, root: ExerciseNode, batchFactory: string): void {
+function checkSettleFactory(tx: CantonTransaction, root: ExerciseNode, operator: string, batchFactory: string): void {
   const stored = field(tx.inputContracts.find((c) => c.contractId === root.contractId)?.argument, 'settlementFactoryCid');
-  if (stored.t !== 'contractId' || stored.v !== batchFactory) refuse('the batch runs another settlement factory than the intent stores');
+  if (stored.t === 'contractId' && stored.v === batchFactory) return;
+  if (!namesFactoryPin(root.chosenValue)) refuse('the batch runs another settlement factory than the intent stores');
+  requirePinnedFactory(tx, root.chosenValue, operator, 'settlementFactory', batchFactory, 'the batch runs another settlement factory than the intent stores or the settle’s factory pin holds');
 }
 
 /** `intent.settle`: exactly the payout of the node's own delivery, to its own party. */
@@ -144,7 +146,7 @@ export function checkIntentSettle(expect: IntentSettleExpectation): CantonOpChec
     const batch = batches[0] as ExerciseNode;
     const registry = factories.find((f) => batch.templateId.startsWith(`${f.packageId}:`));
     if (!registry) return refuse(`the settlement factory ${batch.templateId} is not of a pinned registry of ${intent.asset.admin}`);
-    checkSettleFactory(tx, root, batch.contractId);
+    checkSettleFactory(tx, root, intent.operator, batch.contractId);
     checkLegs(field(batch.chosenValue, 'transferLegs'), intent, payee, payout, fee);
 
     // What the party ends up with: unlocked holdings of the instrument, exactly the payout.
