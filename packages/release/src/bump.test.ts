@@ -118,6 +118,7 @@ describe('BUG-1948 parseConventionalBump: BREAKING CHANGE counts in the footer o
     ['a quote in a body paragraph', 'docs: explain footers\n\nBREAKING CHANGE: none\n\nOnly the docs move.', 'patch'],
     ['a quote in the middle of a squash body',
       'fix: x (#5)\n\n* fix: a\n\nBREAKING CHANGE: example\n\n* fix: b\n\n---------\n\nCo-authored-by: Dev <dev@example.test>', 'patch'],
+    ['a no-break space instead of a space after the colon', 'fix: x\n\nWhy.\n\nBREAKING CHANGE:\u00a0gone', 'patch'],
     ['an empty value with the text on the next line', 'test: footers\n\nBREAKING CHANGE:\nDetails follow.', 'patch'],
     ['a footer line after prose in the same paragraph', 'docs: x\n\nThe footer looks like:\nBREAKING CHANGE: desc', 'patch'],
     ['the subject alone', 'BREAKING CHANGE: not a footer', null],
