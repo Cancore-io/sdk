@@ -383,8 +383,36 @@ export interface OrderTransaction {
 // The store
 // ---------------------------------------------------------------------------
 
-/** A Canton delivery whose outcome is unknown (`sent`, no update id): only its attestation set proves it. */
-export const isCantonUnknown = (ticket: TicketRecord, fill: FillRecord | undefined): boolean => ticket.issued?.form === 'canton' && fill?.state === 'sent' && !fill.txRef;
+const UNFILLED_ON_EXPIRY = 'expired: ticket.expired';
+
+/**
+ * A Canton delivery whose outcome is unknown (`sent`, no update id), or one `closeUnfilled` closed: only its attestation
+ * set proves it, and a set that does still settles it.
+ */
+export const isCantonUnknown = (ticket: TicketRecord, fill: FillRecord | undefined): boolean =>
+  ticket.issued?.form === 'canton' && !fill?.txRef && (fill?.state === 'sent' || (fill?.state === 'failed' && fill.reason?.startsWith(UNFILLED_ON_EXPIRY) === true));
+
+// Cancore sends these only after it read no DeliveryReceipt of the order past validUntil + grace (backend ticket-expiry.ts).
+const UNDELIVERED: ReadonlySet<string> = new Set(['NO_SHOW', 'NO_SHOW_UNCONFIRMED', 'EXEMPT']);
+
+/**
+ * How long after `validUntil` a DeliveryOrder_Fill prepared before it may still commit: the synchronizer's
+ * ledger/record time tolerance (60 s by default) with room to spare. Cancore's expiry grace (30 s) is shorter.
+ */
+export const CANTON_LATE_COMMIT_MS = 5 * 60_000;
+
+/** BUG-1710: resolves the reason a signed Canton fill of an attempt that expired undelivered is closed `failed` for; undefined when it is not. */
+export async function closeUnfilled(tx: OrderTransaction, ticket: TicketRecord, now: number): Promise<string | undefined> {
+  const { expired, issued } = ticket;
+  if (!expired || !UNDELIVERED.has(expired.result) || issued?.form !== 'canton' || now < Number(issued.validUntil) * 1000 + CANTON_LATE_COMMIT_MS) return undefined;
+  const fill = await tx.getFill(ticket.attempt);
+  const signed = fill?.chain.startsWith('canton:') && ((fill.state === 'sent' && !fill.txRef) || (fill.state === 'pending' && fill.sentAtMs !== undefined));
+  if (!fill || !signed) return undefined;
+  const { owner: _o, leaseUntilMs: _l, ...rest } = fill;
+  const reason = `${UNFILLED_ON_EXPIRY} ${expired.result}, no delivery read past validUntil`;
+  await tx.putFill({ ...rest, state: 'failed', reason, updatedAtMs: now });
+  return reason;
+}
 
 /**
  * Attestors sign within minutes of a delivery; a week rides out a filler-gateway or RPC outage
@@ -412,7 +440,7 @@ export interface FillerStore {
    * whose fill of the same attempt `failed`. A late `ticket.issued` still moves
    * an `unsent` intent to `checking`, which reopens the order. Closed:
    * `settled`, or `failed` with a `reason` starting `refunded`. A `failed` fill never comes back (a signed Canton
-   * claim ends `sent`, not `failed`); any other `failed` settlement is retried,
+   * claim ends `sent`, and `failed` only once no commit can land, `closeUnfilled`); any other `failed` settlement is retried,
    * and a `confirmed` one waits for `order.settled`, or for the sweep to read the intent settled (BUG-1681). A refunded order
    * stays open while an attempt of it is a Canton delivery of unknown outcome
    * (`isCantonUnknown`) whose attestations are not verified (none yet, not

@@ -286,7 +286,7 @@ export class Executor {
     const sweep = () => {
       this.sweep = this.options.clock.schedule(this.delivery.nonceLeaseTtlMs, () => {
         if (this.stopped) return;
-        void this.claim().then(() => this.topUpConfigured()).finally(sweep);
+        void this.claim().then(() => this.topUpConfigured()).then(() => this.canton?.closeExpired()).finally(sweep);
       });
     };
     sweep();
@@ -310,6 +310,7 @@ export class Executor {
   async resume(): Promise<void> {
     await this.claim();
     void this.topUpConfigured();
+    await this.canton?.closeExpired();
     for (const orderHash of await this.options.store.listOpenOrders()) {
       const work = await this.options.store.withOrder(orderHash, async (tx) => {
         const attempts: number[] = [];
