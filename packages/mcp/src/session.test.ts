@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadGrant, saveGrant } from './grant';
+import { AgentQueueClient } from './client';
 import { CancoreSession } from './session';
 
 const API = 'https://api-dev.cancore.app';
@@ -635,4 +636,23 @@ describe('the consent link (BUG-1618)', () => {
     expect((await result).error).toMatch(/is not on https:\/\/app-dev\.cancore\.app/);
     expect(opened).toEqual([]);
   });
+});
+
+test.each(['', '.', '..'])('BUG-1953 intent id %p is refused before any request goes out', async (intentId) => {
+  const path = tempPath();
+  saveGrant(path, API, { token: 'tok', scopes: ['agent:read'], appName: 'Claude' });
+  const { fetchImpl, calls } = recordingFetch({ status: 200, body: { intents: [] } });
+
+  const result = await session(path, fetchImpl).intentStatus(intentId);
+
+  expect(result.error).toMatch(/invalid intentId/);
+  expect(calls).toEqual([]);
+});
+
+test('BUG-1953 a library caller gets a rejected promise for a dot intent id, not a synchronous throw', async () => {
+  const { fetchImpl, calls } = recordingFetch({ status: 200, body: {} });
+  const pending = new AgentQueueClient({ baseUrl: API, token: 'tok', fetchImpl }).intentStatus('..');
+
+  await expect(pending).rejects.toThrow(/invalid intentId/);
+  expect(calls).toEqual([]);
 });

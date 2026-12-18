@@ -41,7 +41,8 @@ export function defaultGrantPath(): string {
 function readFile(path: string): GrantFile {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    return parsed && typeof parsed === 'object' ? (parsed as GrantFile) : {};
+    // An array passes typeof 'object', and JSON.stringify drops keyed entries on it: saveGrant would write [] forever (BUG-1953).
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as GrantFile) : {};
   } catch {
     return {};
   }

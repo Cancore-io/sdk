@@ -126,7 +126,9 @@ export class AgentQueueClient {
     );
   }
 
-  intentStatus(id: string): Promise<IntentStatus> {
+  async intentStatus(id: string): Promise<IntentStatus> {
+    // encodeURIComponent leaves these as is, and URL parsing turns them into the list or the parent route (BUG-1953).
+    if (!id || id === '.' || id === '..') throw new Error(`invalid intentId: ${JSON.stringify(id)}`);
     return this.#call<IntentStatus>('GET', `/agent/intents/${encodeURIComponent(id)}`);
   }
 
