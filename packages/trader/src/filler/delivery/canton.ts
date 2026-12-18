@@ -69,6 +69,14 @@ const REGISTRY_FACTORY_UNTRUSTED = 'REGISTRY_FACTORY_UNTRUSTED';
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const codeOf = (error: unknown): string => (error instanceof GatewayError ? error.code : error instanceof CantonRefusal ? 'REFUSED' : 'transport');
 
+/** Thrown from `onSigned` before any submit: the claim is no longer this replica's. */
+class ClaimLost extends Error {
+  override readonly name = 'ClaimLost';
+  constructor(readonly fill: FillRecord | undefined) {
+    super('the Canton delivery claim was taken over while signing');
+  }
+}
+
 export interface CantonDeliveryOptions extends TicketKeys {
   store: FillerStore;
   operations: Pick<CantonOperations, 'fill'>;
@@ -129,10 +137,14 @@ export class CantonDelivery {
     let signedNow = false;
     const onSigned = async () => {
       signedNow = true;
-      await store.withOrder(orderHash, async (tx) => {
+      const lostTo = await store.withOrder(orderHash, async (tx) => {
         const fill = await tx.getFill(attempt);
-        if (fill?.state === 'pending' && fill.owner === instanceId && fill.sentAtMs === undefined) await tx.putFill({ ...fill, sentAtMs, updatedAtMs: await store.now() });
+        if (fill?.state !== 'pending' || fill.owner !== instanceId) return fill ?? null;
+        if (fill.sentAtMs === undefined) await tx.putFill({ ...fill, sentAtMs, updatedAtMs: await store.now() });
+        return undefined;
       });
+      // Taken over while this replica signed: its submit could commit after the new owner already closed the fill failed (BUG-1969).
+      if (lostTo !== undefined) throw new ClaimLost(lostTo ?? undefined);
     };
     let submitted: Awaited<ReturnType<CantonOperations['fill']>>;
     try {
@@ -148,6 +160,7 @@ export class CantonDelivery {
         amountOut: offer.amountOut,
       }, { onSigned });
     } catch (error) {
+      if (error instanceof ClaimLost) return this.claimLost(error.fill, orderHash, attempt, again);
       return this.failed(ticket, error, signedNow || signedBefore, validUntilMs, again);
     }
 
@@ -176,6 +189,13 @@ export class CantonDelivery {
     const fill = await store.withOrder(orderHash, (tx) => tx.getFill(attempt));
     if (!isSignedClaim(fill)) return undefined;
     return this.heldElsewhere(fill, await store.now(), again) ?? this.unknown(orderHash, attempt, 'the ticket is no longer receipted after a signed try');
+  }
+
+  /** Nothing was submitted: the new owner delivers it, and is looked at again should it die before ending the fill. */
+  private async claimLost(fill: FillRecord | undefined, orderHash: Hex, attempt: number, again: () => void): Promise<DeliveryResult> {
+    this.options.logger.warn('delivery: Canton claim taken over while signing; not submitted', { orderHash, attempt, owner: fill?.owner ?? '-', state: fill?.state ?? '-' });
+    if (fill?.state === 'pending' && !this.stopped) this.options.clock.schedule(Math.max((fill.leaseUntilMs ?? 0) - (await this.options.store.now()), 0) + 1, again);
+    return { status: 'tracking', detail: 'another replica took the delivery over' };
   }
 
   private heldElsewhere(fill: FillRecord, now: number, again: () => void): DeliveryResult | undefined {
