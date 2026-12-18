@@ -63,12 +63,15 @@ jobs:
       # A PR opened with GITHUB_TOKEN does not trigger ci.yml, so this run is the
       # check on the refresh: the result goes into the PR body, and a failure
       # fails the pr job once the PR is up.
-      - name: Test the client against the refreshed document
+      # Build first: under CI the bundle-isolation tests read dist (BUG-1933). It
+      # sits in this step so a build broken by the regenerated codes is reported
+      # in the PR like a failing test, not as a run with no PR.
+      - name: Build and test the client against the refreshed document
         id: test
         if: steps.diff.outputs.changed == 'true'
         run: |
           set +e
-          npm test 2>&1 | tee "$RUNNER_TEMP/test.log"
+          { npm run build && npm test; } 2>&1 | tee "$RUNNER_TEMP/test.log"
           echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Hand the refreshed files to the pr job
@@ -134,10 +137,10 @@ jobs:
 
           if [ "$STATUS" = "0" ]; then
             title='chore(client): refresh the gateway OpenAPI snapshot'
-            verdict="\`npm test\` against this snapshot: **passed**."
+            verdict="\`npm run build && npm test\` against this snapshot: **passed**."
           else
             title='chore(client): API drift, the refreshed OpenAPI snapshot fails the client tests'
-            verdict="\`npm test\` against this snapshot: **failed** (exit $STATUS). The API moved out from under \`@cancore/client\`: fix the client on this branch, or the API, before merging. A failure in \"the pool-trade routes are documented as routes only\" means the document started publishing their fields; its message says what to change."
+            verdict="\`npm run build && npm test\` against this snapshot: **failed** (exit $STATUS). The API moved out from under \`@cancore/client\`: fix the client on this branch, or the API, before merging. A failure in \"the pool-trade routes are documented as routes only\" means the document started publishing their fields; its message says what to change."
           fi
           {
             echo "Scheduled refresh of \`$SPEC\` from https://api-dev.cancore.app/api-json ([run]($run_url))."
