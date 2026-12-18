@@ -98,6 +98,7 @@ export async function listen(socketPath: string, handler: Handler, options: List
   const timeoutMs = options.requestTimeoutMs ?? 30_000;
   const maxInFlight = options.maxInFlight ?? 8;
   const sockets = new Set<Socket>();
+  let closing = false;
 
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -109,7 +110,8 @@ export async function listen(socketPath: string, handler: Handler, options: List
     let inFlight = 0;
     const waiting: RpcRequest[] = [];
     const pump = () => {
-      while (inFlight < maxInFlight && waiting.length > 0) {
+      // A closed server starts nothing new: a request still waiting must not run after the daemon has locked for shutdown.
+      while (!closing && inFlight < maxInFlight && waiting.length > 0) {
         inFlight++;
         void run(handler, waiting.shift()!, timeoutMs).then((r) => {
           inFlight--;
@@ -161,6 +163,7 @@ export async function listen(socketPath: string, handler: Handler, options: List
   }
   const close = () =>
     new Promise<void>((resolve) => {
+      closing = true;
       for (const s of sockets) s.destroy();
       server.close(() => resolve());
     });

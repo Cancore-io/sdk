@@ -945,7 +945,7 @@ export async function defaultDeps(config: BotConfig, engine: Partial<Pick<Engine
   };
 }
 
-/** Opens both sockets; resolves with a stop function that locks and closes them. */
+/** Opens both sockets; resolves with a stop function that closes them and locks; calling it again returns the same stop. */
 export async function start(config: BotConfig, deps: Deps): Promise<() => Promise<void>> {
   const dispatcher = createDispatcher(deps);
   const servers: IpcServer[] = [];
@@ -964,11 +964,14 @@ export async function start(config: BotConfig, deps: Deps): Promise<() => Promis
     finally { await deps.audit.close(); }
     throw error;
   }
-  return async () => {
-    await dispatcher.lock().catch(() => undefined);
-    await Promise.all(servers.map((s) => s.close()));
-    await deps.audit.close();
-  };
+  let stopping: Promise<void> | undefined;
+  // Sockets close before the lock: an unlock that could still arrive would queue behind it and bring the key back.
+  return () =>
+    (stopping ??= (async () => {
+      await Promise.all(servers.map((s) => s.close()));
+      await dispatcher.lock().catch(() => undefined);
+      await deps.audit.close();
+    })());
 }
 
 /** cancore-botd [--config <path>] [--dev]. Resolves with the exit code once SIGTERM/SIGINT has shut it down. */
