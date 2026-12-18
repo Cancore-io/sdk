@@ -189,7 +189,7 @@ export class FillerProtocolClient implements SessionListener {
     if (this.stopped) throw new Error('filler-gateway: stopped, the ticket action is not sent');
     let ack: VerifiedFrame | undefined;
     try {
-      ack = await this.requireRest().postTicket(request);
+      ack = await this.requireRest().postTicket(request, () => this.stopped);
     } catch (error) {
       if (!heldAlready(request.action, error)) throw error;
       if (error.code === 'TICKET_CLOSED') this.declineMetClosedTicket(request.message as TicketDecline);

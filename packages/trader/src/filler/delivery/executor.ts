@@ -342,8 +342,7 @@ export class Executor {
   }
 
   private async claimChainUnlessStopped(driver: TransactionDriver): Promise<void> {
-    if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
-    await this.claimChain(driver);
+    if (!this.stopped) await this.claimChain(driver);
     if (this.stopped) throw new Error('delivery: stopped, nothing is sent');
   }
 
@@ -589,6 +588,7 @@ export class Executor {
     for (;;) {
       if (this.stopped) return 'retry';
       if (!(await hold())) return 'lost';
+      if (this.stopped) return 'retry';
       const allowance = await erc20Allowance(readers.client, token, driver.address, readers.router.address).catch(() => undefined);
       // A stop during the claim renewal or the read: nothing is decided or sent for the stopped replica.
       if (allowance === undefined || this.stopped) return 'retry';

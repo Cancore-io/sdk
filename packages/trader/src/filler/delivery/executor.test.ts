@@ -1231,6 +1231,38 @@ describe('BUG-1915: Executor after stop()', () => {
     expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
   });
 
+  test('BUG-1915 stop() while the claim is renewed before the allowance read: the allowance is not read, nothing is sent, the claim is released', async () => {
+    const w = await world({ allowance: 0n });
+    let releaseRenewal!: () => void;
+    const renewing = new Promise<void>((resolve) => (releaseRenewal = resolve));
+    const withOrder = w.store.withOrder.bind(w.store);
+    let held = false;
+    w.store.withOrder = (async (orderHash: Hex, use: never) => {
+      const fill = held ? undefined : await withOrder(orderHash, (tx) => tx.getFill(0));
+      if (fill?.state === 'pending' && fill.txRef === '') {
+        held = true;
+        await renewing;
+      }
+      return withOrder(orderHash, use);
+    }) as typeof w.store.withOrder;
+    const request = w.dst.request.bind(w.dst);
+    let allowanceReads = 0;
+    w.dst.request = async <T = unknown>(req: { method: string; params?: readonly unknown[] }): Promise<T> => {
+      if (req.method === 'eth_call' && String((req.params?.[0] as { data?: string } | undefined)?.data ?? '').startsWith('0xdd62ed3e')) allowanceReads++;
+      return request<T>(req);
+    };
+    const executor = w.executor();
+    const delivering = executor.deliver(w.orderHash, 0);
+    await flush();
+    expect(held).toBe(true);
+    executor.stop();
+    releaseRenewal();
+    expect(await delivering).toMatchObject({ status: 'waiting' });
+    expect(allowanceReads).toBe(0);
+    expect(sentAnything(w)).toEqual([]);
+    expect(await fillOf(w)).toMatchObject({ state: 'pending', leaseUntilMs: 0 });
+  });
+
   test('BUG-1915 stop() while expired leases are claimed before a send: no new nonce lease is taken, nothing is sent', async () => {
     const w = await world();
     let releaseClaim!: () => void;

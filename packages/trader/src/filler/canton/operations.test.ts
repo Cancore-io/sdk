@@ -194,9 +194,10 @@ describe('other operations', () => {
     expect(h.submits).toEqual([]);
   });
 
-  test('BUG-1915 halted while onSigned records the signature: nothing is submitted, the stop is not an unknown outcome', async () => {
-    const h = harness({ prepared: () => settle(h.clock) });
+  test('BUG-1915 halted while onSigned records the signature: no submit envelope is signed, nothing is submitted, the stop is not an unknown outcome', async () => {
     let stopped = false;
+    let sealedAfterStop = 0;
+    const h = harness({ prepared: () => settle(h.clock), onSeal: () => void (stopped && sealedAfterStop++) });
     const onSigned = async () => {
       await Promise.resolve();
       stopped = true;
@@ -204,6 +205,27 @@ describe('other operations', () => {
     await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned, halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
     expect(h.signer.signed).toHaveLength(1);
     expect(h.submits).toEqual([]);
+    expect(sealedAfterStop).toBe(0);
+  });
+
+  test('BUG-1915 halted while the prepare envelope is signed: no prepare is posted, nothing is signed', async () => {
+    let stopped = false;
+    const h = harness({ prepared: () => settle(h.clock), onSeal: () => void (stopped = true) });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(h.http.requests.filter((r) => r.url.includes('/canton/'))).toEqual([]);
+    expect(h.signer.signed).toEqual([]);
+  });
+
+  test('BUG-1915 halted while the login after a 401 to the submit runs: the submit is not posted again, the stop is not an unknown outcome', async () => {
+    let posts = 0;
+    let stopped = false;
+    const h = harness({
+      prepared: () => settle(h.clock),
+      submit: (gateway) => () => (posts++, { status: 401, body: gatewayError(gateway, 'UNAUTHENTICATED', 'expired') }),
+      onSeal: () => void (posts > 0 && (stopped = true)),
+    });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { onSigned: async () => undefined, halted: () => stopped })).rejects.toBeInstanceOf(FillerStoppedError);
+    expect(posts).toBe(1);
   });
 
   test('BUG-1915 halted while the submit envelope is signed (intent.settle, no onSigned): nothing is posted', async () => {
@@ -217,6 +239,7 @@ describe('other operations', () => {
   test('BUG-1915 halted after a failed submit: no retry is posted, and the failure is thrown, not a stop — the first post may have reached the ledger', async () => {
     let posts = 0;
     let stopped = false;
+    let sealedAfterStop = 0;
     const h = harness({
       prepared: () => settle(h.clock),
       submit: (gateway) => () => {
@@ -224,9 +247,23 @@ describe('other operations', () => {
         stopped = true;
         return { status: 503, body: gatewayError(gateway, 'CANTON_UNAVAILABLE', 'participant down') };
       },
+      onSeal: () => void (stopped && sealedAfterStop++),
     });
     const run = h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped });
     await expect(run).rejects.toBeInstanceOf(GatewayError);
+    expect(posts).toBe(1);
+    expect(sealedAfterStop).toBe(0);
+  });
+
+  test('BUG-1915 halted while the retry of a failed submit is sealed: the retry is not posted, and the first failure is thrown, not a stop', async () => {
+    let posts = 0;
+    let stopped = false;
+    const h = harness({
+      prepared: () => settle(h.clock),
+      submit: (gateway) => () => (posts++, { status: 503, body: gatewayError(gateway, 'CANTON_UNAVAILABLE', 'participant down') }),
+      onSeal: () => void (posts === 1 && (stopped = true)),
+    });
+    await expect(h.ops.run('intent.settle', { orderHash: `0x${'11'.repeat(32)}` }, () => undefined, { halted: () => stopped })).rejects.toBeInstanceOf(GatewayError);
     expect(posts).toBe(1);
   });
 
