@@ -957,6 +957,36 @@ describe('BUG-1942: CancoreProvider keeps one retry timer and one consent ceremo
     },
   );
 
+  it('BUG-1942: once the grant a ceremony brought dies, the next connect asks the user again', async () => {
+    const win = heldConsentWindow();
+    let revoked = false;
+    const revokedBody = { error: { code: RpcCode.UNAUTHORIZED, message: 'grant revoked' } };
+    const fetchImpl = jest.fn(async (_url: string, _init: RequestInitLike) =>
+      revoked
+        ? { ok: false, status: 401, json: async () => revokedBody }
+        : { ok: true, status: 200, json: async () => ({ result: { ticket: 't' } }) },
+    );
+    const provider = new CancoreProvider({
+      host: 'https://app-dev.cancore.app',
+      fetchImpl,
+      openStream: () => fakeStream(),
+      win,
+    });
+
+    const first = provider.request({ method: 'connect' });
+    win.grant('cs_first');
+    await first;
+    revoked = true;
+    await failure(provider.request({ method: 'status' }));
+    revoked = false;
+    const second = provider.request({ method: 'connect' });
+    win.grant('cs_second');
+    await second;
+
+    expect(win.open).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls.at(-1)![1].headers.Authorization).toBe('Bearer cs_second');
+  });
+
   it('BUG-1942: close during the ceremony ends it: popup closed, listener gone, no connect sent', async () => {
     jest.useFakeTimers();
     const win = heldConsentWindow();
