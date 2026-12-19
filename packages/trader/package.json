@@ -63,7 +63,7 @@
   },
   "devDependencies": {
     "@canton-network/core-ledger-proto": "1.20.0",
-    "@canton-network/core-tx-visualizer": "^1.13.0",
+    "@canton-network/core-tx-visualizer": "^2.0.0",
     "@protobuf-ts/runtime": "^2.11.1"
   }
 }
